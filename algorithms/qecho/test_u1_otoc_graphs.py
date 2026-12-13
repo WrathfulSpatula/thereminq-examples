@@ -737,18 +737,34 @@ class TestU1OtocGraphs(unittest.TestCase):
                 if cell.get("id"):
                     code_cells[cell["id"]] = src
 
+        self.assertIn("u1-setup", code_cells)
+        self.assertIn("def _has_opencl_gpu(", code_cells["u1-setup"])
+        self.assertIn("has_nvidia or has_opencl_gpu", code_cells["u1-setup"])
+        ocl_body = code_cells["u1-setup"].split("def _has_opencl_gpu(", 1)[1].split("\nhas_nvidia =", 1)[0]
+        ocl_fn_src = "import subprocess, sys\ndef _has_opencl_gpu(" + ocl_body
+        ocl_ns = {}
+        exec(ocl_fn_src, ocl_ns)
+        self.assertIsInstance(ocl_ns["_has_opencl_gpu"](), bool)
+
+        self.assertIn("u1-selftest", code_cells)
+        self.assertIn('globals().get("USE_GPU"', code_cells["u1-selftest"])
         self.assertIn("u1-fetch", code_cells)
         self.assertIn('"u1_otoc_colab.ipynb"', code_cells["u1-fetch"])
+        self.assertIn("u1-gpu-sweep", code_cells)
+        self.assertIn('globals().get("USE_GPU"', code_cells["u1-gpu-sweep"])
         self.assertIn("u1-nighthawk", code_cells)
+        self.assertIn('globals().get("USE_GPU"', code_cells["u1-nighthawk"])
         self.assertIn("def _with_depth(", code_cells["u1-nighthawk"])
         self.assertIn('_with_depth(loom_p["run_args"], NH_DEPTH)', code_cells["u1-nighthawk"])
         self.assertIn('_with_depth(ace_p["run_args"], NH_DEPTH)', code_cells["u1-nighthawk"])
         self.assertIn('_with_depth(tp["run_args"], NH_DEPTH)', code_cells["u1-nighthawk"])
         self.assertIn("u1-plot", code_cells)
+        self.assertIn('globals().get("USE_GPU"', code_cells["u1-plot"])
         self.assertIn('globals().get("ZENODO_ZIP"', code_cells["u1-plot"])
 
         probe_src = code_cells.get("u1-resource-probe")
         self.assertIsNotNone(probe_src, "Missing u1-resource-probe cell in u1_otoc_colab.ipynb")
+        self.assertIn('"USE_GPU" not in globals()', probe_src)
         marker = "# --- Execute probe & dimensioning ---"
         self.assertIn(marker, probe_src)
         ns = {}
@@ -869,6 +885,28 @@ class TestU1OtocGraphs(unittest.TestCase):
         )
         self.assertAlmostEqual(ns["plan_vram_gib"](scaled_t4), 18.75, places=2)
         self.assertAlmostEqual(scaled_t4["max_alloc_gib"], 3.75, places=2)
+
+        import os
+        from unittest import mock
+
+        with mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("QRACK_OCL_DEFAULT_DEVICE", None)
+            os.environ.pop("_U1_OTOC_AUTO_OCL_DEFAULT_DEVICE", None)
+            mg_ram, mg_devs, mg_cores = profiles["multi_gpu"]
+            mg1 = ns["dimension_resources"](mg_ram, mg_devs, amp_bytes=8, cpu_cores=mg_cores)
+            self.assertEqual(mg1["n_gpus"], 6)
+
+            auto_idx = str(mg1["gpu_indices"][0])
+            os.environ["QRACK_OCL_DEFAULT_DEVICE"] = auto_idx
+            os.environ["_U1_OTOC_AUTO_OCL_DEFAULT_DEVICE"] = auto_idx
+            mg2 = ns["dimension_resources"](mg_ram, mg_devs, amp_bytes=8, cpu_cores=mg_cores)
+            self.assertEqual(mg2["n_gpus"], 6)
+            self.assertEqual(len(mg2["gpu_indices"]), 6)
+
+            os.environ["QRACK_OCL_DEFAULT_DEVICE"] = "2"
+            mg3 = ns["dimension_resources"](mg_ram, mg_devs, amp_bytes=8, cpu_cores=mg_cores)
+            self.assertEqual(mg3["n_gpus"], 1)
+            self.assertEqual(mg3["gpu_indices"], [2])
 
 
 if __name__ == "__main__":
