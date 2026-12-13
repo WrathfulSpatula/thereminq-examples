@@ -2,14 +2,17 @@
 
 from __future__ import annotations
 
+import ast
+import contextlib
 import csv
+import io
 import json
 import subprocess
 import sys
 import tempfile
 import unittest
 from pathlib import Path
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Tuple
 
 import numpy as np
 from PIL import Image
@@ -20,6 +23,7 @@ if str(HERE) not in sys.path:
     sys.path.insert(0, str(HERE))
 
 import u1_otoc_graph as ug
+import u1_otoc_qrack as uq
 
 QRACK_SCRIPT = HERE / "u1_otoc_qrack.py"
 GRAPH_SCRIPT = HERE / "u1_otoc_graph.py"
@@ -389,6 +393,335 @@ class TestU1OtocGraphs(unittest.TestCase):
             text=True,
         )
         self.assertIn("u1_otoc_graph.py --selftest PASSED", proc.stdout)
+
+    def test_resource_plan_cli_and_resume(self) -> None:
+        import json
+        import tempfile
+
+        def run_plan(cli_args):
+            proc = subprocess.run(
+                [sys.executable, str(QRACK_SCRIPT), "plan", *cli_args, "--json"],
+                cwd=str(REPO_ROOT),
+                check=True,
+                capture_output=True,
+                text=True,
+            )
+            return json.loads(proc.stdout)
+
+        p_q28 = run_plan(["--engine", "qrack", "--qubits", "28", "--vram-gb", "15"])
+        self.assertTrue(p_q28["fits"])
+        self.assertTrue(p_q28["resident_gpu"])
+
+        p_q30_15 = run_plan(["--engine", "qrack", "--qubits", "30", "--vram-gb", "15"])
+        self.assertFalse(p_q30_15["fits"])
+        self.assertEqual(p_q30_15["mode"], "overflow")
+
+        p_q30_22 = run_plan(["--engine", "qrack", "--qubits", "30", "--vram-gb", "22.5"])
+        self.assertTrue(p_q30_22["fits"])
+
+        p_ace = run_plan(
+            [
+                "--engine",
+                "ace",
+                "--topology",
+                "nighthawk61",
+                "--ace-max-width",
+                "24",
+                "--vram-gb",
+                "22.5",
+            ]
+        )
+        self.assertTrue(p_ace["fits"])
+        self.assertLessEqual(p_ace["widest_patch"], 24)
+        self.assertGreaterEqual(p_ace["patches"], 2)
+        self.assertEqual(p_ace["widths"], p_ace["selected"]["widths"])
+
+        p_br = run_plan(
+            [
+                "--engine",
+                "bridge",
+                "--topology",
+                "nighthawk_dual",
+                "--qubits",
+                "20",
+                "--bridge-patches",
+                "2",
+                "--bonds",
+                "3",
+                "--vram-gb",
+                "15",
+            ]
+        )
+        self.assertTrue(p_br["fits"])
+        self.assertEqual(p_br["widths"], [13, 13])
+
+        sec_charges = ["0", "1", "2", "3", "4", "5", "60", "61", "62", "63"]
+        p_sec40 = run_plan(["--engine", "sector", "--qubits", "64", "--charges", *sec_charges, "--host-gb", "40"])
+        self.assertIn(4, p_sec40["fitting_charges"])
+        self.assertIn(60, p_sec40["fitting_charges"])
+        self.assertNotIn(5, p_sec40["fitting_charges"])
+
+        p_sec9 = run_plan(["--engine", "sector", "--qubits", "64", "--charges", *sec_charges, "--host-gb", "9.0"])
+        self.assertIn(3, p_sec9["fitting_charges"])
+        self.assertIn(61, p_sec9["fitting_charges"])
+        self.assertNotIn(4, p_sec9["fitting_charges"])
+        self.assertNotIn(60, p_sec9["fitting_charges"])
+
+        g = uq.build_matching_graph(8, topology="nighthawk_dual")
+        fwd = uq.sample_forward_cycle_ops(8, 4, g)
+        ops = uq.build_echo_ops(fwd, g["qb"], g["qm"], k_order=2, light_cone=True)
+        lp = uq.plan_otoc_loom(
+            8,
+            ops=ops,
+            qm=g["qm"],
+            loom_mode="ghost",
+            loom_chips=2,
+            ghost_hops=1,
+            ghost_max_width=10,
+            graph=g,
+        )
+        lr = uq.run_otoc_loom(
+            8,
+            ops,
+            [0],
+            g["qm"],
+            loom_mode="ghost",
+            loom_chips=2,
+            ghost_hops=1,
+            ghost_max_width=10,
+            graph=g,
+        )
+        self.assertEqual(lp["chip_widths"], lr["chip_widths"])
+        self.assertEqual(lp["widest_chip"], lr["widest_chip"])
+        self.assertEqual(lp["total_ghosts"], lr["total_ghosts"])
+        self.assertIn("val", lr)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp)
+            png_path = tmp_dir / "nh61_loom_plan.png"
+            p_loom = run_plan(
+                [
+                    "--engine",
+                    "loom",
+                    "--topology",
+                    "nighthawk61",
+                    "--otoc-dist",
+                    "4",
+                    "--loom-chips",
+                    "6",
+                    "--ghost-hops",
+                    "1",
+                    "--ghost-max-width",
+                    "19",
+                    "--vram-gb",
+                    "15",
+                    "--png",
+                    str(png_path),
+                ]
+            )
+            self.assertTrue(p_loom["fits"])
+            self.assertEqual(p_loom["widest_chip"], 19)
+            self.assertAlmostEqual(p_loom["ghost_coverage"], 1.0, places=6)
+            self.assertEqual(p_loom["exact_home_cross_rzz"], 498)
+            self.assertEqual(p_loom["cross_chip_rzz"], 498)
+            _assert_valid_png(self, png_path, min_bytes=20_000, min_w=800, min_h=500)
+
+            out_jsonl = tmp_dir / "resume_sector.jsonl"
+            subprocess.run(
+                [
+                    sys.executable,
+                    str(QRACK_SCRIPT),
+                    "run",
+                    "--engine",
+                    "sector",
+                    "--qubits",
+                    "8",
+                    "--depth",
+                    "4",
+                    "--charges",
+                    "0",
+                    "1",
+                    "--out",
+                    str(out_jsonl),
+                ],
+                cwd=str(REPO_ROOT),
+                check=True,
+                capture_output=True,
+                text=True,
+            )
+            proc2 = subprocess.run(
+                [
+                    sys.executable,
+                    str(QRACK_SCRIPT),
+                    "run",
+                    "--engine",
+                    "sector",
+                    "--qubits",
+                    "8",
+                    "--depth",
+                    "4",
+                    "--charges",
+                    "0",
+                    "1",
+                    "4",
+                    "--resume",
+                    "--out",
+                    str(out_jsonl),
+                ],
+                cwd=str(REPO_ROOT),
+                check=True,
+                capture_output=True,
+                text=True,
+            )
+            self.assertIn("# resume: 2 cached, wrote 1 new", proc2.stdout)
+            rows = [json.loads(line) for line in out_jsonl.read_text(encoding="utf-8").splitlines() if line.strip()]
+            self.assertEqual(len(rows), 3)
+            self.assertEqual({int(r["q"]) for r in rows}, {0, 1, 4})
+            parsed_log = ug.parse_cli_stdout_log(proc2.stdout)
+            self.assertEqual(len(parsed_log["run_scan"]), 3)
+            self.assertEqual({int(r["q"]) for r in parsed_log["run_scan"]}, {0, 1, 4})
+
+    def test_colab_notebook_scaling_profiles(self) -> None:
+        import json
+
+        nb_path = HERE / "u1_otoc_colab.ipynb"
+        nb = json.loads(nb_path.read_text(encoding="utf-8"))
+        self.assertEqual(nb.get("nbformat"), 4)
+        cells = nb.get("cells", [])
+        self.assertGreaterEqual(len(cells), 15)
+
+        probe_src = None
+        for idx, cell in enumerate(cells):
+            if cell.get("cell_type") == "code":
+                src = "".join(cell.get("source", []))
+                try:
+                    ast.parse(src)
+                except SyntaxError as exc:
+                    self.fail(f"Notebook code cell #{idx} ({cell.get('id')}) failed ast.parse: {exc}")
+                if cell.get("id") == "u1-resource-probe":
+                    probe_src = src
+
+        self.assertIsNotNone(probe_src, "Missing u1-resource-probe cell in u1_otoc_colab.ipynb")
+        marker = "# --- Execute probe & dimensioning ---"
+        self.assertIn(marker, probe_src)
+        ns = {}
+        exec(probe_src.split(marker, 1)[0], ns)
+
+        real_probe = ns["run_plan_json"](
+            ["--engine", "qrack", "--qubits", "20", "--host-gb", "4.0"],
+            qrack_script=str(QRACK_SCRIPT),
+        )
+        self.assertTrue(real_probe["fits"])
+
+        parser = uq.build_arg_parser()
+        plan_cache = {}
+
+        def local_plan_fn(cli_args):
+            key = tuple(str(x) for x in cli_args)
+            if key in plan_cache:
+                return plan_cache[key]
+            parsed = parser.parse_args(["plan", *key, "--json"])
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                uq.cmd_plan(parsed)
+            data = json.loads(buf.getvalue())
+            plan_cache[key] = data
+            return data
+
+        def gpu_dev(idx: int, name: str, vram_gib: float, max_alloc_gib: float, pci: str, dup=None):
+            return {
+                "index": idx,
+                "type": "GPU",
+                "platform": "NVIDIA CUDA",
+                "device": name,
+                "global_mem_gib": vram_gib,
+                "max_alloc_gib": max_alloc_gib,
+                "free_mem_gib": None,
+                "pci": pci,
+                "duplicate_of": dup,
+            }
+
+        multi_gpu_devs = [
+            gpu_dev(i, "NVIDIA GeForce 8G", 8.0, 2.0, f"0000:0{i + 1}:00.0") for i in range(6)
+        ] + [
+            gpu_dev(6 + i, "NVIDIA GeForce 8G (RustiCL)", 8.0, 2.0, f"0000:0{i + 1}:00.0", dup=i) for i in range(6)
+        ]
+
+        profiles = {
+            "tiny_cpu": ({"total_gib": 4.0, "avail_gib": 4.0}, [], 2),
+            "std_cpu": ({"total_gib": 12.7, "avail_gib": 12.7}, [], 2),
+            "high_cpu": ({"total_gib": 51.0, "avail_gib": 51.0}, [], 8),
+            "t4": ({"total_gib": 12.7, "avail_gib": 12.7}, [gpu_dev(0, "Tesla T4", 15.0, 3.75, "0000:00:04.0")], 2),
+            "l4": ({"total_gib": 51.0, "avail_gib": 51.0}, [gpu_dev(0, "NVIDIA L4", 22.5, 5.62, "0000:00:04.0")], 12),
+            "a100_40": (
+                {"total_gib": 83.5, "avail_gib": 83.5},
+                [gpu_dev(0, "NVIDIA A100-SXM4-40GB", 40.0, 10.0, "0000:00:04.0")],
+                12,
+            ),
+            "a100_80": (
+                {"total_gib": 167.0, "avail_gib": 167.0},
+                [gpu_dev(0, "NVIDIA A100-SXM4-80GB", 80.0, 20.0, "0000:00:04.0")],
+                12,
+            ),
+            "multi_gpu": ({"total_gib": 64.0, "avail_gib": 64.0}, multi_gpu_devs, 6),
+        }
+
+        sized = {}
+        for name, (sys_ram, ocl_devs, cores) in profiles.items():
+            cfg = ns["dimension_resources"](sys_ram, ocl_devs, amp_bytes=8, cpu_cores=cores)
+            ns["size_all_workloads"](cfg, plan_fn=local_plan_fn)
+            sized[name] = cfg
+            for wkey in ("qrack_rrg", "zenodo", "nighthawk61", "nighthawk78", "nighthawk_dual", "grid2d"):
+                self.assertIn(wkey, cfg["workloads"])
+
+        self.assertLessEqual(
+            sized["tiny_cpu"]["workloads"]["qrack_rrg"]["frontier_n"],
+            sized["std_cpu"]["workloads"]["qrack_rrg"]["frontier_n"],
+        )
+        self.assertLessEqual(
+            sized["std_cpu"]["workloads"]["qrack_rrg"]["frontier_n"],
+            sized["high_cpu"]["workloads"]["qrack_rrg"]["frontier_n"],
+        )
+        self.assertLessEqual(
+            sized["tiny_cpu"]["workloads"]["qrack_rrg"]["paged_max_n"],
+            sized["std_cpu"]["workloads"]["qrack_rrg"]["paged_max_n"],
+        )
+        self.assertLessEqual(
+            sized["std_cpu"]["workloads"]["qrack_rrg"]["paged_max_n"],
+            sized["high_cpu"]["workloads"]["qrack_rrg"]["paged_max_n"],
+        )
+
+        self.assertGreaterEqual(sized["t4"]["workloads"]["qrack_rrg"]["paged_max_n"], 28)
+        self.assertLessEqual(
+            sized["t4"]["workloads"]["qrack_rrg"]["paged_max_n"],
+            sized["l4"]["workloads"]["qrack_rrg"]["paged_max_n"],
+        )
+        self.assertLessEqual(
+            sized["l4"]["workloads"]["qrack_rrg"]["paged_max_n"],
+            sized["a100_40"]["workloads"]["qrack_rrg"]["paged_max_n"],
+        )
+        self.assertLessEqual(
+            sized["a100_40"]["workloads"]["qrack_rrg"]["paged_max_n"],
+            sized["a100_80"]["workloads"]["qrack_rrg"]["paged_max_n"],
+        )
+        self.assertGreaterEqual(sized["a100_80"]["workloads"]["qrack_rrg"]["paged_max_n"], 32)
+
+        self.assertNotIn(4, sized["std_cpu"]["workloads"]["zenodo"]["n64_max_charges"])
+        self.assertIn(4, sized["high_cpu"]["workloads"]["zenodo"]["n64_max_charges"])
+        self.assertIn(60, sized["high_cpu"]["workloads"]["zenodo"]["n64_max_charges"])
+
+        self.assertEqual(sized["multi_gpu"]["n_gpus"], 6)
+        self.assertGreaterEqual(sized["multi_gpu"]["workloads"]["qrack_rrg"]["paged_max_n"], 31)
+
+        scaled_t4 = ns["dimension_resources"](
+            profiles["t4"][0],
+            profiles["t4"][1],
+            amp_bytes=8,
+            cpu_cores=2,
+            plan_scale=1.25,
+        )
+        self.assertAlmostEqual(ns["plan_vram_gib"](scaled_t4), 18.75, places=2)
+        self.assertAlmostEqual(scaled_t4["max_alloc_gib"], 3.75, places=2)
 
 
 if __name__ == "__main__":

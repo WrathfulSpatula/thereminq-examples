@@ -48,6 +48,7 @@ import os
 import re
 import sys
 import tempfile
+import threading
 import time
 import urllib.request
 import zipfile
@@ -87,6 +88,115 @@ HERE = Path(__file__).resolve().parent
 DEFAULT_ZENODO_URL = "https://zenodo.org/records/24906483/files/bq_u1_otoc_circuits.zip?download=1"
 TOPOLOGIES = ("rrg", "ring1d", "grid2d", "nighthawk61", "nighthawk78", "nighthawk_dual")
 ENGINES = ("qrack", "qbdd", "sdrp", "ace", "bridge", "loom", "sector")
+
+GIB = 2 ** 30
+GTT_RESERVE_GB = 0.5          # driver, kernels, and Qrack small buffers on an OpenCL die
+HOST_OVERHEAD_GIB = 1.0       # Python / OS / Qrack host runtime headroom
+SECTOR_BYTES_PER_STATE = 192  # 24B steady state (uint64+complex128) * 8x peak transient during _coalesce_sorted
+
+
+def amp_bytes(override: Optional[int] = None) -> int:
+    """Return complex statevector amplitude size in bytes (from Qrack.fppow or override)."""
+    if override is not None:
+        return int(override)
+    if HAVE_QRACK:
+        try:
+            return 2 ** (int(Qrack.fppow) - 2)
+        except Exception:  # noqa: BLE001
+            pass
+    return 8
+
+
+def patch_gib(width: int, ab: Optional[int] = None) -> float:
+    """Dense statevector size in GiB for a single simulator of `width` qubits."""
+    return (2.0 ** int(width)) * amp_bytes(ab) / GIB
+
+
+def dense_gb(widths: Sequence[int], ab: Optional[int] = None) -> float:
+    """Total dense statevector memory in GiB across simulator widths."""
+    b = amp_bytes(ab)
+    return sum(2.0 ** int(w) for w in widths) * b / GIB
+
+
+def die_split(
+    widths: Sequence[int],
+    vram_gb: float = 8.0,
+    gtt_gb: float = 0.0,
+    reserve_gb: float = GTT_RESERVE_GB,
+    ab: Optional[int] = None,
+    max_alloc_gb: Optional[float] = None,
+) -> Dict[str, Any]:
+    """Place fully entangled simulator widths + one compose buffer on an OpenCL die (QEngineOCL rule)."""
+    b = amp_bytes(ab)
+    states = [patch_gib(w, b) for w in widths] + ([patch_gib(max(widths), b)] if widths else [])
+    vram = sum(x for x in states if 3.0 * x <= vram_gb)
+    gtt = sum(x for x in states if 3.0 * x > vram_gb)
+    single_ok = True if (max_alloc_gb is None or not widths) else (patch_gib(max(widths), b) <= max_alloc_gb)
+    fits = (vram <= vram_gb - reserve_gb) and (gtt <= gtt_gb) and single_ok
+    return {
+        "vram": round(vram, 4),
+        "gtt": round(gtt, 4),
+        "total": round(vram + gtt, 4),
+        "fits": bool(fits),
+        "single_ok": bool(single_ok),
+        "limit_mb": int((vram_gb + gtt_gb) * 1024),
+    }
+
+
+def gtt_env(vram_gb: float, gtt_gb: float) -> None:
+    """Configure Qrack host-pointer GTT spill ceilings when gtt_gb > 0."""
+    if gtt_gb > 0:
+        os.environ.setdefault("QRACK_MAX_ALLOC_MB", str(int((vram_gb + gtt_gb) * 1024)))
+        os.environ.setdefault("QRACK_QPAGER_DEVICES_HOST_POINTER", "1")
+
+
+def sector_peak_states_bound(n_qubits: int, q: int, k_order: int = 2) -> int:
+    """Upper bound on active U(1) basis states during a k=1 or k=2 folded echo."""
+    s0 = _bin(n_qubits, q)
+    s1 = _bin(n_qubits, q - 1) + _bin(n_qubits, q + 1)
+    if int(k_order) == 1:
+        return max(s0, s1)
+    s2 = _bin(n_qubits, q - 2) + _bin(n_qubits, q) + _bin(n_qubits, q + 2)
+    return max(s0, s1, s2)
+
+
+def sector_peak_gib(n_qubits: int, q: int, k_order: int = 2) -> float:
+    """Conservative peak host RAM (GiB) for sparse U(1) sector simulation at charge q."""
+    return sector_peak_states_bound(n_qubits, q, k_order) * SECTOR_BYTES_PER_STATE / GIB
+
+
+def _read_proc_rss_gib() -> Optional[float]:
+    try:
+        with open("/proc/self/status", "r", encoding="utf-8") as fh:
+            for line in fh:
+                if line.startswith("VmRSS:"):
+                    kb = int(line.split()[1])
+                    return kb / (1024.0 * 1024.0)
+    except (OSError, ValueError, IndexError):
+        pass
+    return None
+
+
+def _start_rss_watchdog(limit_gb: float) -> Optional[threading.Event]:
+    """Start a background resident-memory watchdog thread that exits(3) above limit_gb."""
+    if not limit_gb or limit_gb <= 0:
+        return None
+    stop_ev = threading.Event()
+
+    def _watch() -> None:
+        while not stop_ev.wait(0.5):
+            rss = _read_proc_rss_gib()
+            if rss is not None and rss > float(limit_gb):
+                sys.stderr.write(
+                    f"[watchdog] resident memory {rss:.2f} GiB exceeded --max-rss-gb {float(limit_gb):g}; exiting\n"
+                )
+                sys.stderr.flush()
+                os._exit(3)
+
+    th = threading.Thread(target=_watch, daemon=True)
+    th.start()
+    return stop_ev
+
 
 I2 = np.eye(2, dtype=np.complex128)
 PX = np.array([[0.0, 1.0], [1.0, 0.0]], dtype=np.complex128)
@@ -1207,6 +1317,7 @@ def _apply_op_qrack(sim: Any, kind: str, qs: Tuple[int, ...], payload: Any) -> N
 
 _ACE_LINEAGE: Dict[str, Any] = {}
 _ACE_GEOM_CACHE: Dict[Tuple[Any, ...], Dict[str, Any]] = {}
+_ACE_GEOM_ENUM_CACHE: Dict[Tuple[Any, ...], List[Dict[str, Any]]] = {}
 
 
 def _colocate_ace_authority(self: Any, lq1: Any, hq1: Any, lq2: Any, hq2: Any) -> None:
@@ -1252,6 +1363,124 @@ def _install_ace_authority_rule(rule: str) -> None:
     cls._update_lineage = colocated
 
 
+def _inspect_ace_layout(
+    n_qubits: int,
+    lrc: int,
+    lrr: int,
+    eff_torus: bool,
+    is_1d: bool,
+    ace_error_detection: bool,
+    ace_boundary_rep: bool,
+    ace_crossbars: bool,
+) -> Tuple[Tuple[Tuple[Tuple[int, int], ...], ...], Dict[str, Any]]:
+    sim = QrackAceBackend(
+        int(n_qubits),
+        long_range_columns=int(lrc),
+        long_range_rows=int(lrr),
+        is_torus=bool(eff_torus),
+        is_1d_chain=bool(is_1d),
+        is_gpu=False,
+        is_error_detection=bool(ace_error_detection),
+        is_boundary_repetition_code=bool(ace_boundary_rep),
+        use_crossbars=bool(ace_crossbars),
+    )
+    unpack = [tuple(tuple(int(x) for x in e) for e in sim._unpack(lq)) for lq in range(n_qubits)]
+    sims_list = getattr(sim, "sim", None)
+    if sims_list:
+        widths = sorted((int(x.num_qubits()) for x in sims_list), reverse=True)
+    else:
+        cnts = collections.Counter(sid for u in unpack for sid, _ in u)
+        widths = sorted(cnts.values(), reverse=True)
+    bnd_sites = frozenset(lq for lq, u in enumerate(unpack) if len(u) > 1)
+    bnd = len(bnd_sites)
+    patch_map = collections.Counter(sid for u in unpack for sid, _ in u)
+    if bnd > 0 and len(patch_map) > 1:
+        patches = len(patch_map) - (1 if ace_crossbars else 0)
+    else:
+        patches = len(patch_map)
+    widest = max(widths) if widths else n_qubits
+    ratio = (n_qubits - bnd) / bnd if bnd > 0 else 0.0
+    cmap = frozenset(sim.get_logical_coupling_map())
+    info = {
+        "lrc": int(lrc),
+        "lrr": int(lrr),
+        "is_torus": bool(eff_torus),
+        "is_1d_chain": bool(is_1d),
+        "patches": max(1, int(patches)),
+        "widths": list(widths),
+        "widest_patch": int(widest),
+        "boundary_qubits": int(bnd),
+        "bulk_to_boundary": float(ratio),
+        "bnd_sites": bnd_sites,
+        "site_sims": [frozenset(sid for sid, _ in u) for u in unpack],
+        "cmap": cmap,
+    }
+    return tuple(unpack), info
+
+
+def enumerate_ace_geometries(
+    n_qubits: int,
+    topology: str = "rrg",
+    ace_lrc: int = 0,
+    ace_lrr: int = 0,
+    ace_torus: bool = False,
+    ace_error_detection: bool = False,
+    ace_boundary_rep: bool = False,
+    ace_crossbars: bool = True,
+) -> List[Dict[str, Any]]:
+    """Enumerate distinct QrackAceBackend layouts across the register's (lrc, lrr) space."""
+    _need_qrack()
+    is_1d = topology == "ring1d"
+    eff_torus = True if (is_1d and not ace_torus and ace_lrc == 0) else bool(ace_torus)
+    if ace_lrc > 0 and ace_lrr > 0:
+        _, info = _inspect_ace_layout(
+            n_qubits, ace_lrc, ace_lrr, eff_torus, is_1d, ace_error_detection, ace_boundary_rep, ace_crossbars
+        )
+        return [info]
+
+    ekey = (int(n_qubits), is_1d, eff_torus, bool(ace_error_detection), bool(ace_boundary_rep), bool(ace_crossbars))
+    if ekey in _ACE_GEOM_ENUM_CACHE:
+        return _ACE_GEOM_ENUM_CACHE[ekey]
+
+    if is_1d:
+        cand_pairs = [(c, 1) for c in range(2, min(n_qubits, 16) + 1)] + [(2, 2)]
+    else:
+        try:
+            probe = QrackAceBackend(
+                int(n_qubits),
+                is_torus=bool(eff_torus),
+                is_1d_chain=False,
+                is_gpu=False,
+                is_error_detection=bool(ace_error_detection),
+                is_boundary_repetition_code=bool(ace_boundary_rep),
+                use_crossbars=bool(ace_crossbars),
+            )
+            C = max(2, int(probe.get_row_length()))
+            R = max(1, int(probe.get_column_length()))
+            del probe
+        except Exception:  # noqa: BLE001
+            C = R = min(10, max(2, n_qubits))
+        cs = range(1, min(C, 36) + 1) if R == 1 else range(1, min(C, 14) + 1)
+        rs = range(1, min(R, 14) + 1)
+        cand_pairs = sorted(((c, r) for r in rs for c in cs), key=lambda cr: (cr[0] + cr[1], cr[0], cr[1]))
+
+    rows: List[Dict[str, Any]] = []
+    seen: set = set()
+    for lrc, lrr in cand_pairs:
+        try:
+            sig, info = _inspect_ace_layout(
+                n_qubits, lrc, lrr, eff_torus, is_1d, ace_error_detection, ace_boundary_rep, ace_crossbars
+            )
+            if sig not in seen:
+                seen.add(sig)
+                rows.append(info)
+        except Exception:  # noqa: BLE001
+            continue
+
+    _ACE_GEOM_ENUM_CACHE[ekey] = rows
+    return rows
+
+
 def select_ace_geometry(
     n_qubits: int,
     topology: str = "rrg",
@@ -1271,78 +1500,139 @@ def select_ace_geometry(
     if key in _ACE_GEOM_CACHE:
         return _ACE_GEOM_CACHE[key]
 
+    rows = enumerate_ace_geometries(
+        n_qubits,
+        topology=topology,
+        ace_lrc=ace_lrc,
+        ace_lrr=ace_lrr,
+        ace_torus=ace_torus,
+        ace_error_detection=ace_error_detection,
+        ace_boundary_rep=ace_boundary_rep,
+        ace_crossbars=ace_crossbars,
+    )
+
     best: Optional[Tuple[Tuple[Any, ...], Dict[str, Any]]] = None
     fallback: Optional[Tuple[Tuple[Any, ...], Dict[str, Any]]] = None
-    if ace_lrc > 0 and ace_lrr > 0:
-        cand_pairs = [(ace_lrc, ace_lrr)]
-    elif is_1d:
-        cand_pairs = [(c, 1) for c in range(2, min(n_qubits, 8) + 1)] + [(2, 2)]
-    else:
-        max_r = min(8, max(2, n_qubits))
-        cand_pairs = [(c, r) for r in range(2, max_r + 1) for c in range(2, max_r + 1)]
-
-    for lrc, lrr in cand_pairs:
-        try:
-            sim = QrackAceBackend(
-                int(n_qubits),
-                long_range_columns=int(lrc),
-                long_range_rows=int(lrr),
-                is_torus=bool(eff_torus),
-                is_1d_chain=bool(is_1d),
-                is_gpu=False,
-                is_error_detection=bool(ace_error_detection),
-                is_boundary_repetition_code=bool(ace_boundary_rep),
-                use_crossbars=bool(ace_crossbars),
-            )
-            unpack = [sim._unpack(lq) for lq in range(n_qubits)]
-            sims_list = getattr(sim, "sim", None)
-            if sims_list:
-                widths = sorted((int(x.num_qubits()) for x in sims_list), reverse=True)
-            else:
-                cnts = collections.Counter(sid for u in unpack for sid, _ in u)
-                widths = sorted(cnts.values(), reverse=True)
-            bnd_sites = frozenset(lq for lq, u in enumerate(unpack) if len(u) > 1)
-            bnd = len(bnd_sites)
-            patch_map = collections.Counter(sid for u in unpack for sid, _ in u)
-            if bnd > 0 and len(patch_map) > 1:
-                patches = len(patch_map) - (1 if ace_crossbars else 0)
-            else:
-                patches = len(patch_map)
-            widest = max(widths) if widths else n_qubits
-            ratio = (n_qubits - bnd) / bnd if bnd > 0 else 0.0
-            cmap = frozenset(sim.get_logical_coupling_map())
-            info = {
-                "lrc": int(lrc),
-                "lrr": int(lrr),
-                "is_torus": bool(eff_torus),
-                "is_1d_chain": bool(is_1d),
-                "patches": max(1, int(patches)),
-                "widest_patch": int(widest),
-                "boundary_qubits": int(bnd),
-                "bulk_to_boundary": float(ratio),
-                "bnd_sites": bnd_sites,
-                "site_sims": [frozenset(sid for sid, _ in u) for u in unpack],
-                "cmap": cmap,
-            }
-            is_multi = 1 if (patches >= 2 and bnd > 0) else 0
-            fb_score = (is_multi, -abs(widest - ace_max_width), -widest, ratio, -lrc, -lrr)
-            if fallback is None or fb_score > fallback[0]:
-                fallback = (fb_score, info)
-            if ace_lrc > 0 and ace_lrr > 0:
-                best = ((1,), info)
-                break
-            if is_multi and widest <= ace_max_width:
-                sc = (ratio, -abs(patches - 2), -widest, -lrc, -lrr)
-                if best is None or sc > best[0]:
-                    best = (sc, info)
-        except Exception:
-            continue
+    for info in rows:
+        patches = info["patches"]
+        bnd = info["boundary_qubits"]
+        widest = info["widest_patch"]
+        ratio = info["bulk_to_boundary"]
+        lrc, lrr = info["lrc"], info["lrr"]
+        is_multi = 1 if (patches >= 2 and bnd > 0) else 0
+        fb_score = (is_multi, -abs(widest - ace_max_width), -widest, ratio, -lrc, -lrr)
+        if fallback is None or fb_score > fallback[0]:
+            fallback = (fb_score, info)
+        if ace_lrc > 0 and ace_lrr > 0:
+            best = ((1,), info)
+            break
+        if is_multi and (ace_max_width <= 0 or widest <= ace_max_width):
+            sc = (ratio, -abs(patches - 2), -widest, -lrc, -lrr)
+            if best is None or sc > best[0]:
+                best = (sc, info)
 
     chosen = best[1] if best is not None else (fallback[1] if fallback is not None else None)
     if chosen is None:
         raise RuntimeError(f"Failed to configure QrackAceBackend for n_qubits={n_qubits}")
     _ACE_GEOM_CACHE[key] = chosen
     return chosen
+
+
+def plan_otoc_ace(
+    n_qubits: int,
+    topology: str = "rrg",
+    ace_max_width: int = 28,
+    ace_lrc: int = 0,
+    ace_lrr: int = 0,
+    ace_torus: bool = False,
+    ace_error_detection: bool = False,
+    ace_boundary_rep: bool = False,
+    vram_gb: Optional[float] = None,
+    gtt_gb: float = 0.0,
+    host_gb: Optional[float] = None,
+    max_alloc_gb: Optional[float] = None,
+    ab: Optional[int] = None,
+) -> Dict[str, Any]:
+    """Plan QrackAceBackend multi-patch layouts against VRAM/GTT or host RAM budgets without allocating dense statevectors."""
+    raw_rows = enumerate_ace_geometries(
+        n_qubits,
+        topology=topology,
+        ace_lrc=ace_lrc,
+        ace_lrr=ace_lrr,
+        ace_torus=ace_torus,
+        ace_error_detection=ace_error_detection,
+        ace_boundary_rep=ace_boundary_rep,
+        ace_crossbars=True,
+    )
+    cap_w = int(ace_max_width) if ace_max_width and ace_max_width > 0 else int(n_qubits)
+    candidates: List[Dict[str, Any]] = []
+    best_fit: Optional[Tuple[Tuple[Any, ...], Dict[str, Any]]] = None
+    best_any: Optional[Tuple[Tuple[Any, ...], Dict[str, Any]]] = None
+
+    for info in raw_rows:
+        widths = list(info["widths"])
+        widest = int(info["widest_patch"])
+        patches = int(info["patches"])
+        bnd = int(info["boundary_qubits"])
+        is_multi = patches >= 2 and bnd > 0
+        dense_gib = round(dense_gb(widths, ab), 4)
+        compose_gib = (0.5 * patch_gib(max(widths), ab)) if widths else 0.0
+        host_gib = round(dense_gib + compose_gib + HOST_OVERHEAD_GIB, 4)
+        gpu_split = (
+            die_split(widths, float(vram_gb), float(gtt_gb), max_alloc_gb=max_alloc_gb, ab=ab)
+            if vram_gb is not None
+            else None
+        )
+        mem_ok = bool(gpu_split["fits"]) if gpu_split is not None else (host_gb is None or host_gib <= float(host_gb))
+        width_ok = widest <= cap_w
+        fits = bool(is_multi and mem_ok and width_ok)
+        row = {
+            "lrc": int(info["lrc"]),
+            "lrr": int(info["lrr"]),
+            "is_torus": bool(info["is_torus"]),
+            "patches": patches,
+            "widths": widths,
+            "widest_patch": widest,
+            "boundary_qubits": bnd,
+            "bulk_to_boundary": round(float(info["bulk_to_boundary"]), 4),
+            "dense_gib": dense_gib,
+            "host_gib": host_gib,
+            "gpu_split": gpu_split,
+            "mem_gib": round(gpu_split["total"], 4) if gpu_split is not None else host_gib,
+            "fits": fits,
+        }
+        candidates.append(row)
+        rank = (1 if is_multi else 0, float(info["bulk_to_boundary"]), -abs(patches - 2), -widest, -row["lrc"], -row["lrr"])
+        if fits and (best_fit is None or rank > best_fit[0]):
+            best_fit = (rank, row)
+        fb_rank = (1 if is_multi else 0, -abs(widest - cap_w), -widest, float(info["bulk_to_boundary"]), -row["lrc"], -row["lrr"])
+        if best_any is None or fb_rank > best_any[0]:
+            best_any = (fb_rank, row)
+
+    chosen = best_fit[1] if best_fit is not None else (best_any[1] if best_any is not None else None)
+    if chosen is None:
+        raise RuntimeError(f"No ACE layouts found for n_qubits={n_qubits}")
+    return {
+        "engine": "ace",
+        "n_qubits": int(n_qubits),
+        "topology": topology,
+        "ace_max_width": cap_w,
+        "ace_error_detection": bool(ace_error_detection),
+        "fits": bool(best_fit is not None),
+        "lrc": chosen["lrc"],
+        "lrr": chosen["lrr"],
+        "patches": chosen["patches"],
+        "widths": chosen["widths"],
+        "widest_patch": chosen["widest_patch"],
+        "boundary_qubits": chosen["boundary_qubits"],
+        "bulk_to_boundary": chosen["bulk_to_boundary"],
+        "dense_gib": chosen["dense_gib"],
+        "host_gib": chosen["host_gib"],
+        "gpu_split": chosen["gpu_split"],
+        "mem_gib": chosen["mem_gib"],
+        "selected": chosen,
+        "candidates": sorted(candidates, key=lambda c: (c["widest_patch"], -c["bulk_to_boundary"], c["lrc"], c["lrr"])),
+    }
 
 
 def place_qubits_on_ace(
@@ -1641,6 +1931,316 @@ def partition_loom_chips(
     return chip_of
 
 
+def plan_otoc_loom(
+    n_qubits: int,
+    ops: Sequence[Tuple[str, Tuple[int, ...], Any]] = (),
+    qm: int = 0,
+    loom_mode: str = "ghost",
+    loom_chips: int = 2,
+    loom_inside: str = "qrack",
+    ghost_hops: int = 1,
+    ghost_max_width: int = 26,
+    ace_max_width: int = 16,
+    ace_error_detection: bool = False,
+    graph: Optional[Dict[str, Any]] = None,
+    vram_gb: Optional[float] = None,
+    gtt_gb: float = 0.0,
+    host_gb: Optional[float] = None,
+    max_alloc_gb: Optional[float] = None,
+    ab: Optional[int] = None,
+) -> Dict[str, Any]:
+    """Compute exact Loom chip partitioning, ghost halo assignment, gate coverage, and memory plan without allocating dense SV."""
+    n_q = int(n_qubits)
+    n_chips = max(1, min(int(loom_chips), n_q))
+    chip_of = partition_loom_chips(n_q, n_chips, graph=graph, qm=qm, ops=ops)
+
+    chip_members: List[List[int]] = [[] for _ in range(n_chips)]
+    local_of = [0] * n_q
+    for q in range(n_q):
+        c = chip_of[q]
+        local_of[q] = len(chip_members[c])
+        chip_members[c].append(q)
+    base_widths = [len(m) for m in chip_members]
+    chip_widths = list(base_widths)
+
+    adj_w: List[collections.Counter] = [collections.Counter() for _ in range(n_q)]
+    two_q_weights: List[Tuple[int, int, int]] = []
+    for kind, qs, _ in ops:
+        if kind in ("rzz", "u1") and len(qs) == 2 and qs[0] != qs[1]:
+            w_op = 3 if kind == "u1" else 1
+            u, v = int(qs[0]), int(qs[1])
+            adj_w[u][v] += w_op
+            adj_w[v][u] += w_op
+            two_q_weights.append((u, v, w_op))
+    if graph is not None and graph.get("edges"):
+        for u, v in graph["edges"]:
+            u_i, v_i = int(u), int(v)
+            if adj_w[u_i][v_i] == 0:
+                adj_w[u_i][v_i] = 1
+                adj_w[v_i][u_i] = 1
+            if not two_q_weights:
+                two_q_weights.append((u_i, v_i, 1))
+
+    ghost_of: Dict[int, List[Tuple[int, int]]] = {}
+    if loom_mode == "ghost" and int(ghost_hops) >= 1:
+        for c in range(n_chips):
+            held = set(chip_members[c])
+            for _hop in range(int(ghost_hops)):
+                cand_scores: Dict[int, int] = collections.Counter()
+                for q in held:
+                    for nb, w in adj_w[q].items():
+                        if nb not in held:
+                            cand_scores[nb] += w
+                for nb, _ in sorted(cand_scores.items(), key=lambda kv: (-kv[1], kv[0])):
+                    if chip_widths[c] >= int(ghost_max_width):
+                        break
+                    ghost_of.setdefault(nb, []).append((c, chip_widths[c]))
+                    chip_widths[c] += 1
+                    held.add(nb)
+
+    # Exact gate/edge coverage metrics matching run_otoc_loom's execution loop
+    reps_chips: List[set] = [{chip_of[q]} | {gc for gc, _ in ghost_of.get(q, ())} for q in range(n_q)]
+    cross_chip_rzz = 0
+    exact_home_cross_rzz = 0
+    any_ghost_cross_rzz = 0
+    ghosted_rzz_est = 0
+    meanfield_rzz_est = 0
+    covered_endpoints = 0
+    for u, v, w_op in two_q_weights:
+        cu, cv = chip_of[u], chip_of[v]
+        if cu == cv:
+            continue
+        cross_chip_rzz += w_op
+        if loom_mode == "cut":
+            continue
+        u_in_cv = cv in reps_chips[u]
+        v_in_cu = cu in reps_chips[v]
+        if u_in_cv:
+            covered_endpoints += w_op
+        if v_in_cu:
+            covered_endpoints += w_op
+        if u_in_cv and v_in_cu:
+            exact_home_cross_rzz += w_op
+        if u_in_cv or v_in_cu:
+            any_ghost_cross_rzz += w_op
+        for c in (reps_chips[u] | reps_chips[v]):
+            if c in reps_chips[u] and c in reps_chips[v]:
+                ghosted_rzz_est += w_op
+            else:
+                meanfield_rzz_est += w_op
+
+    ghost_coverage = (
+        1.0
+        if cross_chip_rzz == 0
+        else (round(exact_home_cross_rzz / cross_chip_rzz, 4) if loom_mode == "ghost" else 0.0)
+    )
+    endpoint_coverage = (
+        1.0
+        if cross_chip_rzz == 0
+        else (round(covered_endpoints / (2 * cross_chip_rzz), 4) if loom_mode != "cut" else 0.0)
+    )
+
+    sim_widths: List[int] = []
+    if loom_inside == "ace" and HAVE_QRACK:
+        for w in chip_widths:
+            g_c = select_ace_geometry(
+                max(4, int(w)),
+                topology="grid2d",
+                ace_max_width=ace_max_width,
+                ace_error_detection=ace_error_detection,
+            )
+            sim_widths.extend(int(x) for x in g_c["widths"])
+    else:
+        sim_widths = list(chip_widths)
+
+    dense_gib = round(dense_gb(sim_widths, ab), 4)
+    compose_gib = (0.5 * patch_gib(max(sim_widths), ab)) if sim_widths else 0.0
+    host_gib = round(dense_gib + compose_gib + HOST_OVERHEAD_GIB, 4)
+    gpu_split = (
+        die_split(sim_widths, float(vram_gb), float(gtt_gb), max_alloc_gb=max_alloc_gb, ab=ab)
+        if vram_gb is not None
+        else None
+    )
+    fits = bool(gpu_split["fits"]) if gpu_split is not None else (host_gb is None or host_gib <= float(host_gb))
+    ghosts_per_chip = [w - b for w, b in zip(chip_widths, base_widths)]
+
+    return {
+        "engine": "loom",
+        "n_qubits": n_q,
+        "loom_mode": loom_mode,
+        "loom_chips": n_chips,
+        "loom_inside": loom_inside,
+        "ghost_hops": int(ghost_hops) if loom_mode == "ghost" else 0,
+        "ghost_max_width": int(ghost_max_width),
+        "chip_of": chip_of,
+        "chip_members": chip_members,
+        "local_of": local_of,
+        "base_widths": base_widths,
+        "chip_widths": chip_widths,
+        "widest_chip": max(chip_widths) if chip_widths else 0,
+        "sim_widths": sim_widths,
+        "widest_sim": max(sim_widths) if sim_widths else 0,
+        "ghost_of": ghost_of,
+        "ghosts_per_chip": ghosts_per_chip,
+        "total_ghosts": sum(ghosts_per_chip),
+        "cross_chip_rzz": cross_chip_rzz,
+        "exact_home_cross_rzz": exact_home_cross_rzz,
+        "any_ghost_cross_rzz": any_ghost_cross_rzz,
+        "ghosted_rzz_est": ghosted_rzz_est,
+        "meanfield_rzz_est": meanfield_rzz_est,
+        "ghost_coverage": ghost_coverage,
+        "endpoint_coverage": endpoint_coverage,
+        "dense_gib": dense_gib,
+        "host_gib": host_gib,
+        "gpu_split": gpu_split,
+        "mem_gib": round(gpu_split["total"], 4) if gpu_split is not None else host_gib,
+        "fits": fits,
+    }
+
+
+def plan_otoc_bridge(
+    n_qubits: int,
+    bonds: int = 4,
+    bridge_patches: int = 2,
+    bridge_wrap: bool = False,
+    vram_gb: Optional[float] = None,
+    gtt_gb: float = 0.0,
+    host_gb: Optional[float] = None,
+    max_alloc_gb: Optional[float] = None,
+    ab: Optional[int] = None,
+) -> Dict[str, Any]:
+    """Plan QrackBridge seam-truncated patch widths and memory against VRAM/host budgets."""
+    n_q = int(n_qubits)
+    p_cnt = max(1, min(int(bridge_patches), n_q))
+    use_wrap = bool(bridge_wrap and p_cnt >= 3)
+    b = max(0, int(bonds))
+    base_sizes = [len(sl) for sl in np.array_split(np.arange(n_q), p_cnt)]
+    widths: List[int] = []
+    for idx, sz in enumerate(base_sizes):
+        if p_cnt <= 1:
+            seam_b = 0
+        elif use_wrap or (0 < idx < p_cnt - 1):
+            seam_b = 2 * b
+        else:
+            seam_b = b
+        widths.append(int(sz + seam_b))
+    dense_gib = round(dense_gb(widths, ab), 4)
+    compose_gib = (0.5 * patch_gib(max(widths), ab)) if widths else 0.0
+    host_gib = round(dense_gib + compose_gib + HOST_OVERHEAD_GIB, 4)
+    gpu_split = (
+        die_split(widths, float(vram_gb), float(gtt_gb), max_alloc_gb=max_alloc_gb, ab=ab)
+        if vram_gb is not None
+        else None
+    )
+    fits = bool(gpu_split["fits"]) if gpu_split is not None else (host_gb is None or host_gib <= float(host_gb))
+    return {
+        "engine": "bridge",
+        "n_qubits": n_q,
+        "bonds": b,
+        "bridge_patches": p_cnt,
+        "bridge_wrap": use_wrap,
+        "base_sizes": base_sizes,
+        "widths": widths,
+        "widest_patch": max(widths) if widths else 0,
+        "dense_gib": dense_gib,
+        "host_gib": host_gib,
+        "gpu_split": gpu_split,
+        "mem_gib": round(gpu_split["total"], 4) if gpu_split is not None else host_gib,
+        "fits": fits,
+    }
+
+
+def plan_otoc_qrack(
+    n_qubits: int,
+    vram_gb: Optional[float] = None,
+    n_gpus: int = 1,
+    gtt_gb: float = 0.0,
+    host_gb: Optional[float] = None,
+    max_alloc_gb: Optional[float] = None,
+    ab: Optional[int] = None,
+) -> Dict[str, Any]:
+    """Plan full-Hilbert-space QrackSimulator / QPager memory footprint and GPU/CPU fit."""
+    n_q = int(n_qubits)
+    state_gib = patch_gib(n_q, ab)
+    single_ok = (max_alloc_gb is None) or (state_gib <= float(max_alloc_gb))
+    resident_gpu = bool(
+        vram_gb is not None
+        and (3.0 * state_gib <= float(vram_gb))
+        and (2.0 * state_gib <= float(vram_gb) - GTT_RESERVE_GB)
+        and single_ok
+    )
+    paged_gpu = bool(
+        vram_gb is not None
+        and (2.0 * state_gib <= max(1, int(n_gpus)) * max(0.0, float(vram_gb) - GTT_RESERVE_GB))
+    )
+    host_gib = round(1.5 * state_gib + HOST_OVERHEAD_GIB, 4)
+    host_fits = (host_gb is None) or (host_gib <= float(host_gb))
+    if vram_gb is not None:
+        gtt_ok = (not resident_gpu and not paged_gpu and gtt_gb > 0 and state_gib <= float(gtt_gb))
+        fits = bool(resident_gpu or paged_gpu or gtt_ok)
+        mode = "resident_gpu" if resident_gpu else ("paged_gpu" if paged_gpu else ("gtt_gpu" if gtt_ok else "overflow"))
+    else:
+        fits = bool(host_fits)
+        mode = "host_cpu" if host_fits else "overflow"
+    return {
+        "engine": "qrack",
+        "n_qubits": n_q,
+        "state_gib": round(state_gib, 4),
+        "dense_gib": round(state_gib, 4),
+        "host_gib": host_gib,
+        "mem_gib": round(state_gib, 4) if vram_gb is not None else host_gib,
+        "resident_gpu": resident_gpu,
+        "paged_gpu": paged_gpu,
+        "host_fits": host_fits,
+        "fits": fits,
+        "mode": mode,
+    }
+
+
+def plan_otoc_sector(
+    n_qubits: int,
+    charges: Optional[Sequence[int]] = None,
+    k_order: int = 2,
+    host_gb: Optional[float] = None,
+) -> Dict[str, Any]:
+    """Plan exact sparse U(1) sector solver memory across charge sectors."""
+    n_q = int(n_qubits)
+    q_list = list(charges) if charges else list(range(n_q))
+    per_charge: List[Dict[str, Any]] = []
+    fitting: List[int] = []
+    max_peak = 0.0
+    for q in q_list:
+        if q < 0 or q > n_q:
+            continue
+        bound = sector_peak_states_bound(n_q, q, k_order=k_order)
+        peak_gib = round(sector_peak_gib(n_q, q, k_order=k_order), 6)
+        tot_gib = round(peak_gib + HOST_OVERHEAD_GIB, 4)
+        ok = (host_gb is None) or (tot_gib <= float(host_gb))
+        if ok:
+            fitting.append(int(q))
+        max_peak = max(max_peak, tot_gib)
+        per_charge.append(
+            {
+                "q": int(q),
+                "peak_states_bound": int(bound),
+                "peak_gib": peak_gib,
+                "host_gib": tot_gib,
+                "fits": bool(ok),
+            }
+        )
+    all_fit = bool(per_charge) and len(fitting) == len(per_charge)
+    return {
+        "engine": "sector",
+        "n_qubits": n_q,
+        "k": int(k_order),
+        "charges": per_charge,
+        "fitting_charges": fitting,
+        "max_peak_gib": round(max_peak, 4),
+        "mem_gib": round(max_peak, 4),
+        "fits": bool(all_fit if charges else bool(fitting)),
+    }
+
+
 def run_otoc_loom(
     n_qubits: int,
     ops: Sequence[Tuple[str, Tuple[int, ...], Any]],
@@ -1663,45 +2263,25 @@ def run_otoc_loom(
     _need_qrack()
     t0 = time.perf_counter()
     nat_ops = compile_ops_to_trapped_ion(ops, n_qubits) if any(k == "u1" for k, _, _ in ops) else ops
-    n_chips = max(1, min(int(loom_chips), n_qubits))
-    chip_of = partition_loom_chips(n_qubits, n_chips, graph=graph, qm=qm, ops=nat_ops)
-
-    chip_members: List[List[int]] = [[] for _ in range(n_chips)]
-    local_of = [0] * n_qubits
-    for q in range(n_qubits):
-        c = chip_of[q]
-        local_of[q] = len(chip_members[c])
-        chip_members[c].append(q)
-    chip_widths = [len(m) for m in chip_members]
-
-    # Build coupler degree/weight adjacency for greedy multi-hop ghost allocation
-    adj_w: List[collections.Counter] = [collections.Counter() for _ in range(n_qubits)]
-    for kind, qs, _ in nat_ops:
-        if kind == "rzz" and len(qs) == 2 and qs[0] != qs[1]:
-            adj_w[qs[0]][qs[1]] += 1
-            adj_w[qs[1]][qs[0]] += 1
-    if graph is not None and graph.get("edges"):
-        for u, v in graph["edges"]:
-            if adj_w[u][v] == 0:
-                adj_w[u][v] = 1
-                adj_w[v][u] = 1
-
-    ghost_of: Dict[int, List[Tuple[int, int]]] = {}
-    if loom_mode == "ghost" and ghost_hops >= 1:
-        for c in range(n_chips):
-            held = set(chip_members[c])
-            for _hop in range(int(ghost_hops)):
-                cand_scores: Dict[int, int] = collections.Counter()
-                for q in held:
-                    for nb, w in adj_w[q].items():
-                        if nb not in held:
-                            cand_scores[nb] += w
-                for nb, _ in sorted(cand_scores.items(), key=lambda kv: (-kv[1], kv[0])):
-                    if chip_widths[c] >= int(ghost_max_width):
-                        break
-                    ghost_of.setdefault(nb, []).append((c, chip_widths[c]))
-                    chip_widths[c] += 1
-                    held.add(nb)
+    plan_info = plan_otoc_loom(
+        n_qubits,
+        ops=nat_ops,
+        qm=qm,
+        loom_mode=loom_mode,
+        loom_chips=loom_chips,
+        loom_inside=loom_inside,
+        ghost_hops=ghost_hops,
+        ghost_max_width=ghost_max_width,
+        ace_max_width=ace_max_width,
+        ace_error_detection=ace_error_detection,
+        graph=graph,
+    )
+    n_chips = plan_info["loom_chips"]
+    chip_of = plan_info["chip_of"]
+    chip_members = plan_info["chip_members"]
+    local_of = plan_info["local_of"]
+    chip_widths = list(plan_info["chip_widths"])
+    ghost_of = plan_info["ghost_of"]
 
     if loom_inside == "ace":
         sims = []
@@ -2309,106 +2889,196 @@ def _write_jsonl(records: Sequence[Dict[str, Any]], out_path: Optional[str]) -> 
 
 
 def cmd_run(args: argparse.Namespace) -> None:
-    graph = build_matching_graph(
-        args.qubits,
-        degree=args.degree,
-        topology=args.topology,
-        graph_seed=args.graph_seed,
-        l_couplers=getattr(args, "l_couplers", 4),
-        otoc_dist=getattr(args, "otoc_dist", 0),
-    )
-    fwd = sample_forward_cycle_ops(args.qubits, args.depth, graph, gate_seed=args.gate_seed)
-    echo_ops = build_echo_ops(fwd, qb=graph["qb"], qm=graph["qm"], k_order=args.k, light_cone=not args.no_light_cone)
+    if args.gpu and getattr(args, "vram_gb", 0.0) > 0 and getattr(args, "gtt", 0.0) > 0:
+        gtt_env(float(args.vram_gb), float(args.gtt))
 
-    q_list = args.charges if args.charges else list(range(args.qubits if args.z_psi == 1 else args.qubits + 1))
-    use_ops: Any = echo_ops
-    if args.transpile or args.engine in ("qrack", "qbdd", "sdrp", "ace", "bridge", "loom"):
-        use_ops = compile_ops_to_trapped_ion(echo_ops, args.qubits)
-
-    if args.export_qasm:
-        nat = compile_ops_to_trapped_ion(echo_ops, args.qubits)
-        export_split_qasm(
-            nat,
-            graph,
-            Path(args.export_qasm),
-            k_order=args.k,
-            t_cycles=args.depth,
-            z_psi=args.z_psi,
-            qs=q_list,
+    wd_stop = _start_rss_watchdog(getattr(args, "max_rss_gb", 0.0))
+    try:
+        graph = build_matching_graph(
+            args.qubits,
+            degree=args.degree,
+            topology=args.topology,
+            graph_seed=args.graph_seed,
+            l_couplers=getattr(args, "l_couplers", 4),
+            otoc_dist=getattr(args, "otoc_dist", 0),
         )
-        print(f"Exported split OpenQASM 2 to {args.export_qasm} ({sum(1 for x in nat if x[0]=='rzz')} RZZ, {sum(1 for x in nat if x[0]=='u3')} U3)")
+        fwd = sample_forward_cycle_ops(args.qubits, args.depth, graph, gate_seed=args.gate_seed)
+        echo_ops = build_echo_ops(fwd, qb=graph["qb"], qm=graph["qm"], k_order=args.k, light_cone=not args.no_light_cone)
 
-    print(
-        f"Circuit N={args.qubits}, t={args.depth}, k={args.k}, topo={args.topology}(d={graph['degree']}), "
-        f"qm={graph['qm']}, qb={graph['qb']}, diam={graph['diameter']}, engine={args.engine}, ops={len(use_ops)}"
-    )
-    print(f"{'q':>3s} {'val':>11s} {'theory':>11s} {'diff':>10s} {'sec':>8s}")
-    rows: List[Dict[str, Any]] = []
-    for q in q_list:
-        if (q == args.qubits and args.z_psi == 1) or (q == 0 and args.z_psi == -1):
-            continue
-        init_qs = charge_qubits_for_q(graph, q, z_psi=args.z_psi)
-        th = exact_u1_otoc_theory(args.qubits, q, z_psi=args.z_psi)
-        if args.engine == "sector":
-            res = run_otoc_sector_native(echo_ops, init_qs, graph["qm"], z_psi=args.z_psi, n_qubits=args.qubits)
-        else:
-            res = run_otoc_qrack(
-                args.qubits,
-                use_ops,
-                init_qs,
-                graph["qm"],
+        q_list = args.charges if args.charges else list(range(args.qubits if args.z_psi == 1 else args.qubits + 1))
+        use_ops: Any = echo_ops
+        if args.transpile or args.engine in ("qrack", "qbdd", "sdrp", "ace", "bridge", "loom"):
+            use_ops = compile_ops_to_trapped_ion(echo_ops, args.qubits)
+
+        if args.export_qasm:
+            nat = compile_ops_to_trapped_ion(echo_ops, args.qubits)
+            export_split_qasm(
+                nat,
+                graph,
+                Path(args.export_qasm),
+                k_order=args.k,
+                t_cycles=args.depth,
                 z_psi=args.z_psi,
-                engine=args.engine,
-                gpu=args.gpu,
-                sdrp=args.sdrp,
-                bonds=args.bonds,
-                seed=args.gate_seed,
-                graph=graph,
-                bridge_patches=args.bridge_patches,
-                bridge_wrap=args.bridge_wrap,
-                bridge_truncation=args.bridge_truncation,
-                bridge_lazy_bonds=args.bridge_lazy_bonds,
-                bridge_rzz=args.bridge_rzz,
-                bridge_order=args.bridge_order,
-                ace_max_width=args.ace_max_width,
-                ace_lrc=args.ace_lrc,
-                ace_lrr=args.ace_lrr,
-                ace_torus=args.ace_torus,
-                ace_error_detection=args.ace_error_detection,
-                ace_boundary_rep=args.ace_boundary_rep,
-                ace_authority=args.ace_authority,
-                ace_layout=args.ace_layout,
-                loom_mode=args.loom_mode,
-                loom_chips=args.loom_chips,
-                loom_inside=args.loom_inside,
-                ghost_hops=args.ghost_hops,
-                ghost_max_width=args.ghost_max_width,
-                loom_readout=args.loom_readout,
+                qs=q_list,
             )
-        th_v = th["c2"] if args.k == 1 else th["c4"]
-        print(f"{q:3d} {res['val']:11.6f} {th_v:11.6f} {res['val'] - th_v:+10.6f} {res['seconds']:8.3f}")
-        extra = {k: v for k, v in res.items() if k not in ("engine", "val", "seconds")}
-        rows.append(
-            {
-                "cmd": "run",
-                "section": "run_scan",
-                "N": args.qubits,
-                "t": args.depth,
-                "k": args.k,
-                "topology": args.topology,
-                "degree": graph["degree"],
-                "engine": args.engine,
-                "q": q,
-                "nu": q / args.qubits,
-                "z_psi": args.z_psi,
-                "val": res["val"],
-                "theory": th_v,
-                "diff": res["val"] - th_v,
-                "seconds": res["seconds"],
-                **extra,
-            }
+            print(f"Exported split OpenQASM 2 to {args.export_qasm} ({sum(1 for x in nat if x[0]=='rzz')} RZZ, {sum(1 for x in nat if x[0]=='u3')} U3)")
+
+        eff_chips = max(1, min(int(args.loom_chips), args.qubits))
+        eff_patches = max(1, min(int(args.bridge_patches), args.qubits))
+
+        def _matches_run_cfg(rec: Dict[str, Any], q_val: int) -> bool:
+            if (
+                rec.get("cmd") != "run"
+                or rec.get("N") != args.qubits
+                or rec.get("t") != args.depth
+                or rec.get("k") != args.k
+                or rec.get("topology") != args.topology
+                or rec.get("engine") != args.engine
+                or rec.get("z_psi") != args.z_psi
+                or rec.get("q") != q_val
+            ):
+                return False
+            if args.engine == "loom":
+                exp_hops = int(args.ghost_hops) if args.loom_mode == "ghost" else 0
+                if (
+                    rec.get("loom_mode") != args.loom_mode
+                    or rec.get("loom_chips") != eff_chips
+                    or rec.get("loom_inside") != args.loom_inside
+                    or rec.get("ghost_hops") != exp_hops
+                ):
+                    return False
+                if args.loom_mode == "ghost" and "ghost_max_width" in rec:
+                    return rec.get("ghost_max_width") == int(args.ghost_max_width)
+                return True
+            if args.engine == "bridge":
+                return rec.get("bonds") == int(args.bonds) and rec.get("bridge_patches") == eff_patches
+            if args.engine == "ace":
+                if rec.get("ace_layout") != args.ace_layout:
+                    return False
+                if "ace_max_width" in rec:
+                    return rec.get("ace_max_width") == int(args.ace_max_width)
+                return True
+            return True
+
+        resume = bool(getattr(args, "resume", False) and args.out)
+        cached_by_q: Dict[int, Dict[str, Any]] = {}
+        out_fh = None
+        if resume:
+            out_p = Path(args.out)
+            out_p.parent.mkdir(parents=True, exist_ok=True)
+            if out_p.exists():
+                with out_p.open("r", encoding="utf-8") as rfh:
+                    for ln in rfh:
+                        ln = ln.strip()
+                        if not ln:
+                            continue
+                        try:
+                            rec = json.loads(ln)
+                        except ValueError:
+                            continue
+                        qv = rec.get("q")
+                        if isinstance(qv, int) and _matches_run_cfg(rec, qv):
+                            cached_by_q[qv] = rec
+            out_fh = out_p.open("a", encoding="utf-8")
+
+        print(
+            f"Circuit N={args.qubits}, t={args.depth}, k={args.k}, topo={args.topology}(d={graph['degree']}), "
+            f"qm={graph['qm']}, qb={graph['qb']}, diam={graph['diameter']}, engine={args.engine}, ops={len(use_ops)}"
         )
-    _write_jsonl(rows, args.out)
+        print(f"{'q':>3s} {'val':>11s} {'theory':>11s} {'diff':>10s} {'sec':>8s}")
+        rows: List[Dict[str, Any]] = []
+        new_count = 0
+        try:
+            for q in q_list:
+                if (q == args.qubits and args.z_psi == 1) or (q == 0 and args.z_psi == -1):
+                    continue
+                if q in cached_by_q:
+                    rec = cached_by_q[q]
+                    print(
+                        f"{q:3d} {float(rec['val']):11.6f} {float(rec['theory']):11.6f} "
+                        f"{float(rec['diff']):+10.6f} {float(rec['seconds']):8.3f}"
+                    )
+                    rows.append(rec)
+                    continue
+
+                init_qs = charge_qubits_for_q(graph, q, z_psi=args.z_psi)
+                th = exact_u1_otoc_theory(args.qubits, q, z_psi=args.z_psi)
+                if args.engine == "sector":
+                    res = run_otoc_sector_native(echo_ops, init_qs, graph["qm"], z_psi=args.z_psi, n_qubits=args.qubits)
+                else:
+                    res = run_otoc_qrack(
+                        args.qubits,
+                        use_ops,
+                        init_qs,
+                        graph["qm"],
+                        z_psi=args.z_psi,
+                        engine=args.engine,
+                        gpu=args.gpu,
+                        sdrp=args.sdrp,
+                        bonds=args.bonds,
+                        seed=args.gate_seed,
+                        graph=graph,
+                        bridge_patches=args.bridge_patches,
+                        bridge_wrap=args.bridge_wrap,
+                        bridge_truncation=args.bridge_truncation,
+                        bridge_lazy_bonds=args.bridge_lazy_bonds,
+                        bridge_rzz=args.bridge_rzz,
+                        bridge_order=args.bridge_order,
+                        ace_max_width=args.ace_max_width,
+                        ace_lrc=args.ace_lrc,
+                        ace_lrr=args.ace_lrr,
+                        ace_torus=args.ace_torus,
+                        ace_error_detection=args.ace_error_detection,
+                        ace_boundary_rep=args.ace_boundary_rep,
+                        ace_authority=args.ace_authority,
+                        ace_layout=args.ace_layout,
+                        loom_mode=args.loom_mode,
+                        loom_chips=args.loom_chips,
+                        loom_inside=args.loom_inside,
+                        ghost_hops=args.ghost_hops,
+                        ghost_max_width=args.ghost_max_width,
+                        loom_readout=args.loom_readout,
+                    )
+                th_v = th["c2"] if args.k == 1 else th["c4"]
+                print(f"{q:3d} {res['val']:11.6f} {th_v:11.6f} {res['val'] - th_v:+10.6f} {res['seconds']:8.3f}")
+                extra = {k: v for k, v in res.items() if k not in ("engine", "val", "seconds")}
+                if args.engine == "loom":
+                    extra.setdefault("ghost_max_width", int(args.ghost_max_width))
+                elif args.engine == "ace":
+                    extra.setdefault("ace_max_width", int(args.ace_max_width))
+                rec = {
+                    "cmd": "run",
+                    "section": "run_scan",
+                    "N": args.qubits,
+                    "t": args.depth,
+                    "k": args.k,
+                    "topology": args.topology,
+                    "degree": graph["degree"],
+                    "engine": args.engine,
+                    "q": q,
+                    "nu": q / args.qubits,
+                    "z_psi": args.z_psi,
+                    "val": res["val"],
+                    "theory": th_v,
+                    "diff": res["val"] - th_v,
+                    "seconds": res["seconds"],
+                    **extra,
+                }
+                rows.append(rec)
+                if out_fh is not None:
+                    out_fh.write(json.dumps(rec) + "\n")
+                    out_fh.flush()
+                    new_count += 1
+        finally:
+            if out_fh is not None:
+                out_fh.close()
+        if resume:
+            print(f"# resume: {len(cached_by_q)} cached, wrote {new_count} new records to {args.out}")
+        else:
+            _write_jsonl(rows, args.out)
+    finally:
+        if wd_stop is not None:
+            wd_stop.set()
 
 
 def cmd_decomp(args: argparse.Namespace) -> None:
@@ -2610,6 +3280,7 @@ def _read_zenodo_text(zf: Optional[zipfile.ZipFile], base: Optional[Path], rel_p
 
 def cmd_zenodo(args: argparse.Namespace) -> None:
     """Validate against official BlueQubit Zenodo dataset (10.5281/zenodo.24906483)."""
+    wd_stop = _start_rss_watchdog(getattr(args, "max_rss_gb", 0.0))
     zf, base = _open_zenodo_source(args)
     try:
         vals_csv = _read_zenodo_text(zf, base, "N34_seed11685/values.csv").splitlines()
@@ -2622,31 +3293,89 @@ def cmd_zenodo(args: argparse.Namespace) -> None:
         n34_meta = json.loads(_read_zenodo_text(zf, base, "N34_seed11685/meta.json"))
         n64_meta = json.loads(_read_zenodo_text(zf, base, "N64_t14_seed11685/meta.json"))
 
+        resume = bool(getattr(args, "resume", False) and args.out)
+        cached: Dict[Tuple[Any, ...], Dict[str, Any]] = {}
+        out_fh = None
+        if resume:
+            out_p = Path(args.out)
+            out_p.parent.mkdir(parents=True, exist_ok=True)
+            if out_p.exists():
+                with out_p.open("r", encoding="utf-8") as rfh:
+                    for ln in rfh:
+                        ln = ln.strip()
+                        if not ln:
+                            continue
+                        try:
+                            rec = json.loads(ln)
+                        except ValueError:
+                            continue
+                        if rec.get("cmd") == "zenodo":
+                            k = (rec.get("dataset"), rec.get("order"), rec.get("t"), rec.get("q"))
+                            cached[k] = rec
+            out_fh = out_p.open("a", encoding="utf-8")
+
         out_rows = []
-        n34_qs = args.n34_charges if args.n34_charges else [0, 1, 2, 32, 33]
-        print("=== Zenodo N34_seed11685 Validation vs values.csv ===")
-        print(f"{'order':>5s} {'t':>3s} {'q':>3s} {'engine':>8s} {'computed':>11s} {'ref_csv':>11s} {'abs_err':>10s} {'ref_backend'}")
-        for order, t_val in (("C2", 10), ("C4", 10), ("C4", 12), ("C4", 50)):
-            folder = f"{order}_t{t_val}"
-            c_meta = n34_meta["circuits"][folder] if "circuits" in n34_meta and folder in n34_meta["circuits"] else n34_meta
-            qm34 = int(c_meta.get("qm", 0))
-            body_text = _read_zenodo_text(zf, base, f"N34_seed11685/{folder}/body.qasm")
-            n_q, ops = parse_qasm_ops(body_text)
-            sym_blocks, u_final = recover_u1_blocks_from_ops(n_q, ops)
-            for q in n34_qs:
-                if order == "C4" and t_val == 50 and q not in (0, 33):
-                    continue
-                l1_text = _read_zenodo_text(zf, base, f"N34_seed11685/{folder}/layer1_q{q:02d}.qasm")
-                init_qs = [int(x) for x in re.findall(r"x\s+q\[(\d+)\]\s*;", l1_text)]
-                res = run_otoc_sector_sym(sym_blocks, u_final, init_qs, qm34, z_psi=1)
-                ref_val, ref_eng = ref_map[(order, t_val, q)]
-                err = abs(res["val"] - ref_val)
-                print(
-                    f"{order:>5s} {t_val:3d} {q:3d} {'sector':>8s} {res['val']:11.8f} {ref_val:11.8f} "
-                    f"{err:10.2e} {ref_eng}"
+        new_count = 0
+        try:
+            n34_qs = args.n34_charges if args.n34_charges else [0, 1, 2, 32, 33]
+            print("=== Zenodo N34_seed11685 Validation vs values.csv ===")
+            print(f"{'order':>5s} {'t':>3s} {'q':>3s} {'engine':>8s} {'computed':>11s} {'ref_csv':>11s} {'abs_err':>10s} {'ref_backend'}")
+            for order, t_val in (("C2", 10), ("C4", 10), ("C4", 12), ("C4", 50)):
+                folder = f"{order}_t{t_val}"
+                c_meta = n34_meta["circuits"][folder] if "circuits" in n34_meta and folder in n34_meta["circuits"] else n34_meta
+                qm34 = int(c_meta.get("qm", 0))
+                need_load = any(
+                    not (order == "C4" and t_val == 50 and q not in (0, 33))
+                    and ("N34_seed11685", order, t_val, q) not in cached
+                    for q in n34_qs
                 )
-                out_rows.append(
-                    {
+                sym_blocks: Any = None
+                u_final: Any = None
+                if need_load:
+                    body_text = _read_zenodo_text(zf, base, f"N34_seed11685/{folder}/body.qasm")
+                    n_q, ops = parse_qasm_ops(body_text)
+                    sym_blocks, u_final = recover_u1_blocks_from_ops(n_q, ops)
+                for q in n34_qs:
+                    if order == "C4" and t_val == 50 and q not in (0, 33):
+                        continue
+                    ck = ("N34_seed11685", order, t_val, q)
+                    if ck in cached:
+                        row = cached[ck]
+                        rv = row.get("ref")
+                        ae = row.get("abs_err")
+                        rv_s = f"{float(rv):11.8f}" if rv is not None and math.isfinite(float(rv)) else f"{'n/a':>11s}"
+                        ae_s = f"{float(ae):10.2e}" if ae is not None and math.isfinite(float(ae)) else f"{'n/a':>10s}"
+                        print(
+                            f"{order:>5s} {t_val:3d} {q:3d} {'sector':>8s} {float(row['val']):11.8f} {rv_s} "
+                            f"{ae_s} {row.get('ref_backend', 'n/a')}"
+                        )
+                        out_rows.append(row)
+                        continue
+                    try:
+                        l1_text = _read_zenodo_text(zf, base, f"N34_seed11685/{folder}/layer1_q{q:02d}.qasm")
+                    except (KeyError, FileNotFoundError) as exc:
+                        print(f"# skip {folder} q={q}: missing layer1 QASM ({exc})", file=sys.stderr)
+                        continue
+                    init_qs = [int(x) for x in re.findall(r"x\s+q\[(\d+)\]\s*;", l1_text)]
+                    res = run_otoc_sector_sym(sym_blocks, u_final, init_qs, qm34, z_psi=1)
+                    ref_pair = ref_map.get((order, t_val, q))
+                    if ref_pair is not None:
+                        ref_val: Optional[float] = ref_pair[0]
+                        ref_eng = ref_pair[1]
+                        err: Optional[float] = abs(res["val"] - ref_pair[0])
+                        rv_s = f"{ref_val:11.8f}"
+                        ae_s = f"{err:10.2e}"
+                    else:
+                        ref_val = None
+                        ref_eng = "n/a"
+                        err = None
+                        rv_s = f"{'n/a':>11s}"
+                        ae_s = f"{'n/a':>10s}"
+                    print(
+                        f"{order:>5s} {t_val:3d} {q:3d} {'sector':>8s} {res['val']:11.8f} {rv_s} "
+                        f"{ae_s} {ref_eng}"
+                    )
+                    row = {
                         "cmd": "zenodo",
                         "dataset": "N34_seed11685",
                         "order": order,
@@ -2659,22 +3388,42 @@ def cmd_zenodo(args: argparse.Namespace) -> None:
                         "peak_states": res["peak_states"],
                         "seconds": res["seconds"],
                     }
-                )
+                    out_rows.append(row)
+                    if out_fh is not None:
+                        out_fh.write(json.dumps(row) + "\n")
+                        out_fh.flush()
+                        new_count += 1
 
-        print("\n=== Zenodo N64_t14_seed11685 Exact Calibration Tails (Helios circuit) ===")
-        n64_body = _read_zenodo_text(zf, base, "N64_t14_seed11685/body.qasm")
-        n64_q, ops64 = parse_qasm_ops(n64_body)
-        sym64, uf64 = recover_u1_blocks_from_ops(n64_q, ops64)
-        n64_qs = args.n64_charges if args.n64_charges else [0, 1, 2, 62, 63]
-        print(f"{'q':>3s} {'exact_C4':>11s} {'C4_inf(th)':>11s} {'peak_states':>12s} {'sec':>8s}")
-        for q in n64_qs:
-            l1_text = _read_zenodo_text(zf, base, f"N64_t14_seed11685/layer1_q{q:02d}.qasm")
-            init_qs = [int(x) for x in re.findall(r"x\s+q\[(\d+)\]\s*;", l1_text)]
-            res = run_otoc_sector_sym(sym64, uf64, init_qs, n64_meta["qm"], z_psi=1)
-            th = exact_u1_otoc_theory(64, q, z_psi=1)
-            print(f"{q:3d} {res['val']:11.8f} {th['c4']:11.8f} {res['peak_states']:12d} {res['seconds']:8.3f}")
-            out_rows.append(
-                {
+            print("\n=== Zenodo N64_t14_seed11685 Exact Calibration Tails (Helios circuit) ===")
+            n64_qs = args.n64_charges if args.n64_charges else [0, 1, 2, 62, 63]
+            need_n64 = any(("N64_t14_seed11685", "C4", 14, q) not in cached for q in n64_qs)
+            sym64: Any = None
+            uf64: Any = None
+            if need_n64:
+                n64_body = _read_zenodo_text(zf, base, "N64_t14_seed11685/body.qasm")
+                n64_q, ops64 = parse_qasm_ops(n64_body)
+                sym64, uf64 = recover_u1_blocks_from_ops(n64_q, ops64)
+            print(f"{'q':>3s} {'exact_C4':>11s} {'C4_inf(th)':>11s} {'peak_states':>12s} {'sec':>8s}")
+            for q in n64_qs:
+                ck = ("N64_t14_seed11685", "C4", 14, q)
+                if ck in cached:
+                    row = cached[ck]
+                    print(
+                        f"{q:3d} {float(row['val']):11.8f} {float(row['c4_inf']):11.8f} "
+                        f"{int(row['peak_states']):12d} {float(row['seconds']):8.3f}"
+                    )
+                    out_rows.append(row)
+                    continue
+                try:
+                    l1_text = _read_zenodo_text(zf, base, f"N64_t14_seed11685/layer1_q{q:02d}.qasm")
+                except (KeyError, FileNotFoundError) as exc:
+                    print(f"# skip N64_t14 q={q}: missing layer1 QASM ({exc})", file=sys.stderr)
+                    continue
+                init_qs = [int(x) for x in re.findall(r"x\s+q\[(\d+)\]\s*;", l1_text)]
+                res = run_otoc_sector_sym(sym64, uf64, init_qs, n64_meta["qm"], z_psi=1)
+                th = exact_u1_otoc_theory(64, q, z_psi=1)
+                print(f"{q:3d} {res['val']:11.8f} {th['c4']:11.8f} {res['peak_states']:12d} {res['seconds']:8.3f}")
+                row = {
                     "cmd": "zenodo",
                     "dataset": "N64_t14_seed11685",
                     "order": "C4",
@@ -2685,8 +3434,17 @@ def cmd_zenodo(args: argparse.Namespace) -> None:
                     "peak_states": res["peak_states"],
                     "seconds": res["seconds"],
                 }
-            )
-        if args.out:
+                out_rows.append(row)
+                if out_fh is not None:
+                    out_fh.write(json.dumps(row) + "\n")
+                    out_fh.flush()
+                    new_count += 1
+        finally:
+            if out_fh is not None:
+                out_fh.close()
+        if resume:
+            print(f"# resume: {len(cached)} cached, wrote {new_count} new records to {args.out}")
+        elif args.out:
             out_p = Path(args.out)
             out_p.parent.mkdir(parents=True, exist_ok=True)
             with out_p.open("w", encoding="utf-8") as fh:
@@ -2695,6 +3453,351 @@ def cmd_zenodo(args: argparse.Namespace) -> None:
     finally:
         if zf is not None:
             zf.close()
+        if wd_stop is not None:
+            wd_stop.set()
+
+
+def _render_plan_map_png(
+    plan_info: Dict[str, Any],
+    graph: Dict[str, Any],
+    out_path: Path,
+    echo_ops: Sequence[Tuple[str, Tuple[int, ...], Any]] = (),
+    ace_layout: str = "anneal",
+) -> None:
+    """Render a topology & memory-partition plan map PNG (Loom chips/ghosts, ACE patches/seams, or Bridge/Qrack)."""
+    import matplotlib
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+    import matplotlib.lines as mlines
+
+    n_q = int(graph["n_qubits"])
+    topo = str(graph.get("topology", "rrg"))
+    engine = str(plan_info.get("engine", "qrack"))
+    edges = [(int(u), int(v)) for u, v in graph.get("edges", ())]
+    qm, qb = int(graph["qm"]), int(graph["qb"])
+
+    if "cells" in graph and len(graph["cells"]) == n_q:
+        pos = {q: (float(c), -float(r)) for q, (r, c) in enumerate(graph["cells"])}
+    else:
+        pos = {q: (math.cos(2.0 * math.pi * q / n_q), math.sin(2.0 * math.pi * q / n_q)) for q in range(n_q)}
+
+    palette = ["#2563eb", "#ea580c", "#16a34a", "#9333ea", "#0891b2", "#db2777", "#ca8a04", "#4f46e5"]
+    fig, ax = plt.subplots(figsize=(11.5, 6.8), dpi=160)
+    ax.set_facecolor("#fcfcfb")
+    for side in ("top", "right", "bottom", "left"):
+        ax.spines[side].set_visible(False)
+    ax.set_xticks([])
+    ax.set_yticks([])
+
+    node_colors = ["#2563eb"] * n_q
+    halo_colors: Dict[int, List[str]] = {}
+    legend_handles: List[Any] = []
+
+    if engine == "loom":
+        chip_of = plan_info["chip_of"]
+        ghost_of = plan_info.get("ghost_of", {})
+        reps_chips = [{chip_of[q]} | {gc for gc, _ in ghost_of.get(q, ())} for q in range(n_q)]
+        for q in range(n_q):
+            node_colors[q] = palette[chip_of[q] % len(palette)]
+            for gc, _ in ghost_of.get(q, ()):
+                halo_colors.setdefault(q, []).append(palette[gc % len(palette)])
+        for u, v in edges:
+            x0, y0 = pos[u]
+            x1, y1 = pos[v]
+            cu, cv = chip_of[u], chip_of[v]
+            if cu == cv:
+                ax.plot([x0, x1], [y0, y1], color="#d4d3cd", lw=1.0, zorder=1)
+            elif plan_info.get("loom_mode") == "cut":
+                ax.plot([x0, x1], [y0, y1], color="#dc2626", lw=1.8, ls="--", zorder=2)
+            elif (cv in reps_chips[u]) and (cu in reps_chips[v]):
+                ax.plot([x0, x1], [y0, y1], color="#0f766e", lw=2.3, ls="-", zorder=2)
+            else:
+                ax.plot([x0, x1], [y0, y1], color="#d97706", lw=1.8, ls="--", zorder=2)
+        for c in range(int(plan_info["loom_chips"])):
+            legend_handles.append(
+                mlines.Line2D([], [], color=palette[c % len(palette)], marker="o", ls="None", ms=8,
+                              label=f"chip {c} (w={plan_info['chip_widths'][c]})")
+            )
+        legend_handles.extend([
+            mlines.Line2D([], [], color="#0f766e", lw=2.2, label="cross-chip (ghosted)"),
+            mlines.Line2D([], [], color="#d97706", lw=1.8, ls="--", label="cross-chip (mean-field)"),
+            mlines.Line2D([], [], color="#dc2626", lw=1.8, ls="--", label="cross-chip (cut)"),
+        ])
+    elif engine == "ace" and HAVE_QRACK:
+        geom = select_ace_geometry(
+            n_q,
+            topology=topo,
+            ace_lrc=int(plan_info.get("lrc", 0)),
+            ace_lrr=int(plan_info.get("lrr", 0)),
+            ace_max_width=int(plan_info.get("ace_max_width", 28)),
+            ace_error_detection=bool(plan_info.get("ace_error_detection", False)),
+        )
+        nat = compile_ops_to_trapped_ion(echo_ops, n_q) if echo_ops else []
+        q_to_s = place_qubits_on_ace(n_q, nat, geom["cmap"], geom["bnd_sites"], mode=ace_layout)
+        bnd_sites = geom["bnd_sites"]
+        site_sims = geom["site_sims"]
+        for q in range(n_q):
+            sq = q_to_s[q]
+            sids = sorted(site_sims[sq])
+            node_colors[q] = palette[(sids[0] if sids else 0) % len(palette)]
+            if sq in bnd_sites:
+                halo_colors[q] = ["#d97706"]
+        for u, v in edges:
+            x0, y0 = pos[u]
+            x1, y1 = pos[v]
+            su, sv = q_to_s[u], q_to_s[v]
+            seam = (su in bnd_sites) or (sv in bnd_sites) or not bool(site_sims[su] & site_sims[sv])
+            if seam:
+                ax.plot([x0, x1], [y0, y1], color="#dc2626", lw=2.0, ls="--", zorder=2)
+            else:
+                ax.plot([x0, x1], [y0, y1], color="#d4d3cd", lw=1.0, zorder=1)
+        legend_handles.extend([
+            mlines.Line2D([], [], color="#2563eb", marker="o", ls="None", ms=8, label=f"{geom['patches']} ACE patches (w<={geom['widest_patch']})"),
+            mlines.Line2D([], [], color="#d97706", marker="o", mfc="none", mew=2.0, ls="None", ms=10, label=f"seam sites ({geom['boundary_qubits']})"),
+            mlines.Line2D([], [], color="#dc2626", lw=2.0, ls="--", label="cross-seam edge"),
+        ])
+    elif engine == "bridge":
+        p_cnt = int(plan_info.get("bridge_patches", 2))
+        order, _ = _bfs_bridge_order(n_q, echo_ops, qm, graph=graph)
+        patch_of = [0] * n_q
+        for pid, sl in enumerate(np.array_split(np.asarray(order, dtype=int), p_cnt)):
+            for q in sl.tolist():
+                patch_of[q] = pid
+        for q in range(n_q):
+            node_colors[q] = palette[patch_of[q] % len(palette)]
+        for u, v in edges:
+            x0, y0 = pos[u]
+            x1, y1 = pos[v]
+            if patch_of[u] != patch_of[v]:
+                ax.plot([x0, x1], [y0, y1], color="#d97706", lw=2.0, ls="--", zorder=2)
+            else:
+                ax.plot([x0, x1], [y0, y1], color="#d4d3cd", lw=1.0, zorder=1)
+        for pid in range(p_cnt):
+            legend_handles.append(
+                mlines.Line2D([], [], color=palette[pid % len(palette)], marker="o", ls="None", ms=8,
+                              label=f"patch {pid} (w={plan_info['widths'][pid]})")
+            )
+    else:
+        for u, v in edges:
+            x0, y0 = pos[u]
+            x1, y1 = pos[v]
+            ax.plot([x0, x1], [y0, y1], color="#d4d3cd", lw=1.0, zorder=1)
+
+    if graph.get("dropped_physical") and topo in ("nighthawk61", "nighthawk78"):
+        dev_cols = 10 if topo == "nighthawk61" else 12
+        for phys in graph["dropped_physical"]:
+            r_h, c_h = divmod(int(phys), dev_cols)
+            ax.scatter([float(c_h)], [-float(r_h)], marker="x", s=90, color="#6b7280", linewidths=2.0, zorder=3)
+        legend_handles.append(mlines.Line2D([], [], color="#6b7280", marker="x", ls="None", ms=8, label="dropped site"))
+
+    for q, cols in halo_colors.items():
+        x, y = pos[q]
+        for idx, hc in enumerate(cols[:2]):
+            ax.scatter([x], [y], s=260 + idx * 90, facecolors="none", edgecolors=hc, linewidths=2.0, zorder=3)
+
+    xs = [pos[q][0] for q in range(n_q)]
+    ys = [pos[q][1] for q in range(n_q)]
+    ax.scatter(xs, ys, s=135, c=node_colors, edgecolors="#111827", linewidths=0.8, zorder=4)
+    ax.scatter([pos[qm][0]], [pos[qm][1]], s=240, facecolors="none", edgecolors="#111827", marker="s", linewidths=2.2, zorder=5)
+    ax.scatter([pos[qb][0]], [pos[qb][1]], s=240, facecolors="none", edgecolors="#b91c1c", marker="D", linewidths=2.2, zorder=5)
+    legend_handles.extend([
+        mlines.Line2D([], [], color="#111827", marker="s", mfc="none", mew=2.0, ls="None", ms=9, label=f"M (qm={qm})"),
+        mlines.Line2D([], [], color="#b91c1c", marker="D", mfc="none", mew=2.0, ls="None", ms=9, label=f"B (qb={qb})"),
+    ])
+    if n_q <= 80:
+        for q in range(n_q):
+            ax.text(pos[q][0], pos[q][1], str(q), ha="center", va="center", fontsize=6.5, color="#ffffff", fontweight="bold", zorder=6)
+
+    ax.set_aspect("equal")
+    fit_txt = "FITS" if plan_info.get("fits") else "EXCEEDS BUDGET"
+    title_extra = ""
+    if engine == "loom":
+        title_extra = (
+            f" | {plan_info['loom_mode']} ({plan_info['loom_chips']} chips, widest={plan_info['widest_chip']}, "
+            f"ghost cov={100.0 * plan_info['ghost_coverage']:.0f}%)"
+        )
+    elif engine == "ace":
+        title_extra = f" | lrc={plan_info['lrc']}, lrr={plan_info['lrr']}, widest={plan_info['widest_patch']}"
+    elif engine == "bridge":
+        title_extra = f" | {plan_info['bridge_patches']} patches, b={plan_info['bonds']}, widest={plan_info['widest_patch']}"
+    ax.set_title(
+        f"{topo} (N={n_q}) — {engine}{title_extra} | {plan_info.get('mem_gib', 0.0):.2f} GiB [{fit_txt}]",
+        loc="left",
+        fontsize=10.5,
+        pad=12,
+    )
+    if legend_handles:
+        ax.legend(handles=legend_handles, loc="upper left", bbox_to_anchor=(1.02, 1.0), fontsize=8.5, frameon=False)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    fig.savefig(out_path, dpi=160, bbox_inches="tight")
+    plt.close(fig)
+
+
+def cmd_plan(args: argparse.Namespace) -> None:
+    """Estimate memory, partitioning, ghost coverage, and hardware fit without allocating statevectors."""
+    need_graph = (args.engine == "loom") or bool(args.png)
+    graph = (
+        build_matching_graph(
+            args.qubits,
+            degree=args.degree,
+            topology=args.topology,
+            graph_seed=args.graph_seed,
+            l_couplers=getattr(args, "l_couplers", 4),
+            otoc_dist=getattr(args, "otoc_dist", 0),
+        )
+        if need_graph
+        else None
+    )
+    need_ops = (args.engine == "loom") or (bool(args.png) and args.engine in ("ace", "bridge"))
+    echo_ops: List[Tuple[str, Tuple[int, ...], Any]] = []
+    if need_ops and graph is not None:
+        fwd = sample_forward_cycle_ops(args.qubits, args.depth, graph, gate_seed=args.gate_seed)
+        echo_ops = build_echo_ops(fwd, qb=graph["qb"], qm=graph["qm"], k_order=args.k, light_cone=not args.no_light_cone)
+
+    vram_gb = float(args.vram_gb) if (args.vram_gb is not None and args.vram_gb > 0) else None
+    host_gb = float(args.host_gb) if (args.host_gb is not None and args.host_gb > 0) else None
+    max_alloc_gb = float(args.max_alloc_gb) if (args.max_alloc_gb is not None and args.max_alloc_gb > 0) else None
+    ab = int(args.amp_bytes) if (args.amp_bytes is not None and args.amp_bytes > 0) else None
+    gtt_gb = float(getattr(args, "gtt", 0.0) or 0.0)
+
+    if args.engine == "loom":
+        assert graph is not None
+        plan_info = plan_otoc_loom(
+            args.qubits,
+            ops=echo_ops,
+            qm=graph["qm"],
+            loom_mode=args.loom_mode,
+            loom_chips=args.loom_chips,
+            loom_inside=args.loom_inside,
+            ghost_hops=args.ghost_hops,
+            ghost_max_width=args.ghost_max_width,
+            ace_max_width=args.ace_max_width,
+            ace_error_detection=args.ace_error_detection,
+            graph=graph,
+            vram_gb=vram_gb,
+            gtt_gb=gtt_gb,
+            host_gb=host_gb,
+            max_alloc_gb=max_alloc_gb,
+            ab=ab,
+        )
+    elif args.engine == "ace":
+        plan_info = plan_otoc_ace(
+            args.qubits,
+            topology=args.topology,
+            ace_max_width=args.ace_max_width,
+            ace_lrc=args.ace_lrc,
+            ace_lrr=args.ace_lrr,
+            ace_torus=args.ace_torus,
+            ace_error_detection=args.ace_error_detection,
+            ace_boundary_rep=args.ace_boundary_rep,
+            vram_gb=vram_gb,
+            gtt_gb=gtt_gb,
+            host_gb=host_gb,
+            max_alloc_gb=max_alloc_gb,
+            ab=ab,
+        )
+    elif args.engine == "bridge":
+        plan_info = plan_otoc_bridge(
+            args.qubits,
+            bonds=args.bonds,
+            bridge_patches=args.bridge_patches,
+            bridge_wrap=args.bridge_wrap,
+            vram_gb=vram_gb,
+            gtt_gb=gtt_gb,
+            host_gb=host_gb,
+            max_alloc_gb=max_alloc_gb,
+            ab=ab,
+        )
+    elif args.engine == "sector":
+        plan_info = plan_otoc_sector(
+            args.qubits,
+            charges=args.charges,
+            k_order=args.k,
+            host_gb=host_gb,
+        )
+    else:
+        plan_info = plan_otoc_qrack(
+            args.qubits,
+            vram_gb=vram_gb,
+            n_gpus=args.n_gpus,
+            gtt_gb=gtt_gb,
+            host_gb=host_gb,
+            max_alloc_gb=max_alloc_gb,
+            ab=ab,
+        )
+        plan_info["engine"] = args.engine
+
+    if args.png:
+        assert graph is not None
+        _render_plan_map_png(plan_info, graph, Path(args.png), echo_ops=echo_ops, ace_layout=args.ace_layout)
+
+    payload = {
+        k: v
+        for k, v in plan_info.items()
+        if k not in ("chip_members", "ghost_of")
+    }
+    if "ghost_of" in plan_info:
+        payload["ghost_of"] = {str(q): locs for q, locs in plan_info["ghost_of"].items()}
+    payload.update(
+        {
+            "topology": args.topology,
+            "depth": int(args.depth),
+            "k": int(args.k),
+            "qm": int(graph["qm"]) if graph is not None else None,
+            "qb": int(graph["qb"]) if graph is not None else None,
+            "diameter": int(graph["diameter"]) if graph is not None else None,
+            "graph_diameter": int(graph["graph_diameter"]) if graph is not None else None,
+            "vram_gb": vram_gb,
+            "gtt_gb": gtt_gb,
+            "host_gb": host_gb,
+            "amp_bytes": amp_bytes(ab),
+        }
+    )
+
+    if args.json:
+        print(json.dumps(payload, indent=2))
+        return
+
+    fit_str = "FITS" if payload["fits"] else "DOES NOT FIT"
+    print(f"Plan: N={args.qubits} topo={args.topology} depth={args.depth} k={args.k} engine={args.engine} -> {fit_str}")
+    if args.engine == "loom":
+        print(
+            f"  loom={payload['loom_mode']} ({payload['loom_chips']} chips, inside={payload['loom_inside']}), "
+            f"ghost_hops={payload['ghost_hops']}, ghost_max_width={payload['ghost_max_width']}"
+        )
+        print(
+            f"  chip_widths={payload['chip_widths']} (widest={payload['widest_chip']}, "
+            f"total_ghosts={payload['total_ghosts']})"
+        )
+        print(
+            f"  cross_rzz={payload['cross_chip_rzz']}, exact_home={payload['exact_home_cross_rzz']} "
+            f"({100.0 * payload['ghost_coverage']:.1f}%), endpoint_cov={100.0 * payload['endpoint_coverage']:.1f}%, "
+            f"meanfield_est={payload['meanfield_rzz_est']}"
+        )
+        print(f"  dense={payload['dense_gib']:.3f} GiB, mem={payload['mem_gib']:.3f} GiB")
+    elif args.engine == "ace":
+        print(
+            f"  lrc={payload['lrc']}, lrr={payload['lrr']}, patches={payload['patches']}, "
+            f"widest={payload['widest_patch']}, boundary_q={payload['boundary_qubits']}, b2b={payload['bulk_to_boundary']}"
+        )
+        print(f"  widths={payload['widths']}, dense={payload['dense_gib']:.3f} GiB, mem={payload['mem_gib']:.3f} GiB")
+    elif args.engine == "bridge":
+        print(
+            f"  patches={payload['bridge_patches']}, bonds={payload['bonds']}, wrap={payload['bridge_wrap']}, "
+            f"widths={payload['widths']}, mem={payload['mem_gib']:.3f} GiB"
+        )
+    elif args.engine == "sector":
+        print(f"  fitting_charges={payload['fitting_charges']}, max_peak_gib={payload['max_peak_gib']:.4f} GiB")
+        for c in payload["charges"]:
+            mark = "ok" if c["fits"] else "OVER"
+            print(f"    q={c['q']:2d}: <= {c['peak_states_bound']:,} states (~{c['host_gib']:.4f} GiB host) [{mark}]")
+    else:
+        print(
+            f"  mode={payload['mode']}, state={payload['state_gib']:.4f} GiB, "
+            f"host={payload['host_gib']:.4f} GiB, resident_gpu={payload['resident_gpu']}, paged_gpu={payload['paged_gpu']}"
+        )
+    if args.png:
+        print(f"  plan_png={args.png}")
 
 
 def cmd_feasibility(args: argparse.Namespace) -> None:
@@ -3458,6 +4561,10 @@ def build_arg_parser() -> argparse.ArgumentParser:
     pr.add_argument("--no-light-cone", action="store_true")
     pr.add_argument("--transpile", action="store_true")
     pr.add_argument("--export-qasm", type=str, default=None)
+    pr.add_argument("--vram-gb", type=float, default=0.0, help="Device VRAM ceiling (GiB) for optional GTT spill configuration")
+    pr.add_argument("--gtt", type=float, default=0.0, help="Host-mapped GTT spill ceiling (GiB) above VRAM")
+    pr.add_argument("--max-rss-gb", type=float, default=0.0, help="Resident host memory watchdog limit (GiB); 0 disables")
+    pr.add_argument("--resume", action="store_true", help="Resume incrementally from existing --out JSONL")
     pr.add_argument("--out", type=str, default=None)
 
     pd = sub.add_parser("decomp", help="Z_4 random phase-mask diagonal vs coherent OTOC check")
@@ -3495,7 +4602,47 @@ def build_arg_parser() -> argparse.ArgumentParser:
     pz.add_argument("--download", action="store_true")
     pz.add_argument("--n34-charges", type=int, nargs="*", default=None)
     pz.add_argument("--n64-charges", type=int, nargs="*", default=None)
+    pz.add_argument("--max-rss-gb", type=float, default=0.0, help="Resident host memory watchdog limit (GiB); 0 disables")
+    pz.add_argument("--resume", action="store_true", help="Resume incrementally from existing --out JSONL")
     pz.add_argument("--out", type=str, default=None)
+
+    pp = sub.add_parser("plan", help="Plan memory, chip/patch widths, ghost coverage, and hardware fit")
+    pp.add_argument("--engine", type=str, default="loom", choices=list(ENGINES))
+    pp.add_argument("--topology", type=str, default="rrg", choices=list(TOPOLOGIES))
+    pp.add_argument("--qubits", type=int, default=61)
+    pp.add_argument("--depth", type=int, default=12)
+    pp.add_argument("--k", type=int, default=2, choices=[1, 2])
+    pp.add_argument("--degree", type=int, default=5)
+    pp.add_argument("--l-couplers", type=int, default=4)
+    pp.add_argument("--otoc-dist", type=int, default=0)
+    pp.add_argument("--graph-seed", type=int, default=265284248)
+    pp.add_argument("--gate-seed", type=int, default=11685)
+    pp.add_argument("--no-light-cone", action="store_true")
+    pp.add_argument("--vram-gb", type=float, default=None)
+    pp.add_argument("--n-gpus", type=int, default=1)
+    pp.add_argument("--max-alloc-gb", type=float, default=None)
+    pp.add_argument("--gtt", type=float, default=0.0)
+    pp.add_argument("--host-gb", type=float, default=None)
+    pp.add_argument("--amp-bytes", type=int, default=None)
+    pp.add_argument("--ace-max-width", type=int, default=28)
+    pp.add_argument("--ace-lrc", type=int, default=0)
+    pp.add_argument("--ace-lrr", type=int, default=0)
+    pp.add_argument("--ace-torus", action="store_true")
+    pp.add_argument("--ace-error-detection", action="store_true")
+    pp.add_argument("--no-ace-error-detection", dest="ace_error_detection", action="store_false")
+    pp.add_argument("--ace-boundary-rep", action="store_true")
+    pp.add_argument("--ace-layout", type=str, default="anneal", choices=["anneal", "natural"])
+    pp.add_argument("--loom", dest="loom_mode", type=str, default="ghost", choices=["ghost", "mean", "sample", "cut"])
+    pp.add_argument("--loom-chips", type=int, default=6)
+    pp.add_argument("--loom-inside", type=str, default="qrack", choices=["qrack", "ace"])
+    pp.add_argument("--ghost-hops", type=int, default=1)
+    pp.add_argument("--ghost-max-width", type=int, default=26)
+    pp.add_argument("--bonds", type=int, default=4)
+    pp.add_argument("--bridge-patches", type=int, default=2)
+    pp.add_argument("--bridge-wrap", action="store_true")
+    pp.add_argument("--charges", type=int, nargs="*", default=None)
+    pp.add_argument("--json", action="store_true")
+    pp.add_argument("--png", type=str, default=None)
 
     pf = sub.add_parser("feasibility", help="Run multi-engine PyQrack feasibility benchmark -> JSONL")
     pf.add_argument("--zip", type=str, default="/tmp/bq_u1_otoc_circuits.zip")
@@ -3518,6 +4665,8 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
         cmd_mitigate(args)
     elif args.cmd == "zenodo":
         cmd_zenodo(args)
+    elif args.cmd == "plan":
+        cmd_plan(args)
     elif args.cmd == "feasibility":
         cmd_feasibility(args)
     elif args.cmd == "selftest":
