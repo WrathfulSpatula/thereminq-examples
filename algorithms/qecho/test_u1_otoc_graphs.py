@@ -581,6 +581,142 @@ class TestU1OtocGraphs(unittest.TestCase):
             self.assertEqual(len(parsed_log["run_scan"]), 3)
             self.assertEqual({int(r["q"]) for r in parsed_log["run_scan"]}, {0, 1, 4})
 
+            p_wd = subprocess.run(
+                [
+                    sys.executable,
+                    str(QRACK_SCRIPT),
+                    "run",
+                    "--engine",
+                    "sector",
+                    "--qubits",
+                    "16",
+                    "--depth",
+                    "12",
+                    "--charges",
+                    "6",
+                    "7",
+                    "8",
+                    "--max-rss-gb",
+                    "0.001",
+                ],
+                cwd=str(REPO_ROOT),
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+            self.assertEqual(p_wd.returncode, 3)
+            self.assertIn("[watchdog] resident memory", p_wd.stderr)
+
+            p_wd_ok = subprocess.run(
+                [
+                    sys.executable,
+                    str(QRACK_SCRIPT),
+                    "run",
+                    "--engine",
+                    "sector",
+                    "--qubits",
+                    "8",
+                    "--depth",
+                    "4",
+                    "--charges",
+                    "0",
+                    "1",
+                    "--max-rss-gb",
+                    "4.0",
+                ],
+                cwd=str(REPO_ROOT),
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+            self.assertEqual(p_wd_ok.returncode, 0)
+
+            p_miss = subprocess.run(
+                [sys.executable, str(QRACK_SCRIPT), "zenodo", "--zip", str(tmp_dir / "missing_zenodo.zip")],
+                cwd=str(REPO_ROOT),
+                capture_output=True,
+                text=True,
+                timeout=20,
+            )
+            self.assertNotEqual(p_miss.returncode, 0)
+            self.assertIn("Zenodo archive not found", p_miss.stderr)
+
+            import zipfile
+
+            body_qasm = 'OPENQASM 2.0;\ninclude "qelib1.inc";\nqreg q[4];\nrzz(0.3) q[0],q[1];\nrzz(0.2) q[2],q[3];\n'
+            layer1_q0 = 'OPENQASM 2.0;\ninclude "qelib1.inc";\nqreg q[4];\n'
+            layer1_q1 = 'OPENQASM 2.0;\ninclude "qelib1.inc";\nqreg q[4];\nx q[1];\n'
+            syn_zip = tmp_dir / "synthetic_zenodo.zip"
+            with zipfile.ZipFile(syn_zip, "w") as zf:
+                zf.writestr("u1_otoc_circuits/N34_seed11685/values.csv", "order,t,q,val,backend\nC2,10,0,1.0,ref\n")
+                zf.writestr("u1_otoc_circuits/N34_seed11685/meta.json", json.dumps({"qm": 0}))
+                zf.writestr("u1_otoc_circuits/N64_t14_seed11685/meta.json", json.dumps({"qm": 0}))
+                for folder in ("C2_t10", "C4_t10", "C4_t12", "C4_t50"):
+                    zf.writestr(f"u1_otoc_circuits/N34_seed11685/{folder}/body.qasm", body_qasm)
+                    zf.writestr(f"u1_otoc_circuits/N34_seed11685/{folder}/layer1_q00.qasm", layer1_q0)
+                    if folder == "C2_t10":
+                        zf.writestr(f"u1_otoc_circuits/N34_seed11685/{folder}/layer1_q01.qasm", layer1_q1)
+                zf.writestr("u1_otoc_circuits/N64_t14_seed11685/body.qasm", body_qasm)
+                zf.writestr("u1_otoc_circuits/N64_t14_seed11685/layer1_q00.qasm", layer1_q0)
+
+            zen_out = tmp_dir / "zen_resume.jsonl"
+            p_z1 = subprocess.run(
+                [
+                    sys.executable,
+                    str(QRACK_SCRIPT),
+                    "zenodo",
+                    "--zip",
+                    str(syn_zip),
+                    "--n34-charges",
+                    "0",
+                    "1",
+                    "9",
+                    "--n64-charges",
+                    "0",
+                    "5",
+                    "--max-rss-gb",
+                    "4.0",
+                    "--resume",
+                    "--out",
+                    str(zen_out),
+                ],
+                cwd=str(REPO_ROOT),
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+            self.assertEqual(p_z1.returncode, 0, msg=p_z1.stderr)
+            self.assertIn("missing layer1 QASM", p_z1.stderr)
+            self.assertIn("n/a", p_z1.stdout)
+            zen_rows = [json.loads(line) for line in zen_out.read_text(encoding="utf-8").splitlines() if line.strip()]
+            self.assertEqual(len(zen_rows), 6)
+
+            p_z2 = subprocess.run(
+                [
+                    sys.executable,
+                    str(QRACK_SCRIPT),
+                    "zenodo",
+                    "--zip",
+                    str(syn_zip),
+                    "--n34-charges",
+                    "0",
+                    "1",
+                    "9",
+                    "--n64-charges",
+                    "0",
+                    "5",
+                    "--resume",
+                    "--out",
+                    str(zen_out),
+                ],
+                cwd=str(REPO_ROOT),
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+            self.assertEqual(p_z2.returncode, 0, msg=p_z2.stderr)
+            self.assertIn("# resume: 6 cached, wrote 0 new", p_z2.stdout)
+
     def test_colab_notebook_scaling_profiles(self) -> None:
         import json
 
@@ -590,7 +726,7 @@ class TestU1OtocGraphs(unittest.TestCase):
         cells = nb.get("cells", [])
         self.assertGreaterEqual(len(cells), 15)
 
-        probe_src = None
+        code_cells = {}
         for idx, cell in enumerate(cells):
             if cell.get("cell_type") == "code":
                 src = "".join(cell.get("source", []))
@@ -598,9 +734,20 @@ class TestU1OtocGraphs(unittest.TestCase):
                     ast.parse(src)
                 except SyntaxError as exc:
                     self.fail(f"Notebook code cell #{idx} ({cell.get('id')}) failed ast.parse: {exc}")
-                if cell.get("id") == "u1-resource-probe":
-                    probe_src = src
+                if cell.get("id"):
+                    code_cells[cell["id"]] = src
 
+        self.assertIn("u1-fetch", code_cells)
+        self.assertIn('"u1_otoc_colab.ipynb"', code_cells["u1-fetch"])
+        self.assertIn("u1-nighthawk", code_cells)
+        self.assertIn("def _with_depth(", code_cells["u1-nighthawk"])
+        self.assertIn('_with_depth(loom_p["run_args"], NH_DEPTH)', code_cells["u1-nighthawk"])
+        self.assertIn('_with_depth(ace_p["run_args"], NH_DEPTH)', code_cells["u1-nighthawk"])
+        self.assertIn('_with_depth(tp["run_args"], NH_DEPTH)', code_cells["u1-nighthawk"])
+        self.assertIn("u1-plot", code_cells)
+        self.assertIn('globals().get("ZENODO_ZIP"', code_cells["u1-plot"])
+
+        probe_src = code_cells.get("u1-resource-probe")
         self.assertIsNotNone(probe_src, "Missing u1-resource-probe cell in u1_otoc_colab.ipynb")
         marker = "# --- Execute probe & dimensioning ---"
         self.assertIn(marker, probe_src)
