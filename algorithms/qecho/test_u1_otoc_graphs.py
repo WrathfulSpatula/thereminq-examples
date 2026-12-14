@@ -1015,6 +1015,137 @@ class TestU1OtocGraphs(unittest.TestCase):
         )
         self.assertEqual(ns["_extract_json_object"](noisy), {"engine": "loom", "fits": True})
 
+        tracer_src = code_cells.get("u1-plan-maps-tracer")
+        self.assertIsNotNone(tracer_src, "Missing u1-plan-maps-tracer cell in u1_otoc_colab.ipynb")
+        self.assertIn("def _cmd_uses_gpu(", tracer_src)
+        bench_fn_src = (
+            "def _cmd_uses_gpu("
+            + tracer_src.split("def _cmd_uses_gpu(", 1)[1].split("# Render topology & partition plan maps", 1)[0]
+        )
+
+        import re
+        import threading
+        import time
+
+        trace_calls: List[Dict[str, Any]] = []
+        mem_state: Dict[str, Any] = {
+            "phase": "base",
+            "base": {0: 0.0, "host": 1.0},
+            "peak": {0: 0.0, "host": 1.5},
+            "peak_hits": 0,
+            "event": threading.Event(),
+        }
+
+        def fake_device_mem_used_gib(_devs):
+            if mem_state["phase"] == "peak":
+                mem_state["peak_hits"] += 1
+                if mem_state["peak_hits"] >= 2:
+                    mem_state["event"].set()
+                return dict(mem_state["peak"])
+            return dict(mem_state["base"])
+
+        def fake_run_logged(_cmd, timeout=None, on_line=None):
+            mem_state["phase"] = "peak"
+            mem_state["event"].wait(timeout=2.0)
+            return {"rc": 0, "out": "", "seconds": 0.05, "timed_out": False}
+
+        def spy_save_mem_trace(trace, keys, labels, workers, planned, capacity, stem):
+            trace_calls.append(
+                {
+                    "trace_len": len(trace),
+                    "keys": list(keys),
+                    "labels": dict(labels),
+                    "workers": list(workers),
+                    "planned": planned,
+                    "capacity": capacity,
+                    "stem": stem,
+                }
+            )
+
+        tns: Dict[str, Any] = {
+            "re": re,
+            "threading": threading,
+            "time": time,
+            "MEM_TRACE": True,
+            "MEM_TRACE_PER_WORKER": True,
+            "SAMPLE_EVERY_S": 0.005,
+            "SERIES": ["#2563eb", "#ea580c"],
+            "RESOURCE_CONFIG": {"stack": "opencl-gpu", "vram_gib": 14.56, "sys_total_gib": 12.67},
+            "OCL_DEVS": [{"index": 0, "global_mem_gib": 14.56}],
+            "device_mem_used_gib": fake_device_mem_used_gib,
+            "nvidia_worker_mem_gib": lambda: {},
+            "run_logged": fake_run_logged,
+            "_proc_start": lambda pid: pid,
+            "save_mem_trace": spy_save_mem_trace,
+        }
+        exec(bench_fn_src, tns)
+
+        self.assertFalse(tns["_cmd_uses_gpu"](["python", "u1_otoc_qrack.py", "zenodo", "--download"], "opencl-gpu"))
+        self.assertFalse(tns["_cmd_uses_gpu"](["python", "u1_otoc_qrack.py", "--gpu", "zenodo"], "opencl-gpu"))
+        self.assertFalse(
+            tns["_cmd_uses_gpu"](["python", "u1_otoc_qrack.py", "run", "--engine", "sector"], "opencl-gpu")
+        )
+        self.assertFalse(
+            tns["_cmd_uses_gpu"](["python", "u1_otoc_qrack.py", "--gpu", "run", "--engine", "sector"], "opencl-gpu")
+        )
+        self.assertFalse(
+            tns["_cmd_uses_gpu"](["python", "u1_otoc_qrack.py", "--gpu", "run", "--engine=sector"], "opencl-gpu")
+        )
+        self.assertFalse(
+            tns["_cmd_uses_gpu"](["python", "u1_otoc_qrack.py", "run", "--engine", "qrack"], "opencl-gpu")
+        )
+        self.assertTrue(
+            tns["_cmd_uses_gpu"](["python", "u1_otoc_qrack.py", "--gpu", "run", "--engine", "qrack"], "opencl-gpu")
+        )
+        self.assertFalse(
+            tns["_cmd_uses_gpu"](["python", "u1_otoc_qrack.py", "--gpu", "run", "--engine", "qrack"], "system-ram-cpu")
+        )
+
+        # Case 1: CPU-only zenodo command on an opencl-gpu host
+        out_cpu = io.StringIO()
+        with contextlib.redirect_stdout(out_cpu):
+            res_cpu = tns["bench_otoc"](
+                "Zenodo CPU-on-GPU",
+                ["python", "u1_otoc_qrack.py", "zenodo", "--download"],
+                1.0,
+                "data/test_zen",
+            )
+        self.assertEqual(res_cpu["target"], "host")
+        self.assertAlmostEqual(res_cpu["main_used"], 0.5, places=6)
+        self.assertAlmostEqual(res_cpu["gpu_used"], 0.0, places=6)
+        self.assertAlmostEqual(res_cpu["host_used"], 0.5, places=6)
+        self.assertIn("planned=1.00 GiB (host)", out_cpu.getvalue())
+        self.assertIn("peak / planned (host) = 50%", out_cpu.getvalue())
+        self.assertEqual(len(trace_calls), 1)
+        self.assertEqual(trace_calls[0]["keys"], ["host"])
+        self.assertAlmostEqual(trace_calls[0]["planned"], 2.0, places=6)
+        self.assertAlmostEqual(trace_calls[0]["capacity"], 12.67, places=6)
+
+        # Case 2: GPU qrack command on the same opencl-gpu host
+        mem_state["phase"] = "base"
+        mem_state["base"] = {0: 0.1, "host": 1.0}
+        mem_state["peak"] = {0: 2.1, "host": 1.2}
+        mem_state["peak_hits"] = 0
+        mem_state["event"] = threading.Event()
+        out_gpu = io.StringIO()
+        with contextlib.redirect_stdout(out_gpu):
+            res_gpu = tns["bench_otoc"](
+                "RRG GPU Run",
+                ["python", "u1_otoc_qrack.py", "--gpu", "run", "--engine", "qrack"],
+                2.0,
+                "data/test_rrg",
+            )
+        self.assertEqual(res_gpu["target"], "GPU")
+        self.assertAlmostEqual(res_gpu["main_used"], 2.0, places=6)
+        self.assertAlmostEqual(res_gpu["gpu_used"], 2.0, places=6)
+        self.assertAlmostEqual(res_gpu["host_used"], 0.2, places=6)
+        self.assertIn("planned=2.00 GiB (GPU)", out_gpu.getvalue())
+        self.assertIn("peak / planned (GPU) = 100%", out_gpu.getvalue())
+        self.assertEqual(len(trace_calls), 2)
+        self.assertEqual(trace_calls[1]["keys"], [0, "host"])
+        self.assertAlmostEqual(trace_calls[1]["planned"], 2.1, places=6)
+        self.assertAlmostEqual(trace_calls[1]["capacity"], 14.56, places=6)
+
 
 if __name__ == "__main__":
     unittest.main()
