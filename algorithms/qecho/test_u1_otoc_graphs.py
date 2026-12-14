@@ -398,6 +398,27 @@ class TestU1OtocGraphs(unittest.TestCase):
         import json
         import tempfile
 
+        p_redir = subprocess.run(
+            [
+                sys.executable,
+                "-c",
+                (
+                    f"import json, os, sys\nsys.path.insert(0, {str(HERE)!r})\n"
+                    "import u1_otoc_qrack as uq\n"
+                    "with uq._redirect_c_stdout_to_stderr():\n"
+                    "    os.write(1, b'Device #0, Building JIT.\\n')\n"
+                    "print(json.dumps({'ok': True}), flush=True)\n"
+                ),
+            ],
+            cwd=str(REPO_ROOT),
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(json.loads(p_redir.stdout), {"ok": True})
+        self.assertNotIn("Building JIT", p_redir.stdout)
+        self.assertIn("Building JIT", p_redir.stderr)
+
         def run_plan(cli_args):
             proc = subprocess.run(
                 [sys.executable, str(QRACK_SCRIPT), "plan", *cli_args, "--json"],
@@ -406,7 +427,21 @@ class TestU1OtocGraphs(unittest.TestCase):
                 capture_output=True,
                 text=True,
             )
-            return json.loads(proc.stdout)
+            s = proc.stdout.strip()
+            try:
+                return json.loads(s)
+            except json.JSONDecodeError:
+                dec = json.JSONDecoder()
+                pos = s.find("{")
+                while pos >= 0:
+                    try:
+                        obj, _ = dec.raw_decode(s, pos)
+                        if isinstance(obj, dict) and "engine" in obj:
+                            return obj
+                    except json.JSONDecodeError:
+                        pass
+                    pos = s.find("{", pos + 1)
+                raise
 
         p_q28 = run_plan(["--engine", "qrack", "--qubits", "28", "--vram-gb", "15"])
         self.assertTrue(p_q28["fits"])
@@ -973,6 +1008,12 @@ class TestU1OtocGraphs(unittest.TestCase):
             mg3 = ns["dimension_resources"](mg_ram, mg_devs, amp_bytes=8, cpu_cores=mg_cores)
             self.assertEqual(mg3["n_gpus"], 1)
             self.assertEqual(mg3["gpu_indices"], [2])
+
+        noisy = (
+            'Device #0, Building JIT.\nDefault platform: rusticl\n'
+            '{"engine": "loom", "fits": true}\nOpenCL device #0: AMD Radeon Pro VII\n'
+        )
+        self.assertEqual(ns["_extract_json_object"](noisy), {"engine": "loom", "fits": True})
 
 
 if __name__ == "__main__":

@@ -3703,103 +3703,139 @@ def _render_plan_map_png(
     plt.close(fig)
 
 
+@contextlib.contextmanager
+def _redirect_c_stdout_to_stderr():
+    """Send C/C++ libqrack OCLEngine stdout banners to stderr so --json stdout stays pure JSON."""
+    sys.stdout.flush()
+    saved_fd = None
+    try:
+        saved_fd = os.dup(1)
+        os.dup2(2, 1)
+    except OSError:
+        if saved_fd is not None:
+            try:
+                os.close(saved_fd)
+            except OSError:
+                pass
+        yield
+        return
+    try:
+        yield
+    finally:
+        try:
+            sys.stdout.flush()
+        except Exception:  # noqa: BLE001
+            pass
+        try:
+            import ctypes
+
+            ctypes.CDLL(None).fflush(None)
+        except Exception:  # noqa: BLE001
+            pass
+        try:
+            os.dup2(saved_fd, 1)
+        finally:
+            os.close(saved_fd)
+
+
 def cmd_plan(args: argparse.Namespace) -> None:
     """Estimate memory, partitioning, ghost coverage, and hardware fit without allocating statevectors."""
-    need_graph = (args.engine == "loom") or bool(args.png)
-    graph = (
-        build_matching_graph(
-            args.qubits,
-            degree=args.degree,
-            topology=args.topology,
-            graph_seed=args.graph_seed,
-            l_couplers=getattr(args, "l_couplers", 4),
-            otoc_dist=getattr(args, "otoc_dist", 0),
+    with (_redirect_c_stdout_to_stderr() if args.json else contextlib.nullcontext()):
+        need_graph = (args.engine == "loom") or bool(args.png)
+        graph = (
+            build_matching_graph(
+                args.qubits,
+                degree=args.degree,
+                topology=args.topology,
+                graph_seed=args.graph_seed,
+                l_couplers=getattr(args, "l_couplers", 4),
+                otoc_dist=getattr(args, "otoc_dist", 0),
+            )
+            if need_graph
+            else None
         )
-        if need_graph
-        else None
-    )
-    need_ops = (args.engine == "loom") or (bool(args.png) and args.engine in ("ace", "bridge"))
-    echo_ops: List[Tuple[str, Tuple[int, ...], Any]] = []
-    if need_ops and graph is not None:
-        fwd = sample_forward_cycle_ops(args.qubits, args.depth, graph, gate_seed=args.gate_seed)
-        echo_ops = build_echo_ops(fwd, qb=graph["qb"], qm=graph["qm"], k_order=args.k, light_cone=not args.no_light_cone)
+        need_ops = (args.engine == "loom") or (bool(args.png) and args.engine in ("ace", "bridge"))
+        echo_ops: List[Tuple[str, Tuple[int, ...], Any]] = []
+        if need_ops and graph is not None:
+            fwd = sample_forward_cycle_ops(args.qubits, args.depth, graph, gate_seed=args.gate_seed)
+            echo_ops = build_echo_ops(fwd, qb=graph["qb"], qm=graph["qm"], k_order=args.k, light_cone=not args.no_light_cone)
 
-    vram_gb = float(args.vram_gb) if (args.vram_gb is not None and args.vram_gb > 0) else None
-    host_gb = float(args.host_gb) if (args.host_gb is not None and args.host_gb > 0) else None
-    max_alloc_gb = float(args.max_alloc_gb) if (args.max_alloc_gb is not None and args.max_alloc_gb > 0) else None
-    ab = int(args.amp_bytes) if (args.amp_bytes is not None and args.amp_bytes > 0) else None
-    gtt_gb = float(getattr(args, "gtt", 0.0) or 0.0)
+        vram_gb = float(args.vram_gb) if (args.vram_gb is not None and args.vram_gb > 0) else None
+        host_gb = float(args.host_gb) if (args.host_gb is not None and args.host_gb > 0) else None
+        max_alloc_gb = float(args.max_alloc_gb) if (args.max_alloc_gb is not None and args.max_alloc_gb > 0) else None
+        ab = int(args.amp_bytes) if (args.amp_bytes is not None and args.amp_bytes > 0) else None
+        gtt_gb = float(getattr(args, "gtt", 0.0) or 0.0)
 
-    if args.engine == "loom":
-        assert graph is not None
-        plan_info = plan_otoc_loom(
-            args.qubits,
-            ops=echo_ops,
-            qm=graph["qm"],
-            loom_mode=args.loom_mode,
-            loom_chips=args.loom_chips,
-            loom_inside=args.loom_inside,
-            ghost_hops=args.ghost_hops,
-            ghost_max_width=args.ghost_max_width,
-            ace_max_width=args.ace_max_width,
-            ace_error_detection=args.ace_error_detection,
-            graph=graph,
-            vram_gb=vram_gb,
-            gtt_gb=gtt_gb,
-            host_gb=host_gb,
-            max_alloc_gb=max_alloc_gb,
-            ab=ab,
-        )
-    elif args.engine == "ace":
-        plan_info = plan_otoc_ace(
-            args.qubits,
-            topology=args.topology,
-            ace_max_width=args.ace_max_width,
-            ace_lrc=args.ace_lrc,
-            ace_lrr=args.ace_lrr,
-            ace_torus=args.ace_torus,
-            ace_error_detection=args.ace_error_detection,
-            ace_boundary_rep=args.ace_boundary_rep,
-            vram_gb=vram_gb,
-            gtt_gb=gtt_gb,
-            host_gb=host_gb,
-            max_alloc_gb=max_alloc_gb,
-            ab=ab,
-        )
-    elif args.engine == "bridge":
-        plan_info = plan_otoc_bridge(
-            args.qubits,
-            bonds=args.bonds,
-            bridge_patches=args.bridge_patches,
-            bridge_wrap=args.bridge_wrap,
-            vram_gb=vram_gb,
-            gtt_gb=gtt_gb,
-            host_gb=host_gb,
-            max_alloc_gb=max_alloc_gb,
-            ab=ab,
-        )
-    elif args.engine == "sector":
-        plan_info = plan_otoc_sector(
-            args.qubits,
-            charges=args.charges,
-            k_order=args.k,
-            host_gb=host_gb,
-        )
-    else:
-        plan_info = plan_otoc_qrack(
-            args.qubits,
-            vram_gb=vram_gb,
-            n_gpus=args.n_gpus,
-            gtt_gb=gtt_gb,
-            host_gb=host_gb,
-            max_alloc_gb=max_alloc_gb,
-            ab=ab,
-        )
-        plan_info["engine"] = args.engine
+        if args.engine == "loom":
+            assert graph is not None
+            plan_info = plan_otoc_loom(
+                args.qubits,
+                ops=echo_ops,
+                qm=graph["qm"],
+                loom_mode=args.loom_mode,
+                loom_chips=args.loom_chips,
+                loom_inside=args.loom_inside,
+                ghost_hops=args.ghost_hops,
+                ghost_max_width=args.ghost_max_width,
+                ace_max_width=args.ace_max_width,
+                ace_error_detection=args.ace_error_detection,
+                graph=graph,
+                vram_gb=vram_gb,
+                gtt_gb=gtt_gb,
+                host_gb=host_gb,
+                max_alloc_gb=max_alloc_gb,
+                ab=ab,
+            )
+        elif args.engine == "ace":
+            plan_info = plan_otoc_ace(
+                args.qubits,
+                topology=args.topology,
+                ace_max_width=args.ace_max_width,
+                ace_lrc=args.ace_lrc,
+                ace_lrr=args.ace_lrr,
+                ace_torus=args.ace_torus,
+                ace_error_detection=args.ace_error_detection,
+                ace_boundary_rep=args.ace_boundary_rep,
+                vram_gb=vram_gb,
+                gtt_gb=gtt_gb,
+                host_gb=host_gb,
+                max_alloc_gb=max_alloc_gb,
+                ab=ab,
+            )
+        elif args.engine == "bridge":
+            plan_info = plan_otoc_bridge(
+                args.qubits,
+                bonds=args.bonds,
+                bridge_patches=args.bridge_patches,
+                bridge_wrap=args.bridge_wrap,
+                vram_gb=vram_gb,
+                gtt_gb=gtt_gb,
+                host_gb=host_gb,
+                max_alloc_gb=max_alloc_gb,
+                ab=ab,
+            )
+        elif args.engine == "sector":
+            plan_info = plan_otoc_sector(
+                args.qubits,
+                charges=args.charges,
+                k_order=args.k,
+                host_gb=host_gb,
+            )
+        else:
+            plan_info = plan_otoc_qrack(
+                args.qubits,
+                vram_gb=vram_gb,
+                n_gpus=args.n_gpus,
+                gtt_gb=gtt_gb,
+                host_gb=host_gb,
+                max_alloc_gb=max_alloc_gb,
+                ab=ab,
+            )
+            plan_info["engine"] = args.engine
 
-    if args.png:
-        assert graph is not None
-        _render_plan_map_png(plan_info, graph, Path(args.png), echo_ops=echo_ops, ace_layout=args.ace_layout)
+        if args.png:
+            assert graph is not None
+            _render_plan_map_png(plan_info, graph, Path(args.png), echo_ops=echo_ops, ace_layout=args.ace_layout)
 
     payload = {
         k: v
@@ -3825,7 +3861,7 @@ def cmd_plan(args: argparse.Namespace) -> None:
     )
 
     if args.json:
-        print(json.dumps(payload, indent=2))
+        print(json.dumps(payload, indent=2), flush=True)
         return
 
     fit_str = "FITS" if payload["fits"] else "DOES NOT FIT"
