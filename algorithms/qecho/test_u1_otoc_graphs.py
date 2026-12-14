@@ -717,6 +717,10 @@ class TestU1OtocGraphs(unittest.TestCase):
             self.assertEqual(p_z2.returncode, 0, msg=p_z2.stderr)
             self.assertIn("# resume: 6 cached, wrote 0 new", p_z2.stdout)
 
+        self.assertEqual(uq._selftest_qrack_tol(4), 5e-3)
+        self.assertEqual(uq._selftest_qrack_tol(8), 2e-4)
+        self.assertEqual(uq._selftest_qrack_tol(16), 1e-5)
+
     def test_colab_notebook_scaling_profiles(self) -> None:
         import json
 

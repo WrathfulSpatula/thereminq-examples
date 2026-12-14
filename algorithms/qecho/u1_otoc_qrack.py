@@ -4338,11 +4338,24 @@ def cmd_feasibility(args: argparse.Namespace) -> None:
     print(f"Wrote {len(records)} feasibility benchmark records to {out_p} in {time.perf_counter() - t_start:.2f}s")
 
 
+def _selftest_qrack_tol(ab: Optional[int] = None) -> float:
+    """Tolerance scaled by PyQrack amplitude precision (fp16=4B, fp32=8B, fp64=16B)."""
+    b = amp_bytes(ab)
+    if b <= 4:
+        return 5e-3
+    if b <= 8:
+        return 2e-4
+    return 1e-5
+
+
 def cmd_selftest(args: argparse.Namespace) -> None:
     """Run 12 deterministic verification checks covering theory, QASM, light cones, and Nighthawk seam engines."""
     _need_qrack()
     t0 = time.perf_counter()
-    print("[selftest] Starting 12-point trapped-ion & Nighthawk U(1) OTOC verification...")
+    ab = amp_bytes()
+    qrack_tol = _selftest_qrack_tol(ab)
+    prec = {4: "fp16", 8: "fp32", 16: "fp64"}.get(ab, f"{ab}B/amp")
+    print(f"[selftest] Starting 12-point trapped-ion & Nighthawk U(1) OTOC verification ({prec}, gpu={bool(args.gpu)}, tol={qrack_tol:.0e})...")
 
     # 1. Exact rational theory invariants & particle-hole symmetry
     for q in range(64):
@@ -4377,6 +4390,7 @@ def cmd_selftest(args: argparse.Namespace) -> None:
     # 3. Full vs causal light-cone reduced OTOC circuits (k=1 and k=2)
     g8 = build_matching_graph(8, degree=5, topology="rrg", graph_seed=265284248)
     fwd8 = sample_forward_cycle_ops(8, 3, g8, gate_seed=11685)
+    max_lc_err = 0.0
     for k_ord in (1, 2):
         full_ops = build_echo_ops(fwd8, qb=g8["qb"], qm=g8["qm"], k_order=k_ord, light_cone=False)
         red_ops = build_echo_ops(fwd8, qb=g8["qb"], qm=g8["qm"], k_order=k_ord, light_cone=True)
@@ -4384,10 +4398,16 @@ def cmd_selftest(args: argparse.Namespace) -> None:
             iq = charge_qubits_for_q(g8, q, z_psi=1)
             r_full = run_otoc_qrack(8, full_ops, iq, g8["qm"], engine="qrack", gpu=args.gpu)
             r_red = run_otoc_qrack(8, red_ops, iq, g8["qm"], engine="qrack", gpu=args.gpu)
-            assert abs(r_full["val"] - r_red["val"]) < 1e-5, f"Light cone mismatch k={k_ord}, q={q}"
-    print("  [3/12] Causal light-cone equivalence (full == pruned <1e-5): PASS")
+            diff = abs(r_full["val"] - r_red["val"])
+            max_lc_err = max(max_lc_err, diff)
+            assert diff < qrack_tol, (
+                f"Light cone mismatch k={k_ord}, q={q}: full={r_full['val']:.8f}, "
+                f"red={r_red['val']:.8f}, diff={diff:.2e} >= {qrack_tol:.0e} (ab={ab}, gpu={args.gpu})"
+            )
+    print(f"  [3/12] Causal light-cone equivalence (full == pruned <{qrack_tol:.0e}, max={max_lc_err:.2e}): PASS")
 
     # 4. Cross-backend exactness: PyQrack (QrackSimulator) == vectorized U(1) sector solver
+    max_sec_err = 0.0
     for k_ord in (1, 2):
         echo_red = build_echo_ops(fwd8, qb=g8["qb"], qm=g8["qm"], k_order=k_ord, light_cone=True)
         echo_ti = compile_ops_to_trapped_ion(echo_red, 8)
@@ -4395,8 +4415,13 @@ def cmd_selftest(args: argparse.Namespace) -> None:
             iq = charge_qubits_for_q(g8, q, z_psi=1)
             rq = run_otoc_qrack(8, echo_ti, iq, g8["qm"], engine="qrack", gpu=args.gpu)
             rs = run_otoc_sector_native(echo_red, iq, g8["qm"], n_qubits=8)
-            assert abs(rq["val"] - rs["val"]) < 1e-5, f"qrack vs sector mismatch: {rq} vs {rs}"
-    print("  [4/12] PyQrack QrackSimulator == U(1) sector solver (<1e-5): PASS")
+            diff = abs(rq["val"] - rs["val"])
+            max_sec_err = max(max_sec_err, diff)
+            assert diff < qrack_tol, (
+                f"qrack vs sector mismatch k={k_ord}, q={q}: qrack={rq['val']:.8f}, "
+                f"sector={rs['val']:.8f}, diff={diff:.2e} >= {qrack_tol:.0e} (ab={ab}, gpu={args.gpu})"
+            )
+    print(f"  [4/12] PyQrack QrackSimulator == U(1) sector solver (<{qrack_tol:.0e}, max={max_sec_err:.2e}): PASS")
 
     # 5. Deep Haar convergence to Theorem A.2.1 & A.2.3 (20-seed ensemble)
     for k_ord, key in ((1, "c2"), (2, "c4")):
@@ -4458,8 +4483,12 @@ def cmd_selftest(args: argparse.Namespace) -> None:
     iq5 = [int(x) for x in re.findall(r"x\s+q\[(\d+)\]\s*;", l1_q5)]
     r_qasm_sec = run_otoc_sector_sym(sym_p, uf_p, iq5, g8["qm"], z_psi=1)
     r_qasm_qr = run_otoc_qrack(nq_p, ops_p, iq5, g8["qm"], engine="qrack", gpu=args.gpu)
-    assert abs(r_qasm_sec["val"] - r_qasm_qr["val"]) < 1e-5
-    print("  [8/12] Split OpenQASM 2 export + U(1) gauge recovery vs PyQrack: PASS")
+    qasm_err = abs(r_qasm_sec["val"] - r_qasm_qr["val"])
+    assert qasm_err < qrack_tol, (
+        f"OpenQASM sector vs qrack mismatch: sector={r_qasm_sec['val']:.8f}, "
+        f"qrack={r_qasm_qr['val']:.8f}, diff={qasm_err:.2e} >= {qrack_tol:.0e} (ab={ab}, gpu={args.gpu})"
+    )
+    print(f"  [8/12] Split OpenQASM 2 export + U(1) gauge recovery vs PyQrack (<{qrack_tol:.0e}, diff={qasm_err:.2e}): PASS")
 
     # 9. Nighthawk 61q & 78q ibm_phoenix topologies + dual l-coupler lattice + sector exact tail check
     g61_st = build_matching_graph(61, topology="nighthawk61", otoc_dist=4, graph_seed=265284248)
@@ -4479,7 +4508,12 @@ def cmd_selftest(args: argparse.Namespace) -> None:
     r_ref1 = run_otoc_qrack(8, ops_1rzz, [1], 0, engine="qrack", gpu=args.gpu)
     r_cx2 = run_otoc_qrack(8, ops_1rzz, [1], 0, engine="bridge", bonds=4, bridge_rzz="cx2", bridge_order="natural", gpu=args.gpu)
     r_cp1 = run_otoc_qrack(8, ops_1rzz, [1], 0, engine="bridge", bonds=4, bridge_rzz="cp1", bridge_order="natural", gpu=args.gpu)
-    assert abs(r_cx2["val"] - r_ref1["val"]) < 1e-5 and abs(r_cp1["val"] - r_ref1["val"]) < 1e-5
+    cx2_err = abs(r_cx2["val"] - r_ref1["val"])
+    cp1_err = abs(r_cp1["val"] - r_ref1["val"])
+    assert cx2_err < qrack_tol and cp1_err < qrack_tol, (
+        f"QrackBridge mismatch: ref={r_ref1['val']:.8f}, cx2={r_cx2['val']:.8f} (diff={cx2_err:.2e}), "
+        f"cp1={r_cp1['val']:.8f} (diff={cp1_err:.2e}), tol={qrack_tol:.0e}"
+    )
     assert r_cp1["peak_bonds"] == 1 and r_cx2["peak_bonds"] == 2
     g9_st = build_matching_graph(9, degree=4, topology="rrg", graph_seed=11)
     r9_br = run_otoc_qrack(9, [("u3", (0,), (0.7, 0.1, 0.2)), ("rzz", (0, 8), 0.5), ("u3", (0,), (0.4, 0.2, 0.1))], [], 0, engine="bridge", bonds=2, bridge_patches=3, bridge_wrap=True, graph=g9_st, gpu=args.gpu)
@@ -4491,7 +4525,7 @@ def cmd_selftest(args: argparse.Namespace) -> None:
     fwd12_g = sample_forward_cycle_ops(12, 6, g12_grid, gate_seed=11685)
     ops12_g = compile_ops_to_trapped_ion(build_echo_ops(fwd12_g, g12_grid["qb"], g12_grid["qm"], k_order=2), 12)
     r12_ace = run_otoc_qrack(12, ops12_g, charge_qubits_for_q(g12_grid, 4), g12_grid["qm"], engine="ace", ace_layout="anneal", ace_error_detection=False, ace_max_width=10, gpu=args.gpu)
-    assert math.isfinite(r12_ace["val"]) and abs(r12_ace["val"]) <= 1.0 + 1e-6 and r12_ace["patches"] >= 2 and r12_ace["boundary_qubits"] > 0
+    assert math.isfinite(r12_ace["val"]) and abs(r12_ace["val"]) <= 1.0 + qrack_tol and r12_ace["patches"] >= 2 and r12_ace["boundary_qubits"] > 0
     print("  [11/12] QrackAceBackend multi-patch elision (2-opt anneal & cut_load_x): PASS")
 
     # 12. Multi-chip Ghost Loom vs Mean-Field Loom vs Cut + multi-hop exact convergence
@@ -4505,7 +4539,10 @@ def cmd_selftest(args: argparse.Namespace) -> None:
     r_ghost_h3 = run_otoc_qrack(12, ops_nd_st, iq_nd_st, g_nd_st["qm"], engine="loom", loom_mode="ghost", loom_chips=2, ghost_hops=3, ghost_max_width=16, graph=g_nd_st, gpu=args.gpu)
     e_h1, e_mn, e_ct = abs(r_ghost_h1["val"] - r_exact_nd["val"]), abs(r_mean_nd["val"] - r_exact_nd["val"]), abs(r_cut_nd["val"] - r_exact_nd["val"])
     assert e_h1 < e_mn < e_ct, f"Expected ghost_h1 < mean < cut errors, got {e_h1}, {e_mn}, {e_ct}"
-    assert abs(r_ghost_h3["val"] - r_exact_nd["val"]) < 1e-4, f"3-hop full halo mismatch: {r_ghost_h3} vs {r_exact_nd}"
+    halo_tol = max(1e-4, qrack_tol)
+    assert abs(r_ghost_h3["val"] - r_exact_nd["val"]) < halo_tol, (
+        f"3-hop full halo mismatch: {r_ghost_h3} vs {r_exact_nd} (tol={halo_tol:.0e})"
+    )
     print("  [12/12] Ghost Loom hierarchy (ghost < mean < cut) & full-halo exactness: PASS")
 
     print(f"ALL SELFTESTS PASSED in {time.perf_counter() - t0:.2f}s")
