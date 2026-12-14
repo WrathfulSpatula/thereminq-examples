@@ -839,6 +839,9 @@ class TestU1OtocGraphs(unittest.TestCase):
         )
 
         self.assertIn("u1-setup", code_cells)
+        for ln in code_cells["u1-setup"].splitlines():
+            if '"uninstall"' in ln:
+                self.assertIn('"--root-user-action=ignore"', ln)
         self.assertIn("def _has_opencl_gpu(", code_cells["u1-setup"])
         self.assertIn("has_nvidia or has_opencl_gpu", code_cells["u1-setup"])
         ocl_body = code_cells["u1-setup"].split("def _has_opencl_gpu(", 1)[1].split("\nhas_nvidia =", 1)[0]
@@ -851,6 +854,7 @@ class TestU1OtocGraphs(unittest.TestCase):
         self.assertIn('globals().get("USE_GPU"', code_cells["u1-selftest"])
         self.assertIn("u1-fetch", code_cells)
         self.assertIn('"u1_otoc_colab.ipynb"', code_cells["u1-fetch"])
+        self.assertIn('"PYTHONUNBUFFERED": "1"', code_cells["u1-fetch"])
         self.assertIn("u1-gpu-sweep", code_cells)
         self.assertIn('globals().get("USE_GPU"', code_cells["u1-gpu-sweep"])
         self.assertIn("u1-nighthawk", code_cells)
@@ -859,6 +863,8 @@ class TestU1OtocGraphs(unittest.TestCase):
         self.assertIn('_with_depth(loom_p["run_args"], NH_DEPTH)', code_cells["u1-nighthawk"])
         self.assertIn('_with_depth(ace_p["run_args"], NH_DEPTH)', code_cells["u1-nighthawk"])
         self.assertIn('_with_depth(tp["run_args"], NH_DEPTH)', code_cells["u1-nighthawk"])
+        self.assertIn('cfg_t.get("sector_planned_gib"', code_cells["u1-nighthawk"])
+        self.assertIn("[TIMEOUT:", code_cells["u1-nighthawk"])
         self.assertIn("u1-plot", code_cells)
         self.assertIn('globals().get("USE_GPU"', code_cells["u1-plot"])
         self.assertIn('globals().get("ZENODO_ZIP"', code_cells["u1-plot"])
@@ -928,6 +934,23 @@ class TestU1OtocGraphs(unittest.TestCase):
                 12,
             ),
             "multi_gpu": ({"total_gib": 64.0, "avail_gib": 64.0}, multi_gpu_devs, 6),
+            "local_48c_contended": (
+                {"total_gib": 80.31, "avail_gib": 71.54},
+                [
+                    {
+                        "index": 0,
+                        "type": "GPU",
+                        "platform": "rusticl",
+                        "device": "AMD Radeon Pro VII",
+                        "global_mem_gib": 16.0,
+                        "max_alloc_gib": 2.0,
+                        "free_mem_gib": 12.28,
+                        "pci": "0000:05:00.0",
+                        "duplicate_of": None,
+                    }
+                ],
+                48,
+            ),
         }
 
         sized = {}
@@ -973,6 +996,11 @@ class TestU1OtocGraphs(unittest.TestCase):
         self.assertNotIn(4, sized["std_cpu"]["workloads"]["zenodo"]["n64_max_charges"])
         self.assertIn(4, sized["high_cpu"]["workloads"]["zenodo"]["n64_max_charges"])
         self.assertIn(60, sized["high_cpu"]["workloads"]["zenodo"]["n64_max_charges"])
+        self.assertIn(4, sized["local_48c_contended"]["workloads"]["zenodo"]["n64_max_charges"])
+        self.assertIn(60, sized["local_48c_contended"]["workloads"]["zenodo"]["n64_max_charges"])
+        self.assertNotIn(4, sized["local_48c_contended"]["workloads"]["zenodo"]["n64_quick_charges"])
+        self.assertNotIn(60, sized["local_48c_contended"]["workloads"]["zenodo"]["n64_quick_charges"])
+        self.assertGreater(sized["local_48c_contended"]["workloads"]["nighthawk61"]["sector_planned_gib"], 1.2)
 
         self.assertEqual(sized["multi_gpu"]["n_gpus"], 6)
         self.assertGreaterEqual(sized["multi_gpu"]["workloads"]["qrack_rrg"]["paged_max_n"], 31)
@@ -1033,13 +1061,15 @@ class TestU1OtocGraphs(unittest.TestCase):
             "base": {0: 0.0, "host": 1.0},
             "peak": {0: 0.0, "host": 1.5},
             "peak_hits": 0,
+            "target_hits": 2,
+            "lines": [],
             "event": threading.Event(),
         }
 
         def fake_device_mem_used_gib(_devs):
             if mem_state["phase"] == "peak":
                 mem_state["peak_hits"] += 1
-                if mem_state["peak_hits"] >= 2:
+                if mem_state["peak_hits"] >= mem_state.get("target_hits", 2):
                     mem_state["event"].set()
                 return dict(mem_state["peak"])
             return dict(mem_state["base"])
@@ -1047,12 +1077,19 @@ class TestU1OtocGraphs(unittest.TestCase):
         def fake_run_logged(_cmd, timeout=None, on_line=None):
             mem_state["phase"] = "peak"
             mem_state["event"].wait(timeout=2.0)
+            if on_line is not None and mem_state.get("lines"):
+                for ln in mem_state["lines"]:
+                    on_line(ln)
+                mem_state["event"].clear()
+                mem_state["target_hits"] = mem_state["peak_hits"] + 2
+                mem_state["event"].wait(timeout=2.0)
             return {"rc": 0, "out": "", "seconds": 0.05, "timed_out": False}
 
         def spy_save_mem_trace(trace, keys, labels, workers, planned, capacity, stem):
             trace_calls.append(
                 {
                     "trace_len": len(trace),
+                    "qs": [r["q"] for r in trace],
                     "keys": list(keys),
                     "labels": dict(labels),
                     "workers": list(workers),
@@ -1100,6 +1137,12 @@ class TestU1OtocGraphs(unittest.TestCase):
         self.assertFalse(
             tns["_cmd_uses_gpu"](["python", "u1_otoc_qrack.py", "--gpu", "run", "--engine", "qrack"], "system-ram-cpu")
         )
+        self.assertEqual(
+            tns["_cmd_charges"](
+                ["python", "u1_otoc_qrack.py", "--gpu", "run", "--engine", "qrack", "--charges", "1", "14", "--vram-gb", "12.28"]
+            ),
+            [1, 14],
+        )
 
         # Case 1: CPU-only zenodo command on an opencl-gpu host
         out_cpu = io.StringIO()
@@ -1111,6 +1154,7 @@ class TestU1OtocGraphs(unittest.TestCase):
                 "data/test_zen",
             )
         self.assertEqual(res_cpu["target"], "host")
+        self.assertFalse(res_cpu["contended"])
         self.assertAlmostEqual(res_cpu["main_used"], 0.5, places=6)
         self.assertAlmostEqual(res_cpu["gpu_used"], 0.0, places=6)
         self.assertAlmostEqual(res_cpu["host_used"], 0.5, places=6)
@@ -1126,6 +1170,8 @@ class TestU1OtocGraphs(unittest.TestCase):
         mem_state["base"] = {0: 0.1, "host": 1.0}
         mem_state["peak"] = {0: 2.1, "host": 1.2}
         mem_state["peak_hits"] = 0
+        mem_state["target_hits"] = 2
+        mem_state["lines"] = []
         mem_state["event"] = threading.Event()
         out_gpu = io.StringIO()
         with contextlib.redirect_stdout(out_gpu):
@@ -1136,6 +1182,7 @@ class TestU1OtocGraphs(unittest.TestCase):
                 "data/test_rrg",
             )
         self.assertEqual(res_gpu["target"], "GPU")
+        self.assertFalse(res_gpu["contended"])
         self.assertAlmostEqual(res_gpu["main_used"], 2.0, places=6)
         self.assertAlmostEqual(res_gpu["gpu_used"], 2.0, places=6)
         self.assertAlmostEqual(res_gpu["host_used"], 0.2, places=6)
@@ -1145,6 +1192,75 @@ class TestU1OtocGraphs(unittest.TestCase):
         self.assertEqual(trace_calls[1]["keys"], [0, "host"])
         self.assertAlmostEqual(trace_calls[1]["planned"], 2.1, places=6)
         self.assertAlmostEqual(trace_calls[1]["capacity"], 14.56, places=6)
+
+        # Case 3: Contended GPU run (base 15.01 / 16.00 GiB) + charge band tracking
+        tns["OCL_DEVS"] = [{"index": 0, "global_mem_gib": 16.0}]
+        tns["RESOURCE_CONFIG"] = {"stack": "opencl-gpu", "vram_gib": 16.0, "sys_total_gib": 80.31}
+        mem_state["phase"] = "base"
+        mem_state["base"] = {0: 15.01, "host": 10.0}
+        mem_state["peak"] = {0: 15.92, "host": 14.18}
+        mem_state["peak_hits"] = 0
+        mem_state["target_hits"] = 2
+        mem_state["lines"] = ["  1    0.879252    0.947739  -0.068487   10.000\n"]
+        mem_state["event"] = threading.Event()
+        out_contended = io.StringIO()
+        with contextlib.redirect_stdout(out_contended):
+            res_contended = tns["bench_otoc"](
+                "Contended Frontier N=28",
+                ["python", "u1_otoc_qrack.py", "--gpu", "run", "--engine", "qrack", "--charges", "1", "14"],
+                2.0,
+                "data/test_contended",
+            )
+        self.assertEqual(res_contended["target"], "GPU")
+        self.assertTrue(res_contended["contended"])
+        self.assertAlmostEqual(res_contended["live_free_gib"], 0.99, places=2)
+        self.assertIn("live GPU contention before", out_contended.getvalue())
+        self.assertIn("GPU contention: base=15.01 GiB", out_contended.getvalue())
+        self.assertIn("(contended;", out_contended.getvalue())
+        self.assertIn("planned=2.00 GiB (GPU)", out_contended.getvalue())
+        self.assertIn("peak / planned (GPU)", out_contended.getvalue())
+        self.assertEqual(len(trace_calls), 3)
+        self.assertIn(1, trace_calls[2]["qs"])
+        self.assertIn(14, trace_calls[2]["qs"])
+
+        # Case 4: Real save_mem_trace PNG render when base+planned exceeds device capacity
+        import matplotlib
+
+        matplotlib.use("Agg")
+        import matplotlib.pyplot as plt
+
+        save_fn_src = (
+            "def save_mem_trace("
+            + tracer_src.split("def save_mem_trace(", 1)[1].split("def _cmd_uses_gpu(", 1)[0]
+        )
+        displayed: List[Any] = []
+        sns: Dict[str, Any] = {
+            "csv": csv,
+            "plt": plt,
+            "SERIES": ["#2563eb", "#ea580c"],
+            "Image": lambda filename: filename,
+            "display": displayed.append,
+        }
+        exec(save_fn_src, sns)
+        with tempfile.TemporaryDirectory() as td_mem:
+            stem = str(Path(td_mem) / "contended_trace")
+            fake_trace = [
+                {"t": 0.0, "q": 1, "mem": {0: 15.01, "host": 10.0}, "workers": {}},
+                {"t": 10.0, "q": 14, "mem": {0: 15.92, "host": 14.18}, "workers": {}},
+            ]
+            sns["save_mem_trace"](
+                fake_trace,
+                [0, "host"],
+                {0: "GPU 0", "host": "host RAM"},
+                [],
+                17.01,
+                16.0,
+                stem,
+            )
+            self.assertTrue(Path(f"{stem}.mem.csv").is_file())
+            png_trace = Path(f"{stem}.mem.png")
+            _assert_valid_png(self, png_trace, min_bytes=5_000, min_w=600, min_h=250)
+            self.assertEqual(displayed, [f"{stem}.mem.png"])
 
 
 if __name__ == "__main__":
