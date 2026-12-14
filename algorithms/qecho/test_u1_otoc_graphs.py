@@ -721,6 +721,54 @@ class TestU1OtocGraphs(unittest.TestCase):
         self.assertEqual(uq._selftest_qrack_tol(8), 2e-4)
         self.assertEqual(uq._selftest_qrack_tol(16), 1e-5)
 
+        class _LegacyBridge:
+            def __init__(self, n: int, p: int):
+                self.n = n
+                self.P = p
+                base, rem = divmod(n, p)
+                sizes = [base + (1 if k >= p - rem else 0) for k in range(p)]
+                start = [sum(sizes[:k]) for k in range(p)]
+                self.side = {
+                    q: (k, i)
+                    for k in range(p)
+                    for i, q in enumerate(range(start[k], start[k] + sizes[k]))
+                }
+                self.ops = []
+
+            def x(self, q):
+                self.ops.append(("x", q))
+
+            def u(self, q, th, ph, lm):
+                self.ops.append(("u", q, th, ph, lm))
+
+            def mcx(self, c, t):
+                self.ops.append(("mcx", tuple(c), t))
+
+            def mcmtrx(self, c, m, t):
+                self.ops.append(("mcmtrx", tuple(c), t))
+
+            def out_ket(self):
+                # Normalized state where qubit 0 is |1> (prob(0)=0.25) and qubit 1 is |0> (prob(1)=0.75)
+                import math
+
+                return [0.0, 0.5, math.sqrt(0.75), 0.0]
+
+        dummy = _LegacyBridge(8, 2)
+        self.assertEqual(uq._bridge_patch_of(dummy, 0), 0)
+        self.assertEqual(uq._bridge_patch_of(dummy, 4), 1)
+        del dummy.side
+        self.assertEqual(uq._bridge_patch_of(dummy, 0), 0)
+        self.assertEqual(uq._bridge_patch_of(dummy, 4), 1)
+        uq._apply_bridge_op(dummy, "z", (0,), None)
+        uq._apply_bridge_op(dummy, "rz", (1,), 0.4)
+        uq._apply_bridge_op(dummy, "rzz", (0, 4), 0.5, rzz_mode="cp1")
+        uq._apply_bridge_op(dummy, "rzz", (0, 4), 0.5, rzz_mode="cx2")
+        uq._apply_bridge_op(dummy, "rzz", (0, 1), 0.5, rzz_mode="cp1")
+        self.assertTrue(any(op[0] == "mcmtrx" for op in dummy.ops))
+        self.assertTrue(any(op[0] == "mcx" for op in dummy.ops))
+        self.assertAlmostEqual(uq._bridge_prob(dummy, 0), 0.25, places=6)
+        self.assertAlmostEqual(uq._bridge_prob(dummy, 1), 0.75, places=6)
+
     def test_colab_notebook_scaling_profiles(self) -> None:
         import json
 
