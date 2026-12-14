@@ -726,16 +726,30 @@ class TestU1OtocGraphs(unittest.TestCase):
         cells = nb.get("cells", [])
         self.assertGreaterEqual(len(cells), 15)
 
+        import re
+
         code_cells = {}
+        md_cells = []
         for idx, cell in enumerate(cells):
+            src = "".join(cell.get("source", []))
             if cell.get("cell_type") == "code":
-                src = "".join(cell.get("source", []))
                 try:
                     ast.parse(src)
                 except SyntaxError as exc:
                     self.fail(f"Notebook code cell #{idx} ({cell.get('id')}) failed ast.parse: {exc}")
                 if cell.get("id"):
                     code_cells[cell["id"]] = src
+            elif cell.get("cell_type") == "markdown":
+                md_cells.append(src)
+                self.assertNotIn("colab-badge.svg", src)
+                self.assertNotIn("<img", src.lower())
+                self.assertIsNone(re.search(r"!\[[^\]]*\]\(\s*https?://", src))
+
+        self.assertGreater(len(md_cells), 0)
+        self.assertIn(
+            "[Open in Colab](https://colab.research.google.com/github/twobombs/thereminq-examples/blob/main/algorithms/qecho/u1_otoc_colab.ipynb)",
+            md_cells[0],
+        )
 
         self.assertIn("u1-setup", code_cells)
         self.assertIn("def _has_opencl_gpu(", code_cells["u1-setup"])
