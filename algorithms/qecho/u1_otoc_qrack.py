@@ -93,6 +93,7 @@ ENGINES = ("qrack", "qbdd", "sdrp", "ace", "bridge", "loom", "sector")
 
 GIB = 2 ** 30
 GTT_RESERVE_GB = 0.5          # driver, kernels, and Qrack small buffers on an OpenCL die
+OPENCL_CONTEXT_GIB = 0.11     # PyQrack OpenCL context + JIT baseline (~0.10-0.11 GiB on GPU)
 HOST_OVERHEAD_GIB = 1.0       # Python / OS / Qrack host runtime headroom
 SECTOR_BYTES_PER_STATE = 192  # 24B steady state (uint64+complex128) * 8x peak transient during _coalesce_sorted
 
@@ -603,7 +604,7 @@ def build_matching_graph(
             drop = {34, 62, 107}
         if N > max_n:
             raise ValueError(f"{topology} supports N <= {max_n}, got N={N}")
-        dev_cols = 10 if topology == "nighthawk61" else 12
+        dev_cols = 10
         full_cells = [(r, c) for r in rows_rng for c in cols_rng if (dev_cols * r + c) not in drop]
         cells = full_cells[:N]
         phys_ids = [dev_cols * r + c for r, c in cells]
@@ -1380,8 +1381,19 @@ def _make_ace_sim(n_qubits: int, **kwargs: Any) -> Any:
     return QrackAceBackend(int(n_qubits), **filtered)
 
 
+def _ace_register_sites(n_qubits: int, topology: str = "rrg", ace_max_width: int = 0) -> int:
+    """Pad hole-punched Nighthawk subgrids to their 2D 8x8 / 9x9 ACE registers when the width cap allows."""
+    nq = int(n_qubits)
+    cap = int(ace_max_width or 0)
+    if topology == "nighthawk61" and 49 < nq <= 64 and (cap <= 0 or cap >= 22):
+        return 64
+    if topology == "nighthawk78" and 64 < nq <= 81 and (cap <= 0 or cap >= 25):
+        return 81
+    return nq
+
+
 def _inspect_ace_layout(
-    n_qubits: int,
+    n_sites: int,
     lrc: int,
     lrr: int,
     eff_torus: bool,
@@ -1391,7 +1403,7 @@ def _inspect_ace_layout(
     ace_crossbars: bool,
 ) -> Tuple[Tuple[Tuple[Tuple[int, int], ...], ...], Dict[str, Any]]:
     sim = _make_ace_sim(
-        int(n_qubits),
+        int(n_sites),
         long_range_columns=int(lrc),
         long_range_rows=int(lrr),
         is_torus=bool(eff_torus),
@@ -1401,7 +1413,7 @@ def _inspect_ace_layout(
         is_boundary_repetition_code=bool(ace_boundary_rep),
         use_crossbars=bool(ace_crossbars),
     )
-    unpack = [tuple(tuple(int(x) for x in e) for e in sim._unpack(lq)) for lq in range(n_qubits)]
+    unpack = [tuple(tuple(int(x) for x in e) for e in sim._unpack(lq)) for lq in range(int(n_sites))]
     sims_list = getattr(sim, "sim", None)
     if sims_list:
         widths = sorted((int(x.num_qubits()) for x in sims_list), reverse=True)
@@ -1415,10 +1427,11 @@ def _inspect_ace_layout(
         patches = len(patch_map) - (1 if ace_crossbars else 0)
     else:
         patches = len(patch_map)
-    widest = max(widths) if widths else n_qubits
-    ratio = (n_qubits - bnd) / bnd if bnd > 0 else 0.0
+    widest = max(widths) if widths else int(n_sites)
+    ratio = (int(n_sites) - bnd) / bnd if bnd > 0 else 0.0
     cmap = frozenset(sim.get_logical_coupling_map())
     info = {
+        "ace_sites": int(n_sites),
         "lrc": int(lrc),
         "lrr": int(lrr),
         "is_torus": bool(eff_torus),
@@ -1442,29 +1455,31 @@ def enumerate_ace_geometries(
     ace_lrr: int = 0,
     ace_torus: bool = False,
     ace_error_detection: bool = False,
-    ace_boundary_rep: bool = False,
+    ace_boundary_rep: bool = True,
     ace_crossbars: bool = True,
+    ace_max_width: int = 0,
 ) -> List[Dict[str, Any]]:
     """Enumerate distinct QrackAceBackend layouts across the register's (lrc, lrr) space."""
     _need_qrack()
     is_1d = topology == "ring1d"
     eff_torus = True if (is_1d and not ace_torus and ace_lrc == 0) else bool(ace_torus)
+    n_sites = _ace_register_sites(n_qubits, topology=topology, ace_max_width=ace_max_width)
     if ace_lrc > 0 and ace_lrr > 0:
         _, info = _inspect_ace_layout(
-            n_qubits, ace_lrc, ace_lrr, eff_torus, is_1d, ace_error_detection, ace_boundary_rep, ace_crossbars
+            n_sites, ace_lrc, ace_lrr, eff_torus, is_1d, ace_error_detection, ace_boundary_rep, ace_crossbars
         )
         return [info]
 
-    ekey = (int(n_qubits), is_1d, eff_torus, bool(ace_error_detection), bool(ace_boundary_rep), bool(ace_crossbars))
+    ekey = (int(n_sites), is_1d, eff_torus, bool(ace_error_detection), bool(ace_boundary_rep), bool(ace_crossbars))
     if ekey in _ACE_GEOM_ENUM_CACHE:
         return _ACE_GEOM_ENUM_CACHE[ekey]
 
     if is_1d:
-        cand_pairs = [(c, 1) for c in range(2, min(n_qubits, 16) + 1)] + [(2, 2)]
+        cand_pairs = [(c, 1) for c in range(2, min(n_sites, 16) + 1)] + [(2, 2)]
     else:
         try:
             probe = _make_ace_sim(
-                int(n_qubits),
+                int(n_sites),
                 is_torus=bool(eff_torus),
                 is_1d_chain=False,
                 is_gpu=False,
@@ -1476,7 +1491,7 @@ def enumerate_ace_geometries(
             R = max(1, int(probe.get_column_length()))
             del probe
         except Exception:  # noqa: BLE001
-            C = R = min(10, max(2, n_qubits))
+            C = R = min(10, max(2, n_sites))
         cs = range(1, min(C, 36) + 1) if R == 1 else range(1, min(C, 14) + 1)
         rs = range(1, min(R, 14) + 1)
         cand_pairs = sorted(((c, r) for r in rs for c in cs), key=lambda cr: (cr[0] + cr[1], cr[0], cr[1]))
@@ -1486,7 +1501,7 @@ def enumerate_ace_geometries(
     for lrc, lrr in cand_pairs:
         try:
             sig, info = _inspect_ace_layout(
-                n_qubits, lrc, lrr, eff_torus, is_1d, ace_error_detection, ace_boundary_rep, ace_crossbars
+                n_sites, lrc, lrr, eff_torus, is_1d, ace_error_detection, ace_boundary_rep, ace_crossbars
             )
             if sig not in seen:
                 seen.add(sig)
@@ -1506,14 +1521,26 @@ def select_ace_geometry(
     ace_torus: bool = False,
     ace_max_width: int = 28,
     ace_error_detection: bool = False,
-    ace_boundary_rep: bool = False,
+    ace_boundary_rep: bool = True,
     ace_crossbars: bool = True,
 ) -> Dict[str, Any]:
     """Select an ACE multi-patch (lrc, lrr) layout minimizing seam couplers within ace_max_width."""
     _need_qrack()
     is_1d = topology == "ring1d"
     eff_torus = True if (is_1d and not ace_torus and ace_lrc == 0) else bool(ace_torus)
-    key = (n_qubits, is_1d, ace_lrc, ace_lrr, eff_torus, ace_max_width, ace_error_detection, ace_boundary_rep, ace_crossbars)
+    n_sites = _ace_register_sites(n_qubits, topology=topology, ace_max_width=ace_max_width)
+    key = (
+        int(n_qubits),
+        int(n_sites),
+        is_1d,
+        ace_lrc,
+        ace_lrr,
+        eff_torus,
+        ace_max_width,
+        ace_error_detection,
+        ace_boundary_rep,
+        ace_crossbars,
+    )
     if key in _ACE_GEOM_CACHE:
         return _ACE_GEOM_CACHE[key]
 
@@ -1526,6 +1553,7 @@ def select_ace_geometry(
         ace_error_detection=ace_error_detection,
         ace_boundary_rep=ace_boundary_rep,
         ace_crossbars=ace_crossbars,
+        ace_max_width=ace_max_width,
     )
 
     best: Optional[Tuple[Tuple[Any, ...], Dict[str, Any]]] = None
@@ -1563,7 +1591,7 @@ def plan_otoc_ace(
     ace_lrr: int = 0,
     ace_torus: bool = False,
     ace_error_detection: bool = False,
-    ace_boundary_rep: bool = False,
+    ace_boundary_rep: bool = True,
     vram_gb: Optional[float] = None,
     gtt_gb: float = 0.0,
     host_gb: Optional[float] = None,
@@ -1571,6 +1599,7 @@ def plan_otoc_ace(
     ab: Optional[int] = None,
 ) -> Dict[str, Any]:
     """Plan QrackAceBackend multi-patch layouts against VRAM/GTT or host RAM budgets without allocating dense statevectors."""
+    n_sites = _ace_register_sites(n_qubits, topology=topology, ace_max_width=ace_max_width)
     raw_rows = enumerate_ace_geometries(
         n_qubits,
         topology=topology,
@@ -1580,8 +1609,10 @@ def plan_otoc_ace(
         ace_error_detection=ace_error_detection,
         ace_boundary_rep=ace_boundary_rep,
         ace_crossbars=True,
+        ace_max_width=ace_max_width,
     )
-    cap_w = int(ace_max_width) if ace_max_width and ace_max_width > 0 else int(n_qubits)
+    cap_w = int(ace_max_width) if ace_max_width and ace_max_width > 0 else int(n_sites)
+    ctx_gib = OPENCL_CONTEXT_GIB if vram_gb is not None else 0.0
     candidates: List[Dict[str, Any]] = []
     best_fit: Optional[Tuple[Tuple[Any, ...], Dict[str, Any]]] = None
     best_any: Optional[Tuple[Tuple[Any, ...], Dict[str, Any]]] = None
@@ -1604,6 +1635,7 @@ def plan_otoc_ace(
         width_ok = widest <= cap_w
         fits = bool(is_multi and mem_ok and width_ok)
         row = {
+            "ace_sites": int(info.get("ace_sites", n_sites)),
             "lrc": int(info["lrc"]),
             "lrr": int(info["lrr"]),
             "is_torus": bool(info["is_torus"]),
@@ -1613,9 +1645,10 @@ def plan_otoc_ace(
             "boundary_qubits": bnd,
             "bulk_to_boundary": round(float(info["bulk_to_boundary"]), 4),
             "dense_gib": dense_gib,
+            "context_gib": ctx_gib,
             "host_gib": host_gib,
             "gpu_split": gpu_split,
-            "mem_gib": round(gpu_split["total"], 4) if gpu_split is not None else host_gib,
+            "mem_gib": round(gpu_split["total"] + OPENCL_CONTEXT_GIB, 4) if gpu_split is not None else host_gib,
             "fits": fits,
         }
         candidates.append(row)
@@ -1632,9 +1665,11 @@ def plan_otoc_ace(
     return {
         "engine": "ace",
         "n_qubits": int(n_qubits),
+        "ace_sites": int(chosen["ace_sites"]),
         "topology": topology,
         "ace_max_width": cap_w,
         "ace_error_detection": bool(ace_error_detection),
+        "ace_boundary_rep": bool(ace_boundary_rep),
         "fits": bool(best_fit is not None),
         "lrc": chosen["lrc"],
         "lrr": chosen["lrr"],
@@ -1644,6 +1679,7 @@ def plan_otoc_ace(
         "boundary_qubits": chosen["boundary_qubits"],
         "bulk_to_boundary": chosen["bulk_to_boundary"],
         "dense_gib": chosen["dense_gib"],
+        "context_gib": chosen["context_gib"],
         "host_gib": chosen["host_gib"],
         "gpu_split": chosen["gpu_split"],
         "mem_gib": chosen["mem_gib"],
@@ -1659,8 +1695,9 @@ def place_qubits_on_ace(
     bnd_sites: frozenset,
     mode: str = "anneal",
     seed: int = 42,
+    n_sites: Optional[int] = None,
 ) -> List[int]:
-    """Map logical qubits to ACE sites, optionally via 2-opt annealing to minimize uncoupled/seam weight."""
+    """Map logical qubits to ACE sites, optionally via 2-opt annealing over all register sites (incl. dummy holes)."""
     if mode == "natural":
         return list(range(n_qubits))
     coup_w: Dict[Tuple[int, int], int] = collections.Counter()
@@ -1671,12 +1708,13 @@ def place_qubits_on_ace(
     if not coup_w:
         return list(range(n_qubits))
 
-    adj_w: List[List[Tuple[int, int]]] = [[] for _ in range(n_qubits)]
+    total_sites = max(int(n_qubits), int(n_sites or n_qubits))
+    adj_w: List[List[Tuple[int, int]]] = [[] for _ in range(total_sites)]
     for (u, v), w in coup_w.items():
         adj_w[u].append((v, w))
         adj_w[v].append((u, w))
 
-    q_to_s = list(range(n_qubits))
+    q_to_s = list(range(total_sites))
 
     def _edge_cost(sa: int, sb: int) -> int:
         c = 0 if (sa, sb) in cmap else 1000
@@ -1695,12 +1733,12 @@ def place_qubits_on_ace(
 
     rng = np.random.default_rng(seed)
     nodes = [q for q in range(n_qubits) if adj_w[q]]
-    if len(nodes) < 2:
-        return q_to_s
+    if len(nodes) < 2 and total_sites <= n_qubits:
+        return q_to_s[:n_qubits]
 
-    for _ in range(min(400, 12 * n_qubits)):
+    for _ in range(max(1200, 40 * total_sites)):
         u = int(nodes[int(rng.integers(len(nodes)))])
-        v = int(rng.integers(n_qubits))
+        v = int(rng.integers(total_sites))
         if u == v:
             continue
         su, sv = q_to_s[u], q_to_s[v]
@@ -1708,7 +1746,7 @@ def place_qubits_on_ace(
         after = _node_cost(u, sv, v, su) + _node_cost(v, su, u, sv)
         if after < before:
             q_to_s[u], q_to_s[v] = sv, su
-    return q_to_s
+    return q_to_s[:n_qubits]
 
 
 def _shortest_cmap_path(cmap: frozenset, n_sites: int, src: int, dst: int) -> Optional[List[int]]:
@@ -1751,7 +1789,7 @@ def run_otoc_ace(
     ace_lrr: int = 0,
     ace_torus: bool = False,
     ace_error_detection: bool = False,
-    ace_boundary_rep: bool = False,
+    ace_boundary_rep: bool = True,
     ace_authority: str = "colocated",
     ace_layout: str = "anneal",
     topology: str = "rrg",
@@ -1778,6 +1816,7 @@ def run_otoc_ace(
         ace_boundary_rep=ace_boundary_rep,
         ace_crossbars=True,
     )
+    n_sites = int(geom.get("ace_sites", n_qubits))
     q_to_s = place_qubits_on_ace(
         n_qubits,
         nat_ops,
@@ -1785,10 +1824,11 @@ def run_otoc_ace(
         geom["bnd_sites"],
         mode=ace_layout,
         seed=seed,
+        n_sites=n_sites,
     )
 
     sim = _make_ace_sim(
-        int(n_qubits),
+        int(n_sites),
         long_range_columns=int(geom["lrc"]),
         long_range_rows=int(geom["lrr"]),
         is_torus=bool(geom["is_torus"]),
@@ -1833,7 +1873,7 @@ def run_otoc_ace(
             else:
                 pk = (sa, sb)
                 if pk not in route_cache:
-                    route_cache[pk] = _shortest_cmap_path(cmap, n_qubits, sa, sb)
+                    route_cache[pk] = _shortest_cmap_path(cmap, n_sites, sa, sb)
                 path = route_cache[pk]
                 if path is None or len(path) < 2:
                     seam_rzz += 1
@@ -1868,6 +1908,7 @@ def run_otoc_ace(
         "val": float(z_psi) * exp_z,
         "exp_z": float(exp_z),
         "seconds": round(dt, 4),
+        "ace_sites": n_sites,
         "patches": geom["patches"],
         "widest_patch": geom["widest_patch"],
         "boundary_qubits": geom["boundary_qubits"],
@@ -1927,19 +1968,145 @@ def partition_loom_chips(
         cells = graph["cells"]
         rb = max(d for d in range(1, int(math.isqrt(n_chips)) + 1) if n_chips % d == 0)
         cb = n_chips // rb
-        by_row = sorted(range(n_qubits), key=lambda q: (cells[q][0], cells[q][1], q))
-        chip_of = [0] * n_qubits
-        row_splits = np.array_split(np.asarray(by_row, dtype=int), rb)
-        cid = 0
-        for band in row_splits:
-            by_col = sorted(band.tolist(), key=lambda q: (cells[q][1], cells[q][0], q))
-            for tile in np.array_split(np.asarray(by_col, dtype=int), cb):
-                for q in tile.tolist():
-                    chip_of[q] = cid
-                cid += 1
+
+        def _tile_cells(
+            r_bands: int,
+            c_bands: int,
+            transpose: bool = False,
+            sh1: int = 0,
+            sh2: int = 0,
+        ) -> Optional[List[int]]:
+            def _split_bounds(n: int, k: int, shift: int) -> List[int]:
+                q_div, rem = divmod(n, k)
+                sizes = [q_div + (1 if i < rem else 0) for i in range(k)]
+                if shift != 0:
+                    if k != 2:
+                        return []
+                    s0 = sizes[0] + shift
+                    s1 = sizes[1] - shift
+                    if s0 <= 0 or s1 <= 0:
+                        return []
+                    sizes = [s0, s1]
+                bounds = [0]
+                acc = 0
+                for sz in sizes:
+                    acc += sz
+                    bounds.append(acc)
+                return bounds
+
+            b1 = c_bands if transpose else r_bands
+            b2 = r_bands if transpose else c_bands
+            bounds1 = _split_bounds(n_qubits, b1, sh1)
+            if not bounds1:
+                return None
+            order1 = sorted(
+                range(n_qubits),
+                key=lambda q: (cells[q][1], cells[q][0], q) if transpose else (cells[q][0], cells[q][1], q),
+            )
+            co = [0] * n_qubits
+            cid = 0
+            for i1 in range(b1):
+                band = order1[bounds1[i1]:bounds1[i1 + 1]]
+                bounds2 = _split_bounds(len(band), b2, sh2 if b2 == 2 else 0)
+                if not bounds2:
+                    return None
+                order2 = sorted(
+                    band,
+                    key=lambda q: (cells[q][0], cells[q][1], q) if transpose else (cells[q][1], cells[q][0], q),
+                )
+                for i2 in range(b2):
+                    for q in order2[bounds2[i2]:bounds2[i2 + 1]]:
+                        co[q] = cid
+                    cid += 1
+            return co
+
+        chip_of = _tile_cells(rb, cb, transpose=False, sh1=0, sh2=0)
+        assert chip_of is not None
+
+        if n_chips >= 4 and graph.get("edges") and graph.get("qb") is not None:
+            src = int(graph["qm"]) if "qm" in graph and graph["qm"] is not None else int(qm)
+            dst = int(graph["qb"])
+            edge_pairs: List[Tuple[int, int]] = []
+            adj: List[List[int]] = [[] for _ in range(n_qubits)]
+            for e in graph["edges"]:
+                u, v = int(e[0]), int(e[1])
+                if 0 <= u < n_qubits and 0 <= v < n_qubits and u != v:
+                    edge_pairs.append((u, v))
+                    adj[u].append(v)
+                    adj[v].append(u)
+
+            def _bfs_dists(start: int) -> List[int]:
+                dists = [-1] * n_qubits
+                if 0 <= start < n_qubits:
+                    dists[start] = 0
+                    queue = [start]
+                    head = 0
+                    while head < len(queue):
+                        cur = queue[head]
+                        head += 1
+                        d_next = dists[cur] + 1
+                        for nxt in adj[cur]:
+                            if dists[nxt] < 0:
+                                dists[nxt] = d_next
+                                queue.append(nxt)
+                return dists
+
+            dist_src = _bfs_dists(src)
+            if 0 <= dst < n_qubits and dist_src[dst] >= 0:
+                dist_dst = _bfs_dists(dst)
+                d_short = dist_src[dst]
+                corridor = {
+                    q for q in range(n_qubits)
+                    if dist_src[q] >= 0 and dist_dst[q] >= 0 and dist_src[q] + dist_dst[q] == d_short
+                }
+                if corridor and len({chip_of[q] for q in corridor}) >= 3:
+                    max_allowed = math.ceil(n_qubits / n_chips) + 2
+
+                    def _score(co: List[int]) -> Tuple[int, int, int, int]:
+                        counts = [0] * n_chips
+                        for c in co:
+                            counts[c] += 1
+                        corr_chips = len({co[q] for q in corridor})
+                        corr_cuts = 0
+                        tot_cuts = 0
+                        for u, v in edge_pairs:
+                            if co[u] != co[v]:
+                                tot_cuts += 1
+                                if u in corridor and v in corridor:
+                                    corr_cuts += 1
+                        return (corr_chips, corr_cuts, tot_cuts, max(counts))
+
+                    best_co = chip_of
+                    best_key = _score(chip_of)
+                    factor_pairs = [
+                        (d, n_chips // d)
+                        for d in range(2, int(math.isqrt(n_chips)) + 1)
+                        if n_chips % d == 0
+                    ] or [(1, n_chips)]
+                    for rb_c, cb_c in factor_pairs:
+                        for trans in (False, True):
+                            b1 = cb_c if trans else rb_c
+                            b2 = rb_c if trans else cb_c
+                            sh1_opts = (0, -2, 2, -4, 4) if b1 == 2 else (0,)
+                            sh2_opts = (0, -2, 2) if b2 == 2 else (0,)
+                            for sh1 in sh1_opts:
+                                for sh2 in sh2_opts:
+                                    cand = _tile_cells(rb_c, cb_c, transpose=trans, sh1=sh1, sh2=sh2)
+                                    if cand is None:
+                                        continue
+                                    counts = [0] * n_chips
+                                    for c in cand:
+                                        counts[c] += 1
+                                    if any(c <= 0 for c in counts) or max(counts) > max_allowed:
+                                        continue
+                                    key = _score(cand)
+                                    if key < best_key:
+                                        best_key = key
+                                        best_co = cand
+                    return best_co
+
         return chip_of
 
-    _, _ = _bfs_bridge_order(n_qubits, ops, qm, graph=graph)
     order, _ = _bfs_bridge_order(n_qubits, ops, qm, graph=graph)
     chip_of = [0] * n_qubits
     for cid, sl in enumerate(np.array_split(np.asarray(order, dtype=int), n_chips)):
@@ -1959,6 +2126,7 @@ def plan_otoc_loom(
     ghost_max_width: int = 26,
     ace_max_width: int = 16,
     ace_error_detection: bool = False,
+    ace_boundary_rep: bool = True,
     graph: Optional[Dict[str, Any]] = None,
     vram_gb: Optional[float] = None,
     gtt_gb: float = 0.0,
@@ -2065,6 +2233,7 @@ def plan_otoc_loom(
                 topology="grid2d",
                 ace_max_width=ace_max_width,
                 ace_error_detection=ace_error_detection,
+                ace_boundary_rep=ace_boundary_rep,
             )
             sim_widths.extend(int(x) for x in g_c["widths"])
     else:
@@ -2079,6 +2248,7 @@ def plan_otoc_loom(
         else None
     )
     fits = bool(gpu_split["fits"]) if gpu_split is not None else (host_gb is None or host_gib <= float(host_gb))
+    ctx_gib = OPENCL_CONTEXT_GIB if vram_gb is not None else 0.0
     ghosts_per_chip = [w - b for w, b in zip(chip_widths, base_widths)]
 
     return {
@@ -2087,6 +2257,7 @@ def plan_otoc_loom(
         "loom_mode": loom_mode,
         "loom_chips": n_chips,
         "loom_inside": loom_inside,
+        "ace_boundary_rep": bool(ace_boundary_rep),
         "ghost_hops": int(ghost_hops) if loom_mode == "ghost" else 0,
         "ghost_max_width": int(ghost_max_width),
         "chip_of": chip_of,
@@ -2108,9 +2279,10 @@ def plan_otoc_loom(
         "ghost_coverage": ghost_coverage,
         "endpoint_coverage": endpoint_coverage,
         "dense_gib": dense_gib,
+        "context_gib": ctx_gib,
         "host_gib": host_gib,
         "gpu_split": gpu_split,
-        "mem_gib": round(gpu_split["total"], 4) if gpu_split is not None else host_gib,
+        "mem_gib": round(gpu_split["total"] + OPENCL_CONTEXT_GIB, 4) if gpu_split is not None else host_gib,
         "fits": fits,
     }
 
@@ -2150,6 +2322,7 @@ def plan_otoc_bridge(
         else None
     )
     fits = bool(gpu_split["fits"]) if gpu_split is not None else (host_gb is None or host_gib <= float(host_gb))
+    ctx_gib = OPENCL_CONTEXT_GIB if vram_gb is not None else 0.0
     return {
         "engine": "bridge",
         "n_qubits": n_q,
@@ -2160,9 +2333,10 @@ def plan_otoc_bridge(
         "widths": widths,
         "widest_patch": max(widths) if widths else 0,
         "dense_gib": dense_gib,
+        "context_gib": ctx_gib,
         "host_gib": host_gib,
         "gpu_split": gpu_split,
-        "mem_gib": round(gpu_split["total"], 4) if gpu_split is not None else host_gib,
+        "mem_gib": round(gpu_split["total"] + OPENCL_CONTEXT_GIB, 4) if gpu_split is not None else host_gib,
         "fits": fits,
     }
 
@@ -2199,13 +2373,15 @@ def plan_otoc_qrack(
     else:
         fits = bool(host_fits)
         mode = "host_cpu" if host_fits else "overflow"
+    ctx_gib = OPENCL_CONTEXT_GIB if vram_gb is not None else 0.0
     return {
         "engine": "qrack",
         "n_qubits": n_q,
         "state_gib": round(state_gib, 4),
         "dense_gib": round(state_gib, 4),
+        "context_gib": ctx_gib,
         "host_gib": host_gib,
-        "mem_gib": round(state_gib, 4) if vram_gb is not None else host_gib,
+        "mem_gib": round(state_gib + OPENCL_CONTEXT_GIB, 4) if vram_gb is not None else host_gib,
         "resident_gpu": resident_gpu,
         "paged_gpu": paged_gpu,
         "host_fits": host_fits,
@@ -2272,6 +2448,7 @@ def run_otoc_loom(
     loom_readout: str = "home",
     ace_max_width: int = 16,
     ace_error_detection: bool = False,
+    ace_boundary_rep: bool = True,
     gpu: bool = False,
     seed: int = 42,
     graph: Optional[Dict[str, Any]] = None,
@@ -2291,6 +2468,7 @@ def run_otoc_loom(
         ghost_max_width=ghost_max_width,
         ace_max_width=ace_max_width,
         ace_error_detection=ace_error_detection,
+        ace_boundary_rep=ace_boundary_rep,
         graph=graph,
     )
     n_chips = plan_info["loom_chips"]
@@ -2308,6 +2486,7 @@ def run_otoc_loom(
                 topology="grid2d",
                 ace_max_width=ace_max_width,
                 ace_error_detection=ace_error_detection,
+                ace_boundary_rep=ace_boundary_rep,
             )
             sims.append(
                 _make_ace_sim(
@@ -2317,7 +2496,7 @@ def run_otoc_loom(
                     is_torus=False,
                     is_gpu=bool(gpu),
                     is_error_detection=bool(ace_error_detection),
-                    is_boundary_repetition_code=False,
+                    is_boundary_repetition_code=bool(ace_boundary_rep),
                     use_crossbars=True,
                 )
             )
@@ -2446,7 +2625,7 @@ def run_otoc_qrack(
     ace_lrr: int = 0,
     ace_torus: bool = False,
     ace_error_detection: bool = False,
-    ace_boundary_rep: bool = False,
+    ace_boundary_rep: bool = True,
     ace_authority: str = "colocated",
     ace_layout: str = "anneal",
     loom_mode: str = "ghost",
@@ -2493,6 +2672,7 @@ def run_otoc_qrack(
             loom_readout=loom_readout,
             ace_max_width=ace_max_width,
             ace_error_detection=ace_error_detection,
+            ace_boundary_rep=ace_boundary_rep,
             gpu=gpu,
             seed=seed,
             graph=graph,
@@ -3601,9 +3781,17 @@ def _render_plan_map_png(
             ace_lrr=int(plan_info.get("lrr", 0)),
             ace_max_width=int(plan_info.get("ace_max_width", 28)),
             ace_error_detection=bool(plan_info.get("ace_error_detection", False)),
+            ace_boundary_rep=bool(plan_info.get("ace_boundary_rep", True)),
         )
         nat = compile_ops_to_trapped_ion(echo_ops, n_q) if echo_ops else []
-        q_to_s = place_qubits_on_ace(n_q, nat, geom["cmap"], geom["bnd_sites"], mode=ace_layout)
+        q_to_s = place_qubits_on_ace(
+            n_q,
+            nat,
+            geom["cmap"],
+            geom["bnd_sites"],
+            mode=ace_layout,
+            n_sites=int(geom.get("ace_sites", n_q)),
+        )
         bnd_sites = geom["bnd_sites"]
         site_sims = geom["site_sims"]
         for q in range(n_q):
@@ -3654,7 +3842,7 @@ def _render_plan_map_png(
             ax.plot([x0, x1], [y0, y1], color="#d4d3cd", lw=1.0, zorder=1)
 
     if graph.get("dropped_physical") and topo in ("nighthawk61", "nighthawk78"):
-        dev_cols = 10 if topo == "nighthawk61" else 12
+        dev_cols = 10
         for phys in graph["dropped_physical"]:
             r_h, c_h = divmod(int(phys), dev_cols)
             ax.scatter([float(c_h)], [-float(r_h)], marker="x", s=90, color="#6b7280", linewidths=2.0, zorder=3)
@@ -3779,6 +3967,7 @@ def cmd_plan(args: argparse.Namespace) -> None:
                 ghost_max_width=args.ghost_max_width,
                 ace_max_width=args.ace_max_width,
                 ace_error_detection=args.ace_error_detection,
+                ace_boundary_rep=args.ace_boundary_rep,
                 graph=graph,
                 vram_gb=vram_gb,
                 gtt_gb=gtt_gb,
@@ -4605,6 +4794,7 @@ def cmd_selftest(args: argparse.Namespace) -> None:
     assert math.isfinite(r61_q1["val"]) and abs(r61_q1["norm"] - 1.0) < 1e-10
     g78_st = build_matching_graph(78, topology="nighthawk78", otoc_dist=4)
     assert len(g78_st["cells"]) == 78 and len(g78_st["l_couplers"]) == 0
+    assert set(g78_st["physical_ids"]).isdisjoint({34, 62, 107}) and (11, 8) in g78_st["cells"]
     g_nd_st = build_matching_graph(12, topology="nighthawk_dual", l_couplers=2, otoc_dist=1)
     assert len(g_nd_st["l_couplers"]) == 2 and g_nd_st["chip_of"][g_nd_st["qm"]] != g_nd_st["chip_of"][g_nd_st["qb"]]
     print("  [9/12] Nighthawk 61q/78q ibm_phoenix & dual l-coupler registers: PASS")
@@ -4696,7 +4886,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
     pr.add_argument("--ace-torus", action="store_true")
     pr.add_argument("--ace-error-detection", action="store_true", help="Enable ACE patch error-detection ancilla (off by default to avoid cycle-5 NaN)")
     pr.add_argument("--no-ace-error-detection", dest="ace_error_detection", action="store_false")
-    pr.add_argument("--ace-boundary-rep", action="store_true")
+    pr.add_argument("--ace-boundary-rep", dest="ace_boundary_rep", action="store_true", default=True, help="Encode ACE patch boundary qubits via repetition code (default on)")
+    pr.add_argument("--no-ace-boundary-rep", dest="ace_boundary_rep", action="store_false")
     pr.add_argument("--ace-authority", type=str, default="colocated", choices=["colocated", "lineage"])
     pr.add_argument("--ace-layout", type=str, default="anneal", choices=["anneal", "natural"])
     pr.add_argument("--loom", dest="loom_mode", type=str, default="ghost", choices=["ghost", "mean", "sample", "cut"])
@@ -4777,7 +4968,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
     pp.add_argument("--ace-torus", action="store_true")
     pp.add_argument("--ace-error-detection", action="store_true")
     pp.add_argument("--no-ace-error-detection", dest="ace_error_detection", action="store_false")
-    pp.add_argument("--ace-boundary-rep", action="store_true")
+    pp.add_argument("--ace-boundary-rep", dest="ace_boundary_rep", action="store_true", default=True, help="Encode ACE patch boundary qubits via repetition code (default on)")
+    pp.add_argument("--no-ace-boundary-rep", dest="ace_boundary_rep", action="store_false")
     pp.add_argument("--ace-layout", type=str, default="anneal", choices=["anneal", "natural"])
     pp.add_argument("--loom", dest="loom_mode", type=str, default="ghost", choices=["ghost", "mean", "sample", "cut"])
     pp.add_argument("--loom-chips", type=int, default=6)

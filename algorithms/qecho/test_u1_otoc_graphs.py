@@ -470,6 +470,17 @@ class TestU1OtocGraphs(unittest.TestCase):
         self.assertLessEqual(p_ace["widest_patch"], 24)
         self.assertGreaterEqual(p_ace["patches"], 2)
         self.assertEqual(p_ace["widths"], p_ace["selected"]["widths"])
+        self.assertEqual(p_ace["ace_sites"], 64)
+        self.assertGreaterEqual(p_ace["boundary_qubits"], 10)
+        self.assertIs(p_ace["ace_boundary_rep"], True)
+        self.assertAlmostEqual(p_ace["context_gib"], 0.11, places=4)
+        self.assertGreaterEqual(p_ace["mem_gib"], 0.11)
+        self.assertEqual(uq.plan_otoc_ace(61, topology="nighthawk61", ace_max_width=12, host_gb=8.0)["ace_sites"], 61)
+        self.assertEqual(uq.plan_otoc_ace(78, topology="nighthawk78", ace_max_width=0, vram_gb=15.0)["ace_sites"], 81)
+
+        g78 = uq.build_matching_graph(78, topology="nighthawk78", otoc_dist=4)
+        self.assertTrue(set(g78["physical_ids"]).isdisjoint({34, 62, 107}))
+        self.assertIn((11, 8), g78["cells"])
 
         p_br = run_plan(
             [
@@ -489,6 +500,11 @@ class TestU1OtocGraphs(unittest.TestCase):
         )
         self.assertTrue(p_br["fits"])
         self.assertEqual(p_br["widths"], [13, 13])
+        self.assertAlmostEqual(p_br["context_gib"], 0.11, places=4)
+        self.assertGreaterEqual(p_br["mem_gib"], 0.11)
+        p_q12 = uq.plan_otoc_qrack(12, vram_gb=15.0)
+        self.assertAlmostEqual(p_q12["context_gib"], 0.11, places=4)
+        self.assertGreaterEqual(p_q12["mem_gib"], 0.11)
 
         sec_charges = ["0", "1", "2", "3", "4", "5", "60", "61", "62", "63"]
         p_sec40 = run_plan(["--engine", "sector", "--qubits", "64", "--charges", *sec_charges, "--host-gb", "40"])
@@ -531,6 +547,44 @@ class TestU1OtocGraphs(unittest.TestCase):
         self.assertEqual(lp["total_ghosts"], lr["total_ghosts"])
         self.assertIn("val", lr)
 
+        g61 = uq.build_matching_graph(61, topology="nighthawk61", otoc_dist=4)
+        fwd61 = uq.sample_forward_cycle_ops(61, 12, g61, gate_seed=11685)
+        e61 = uq.build_echo_ops(fwd61, g61["qb"], g61["qm"], k_order=2, light_cone=True)
+        p_loom4 = uq.plan_otoc_loom(
+            61,
+            ops=e61,
+            qm=g61["qm"],
+            loom_mode="ghost",
+            loom_chips=4,
+            ghost_hops=1,
+            ghost_max_width=24,
+            graph=g61,
+            vram_gb=15.0,
+        )
+        adj61 = [[] for _ in range(61)]
+        for u_e, v_e in g61["edges"]:
+            adj61[u_e].append(v_e)
+            adj61[v_e].append(u_e)
+
+        def _bfs61(start: int) -> List[int]:
+            dists = [-1] * 61
+            dists[start] = 0
+            q_bfs = [start]
+            for cur in q_bfs:
+                for nxt in adj61[cur]:
+                    if dists[nxt] < 0:
+                        dists[nxt] = dists[cur] + 1
+                        q_bfs.append(nxt)
+            return dists
+
+        ds61, dt61 = _bfs61(g61["qm"]), _bfs61(g61["qb"])
+        corr61 = {q for q in range(61) if ds61[q] + dt61[q] == ds61[g61["qb"]]}
+        co4 = p_loom4["chip_of"]
+        corr_chips4 = {co4[q] for q in corr61}
+        corr_cuts4 = sum(1 for u_e, v_e in g61["edges"] if u_e in corr61 and v_e in corr61 and co4[u_e] != co4[v_e])
+        self.assertLessEqual(len(corr_chips4), 2)
+        self.assertLessEqual(corr_cuts4, 1)
+
         with tempfile.TemporaryDirectory() as tmp:
             tmp_dir = Path(tmp)
             png_path = tmp_dir / "nh61_loom_plan.png"
@@ -559,6 +613,8 @@ class TestU1OtocGraphs(unittest.TestCase):
             self.assertAlmostEqual(p_loom["ghost_coverage"], 1.0, places=6)
             self.assertEqual(p_loom["exact_home_cross_rzz"], 498)
             self.assertEqual(p_loom["cross_chip_rzz"], 498)
+            self.assertAlmostEqual(p_loom["context_gib"], 0.11, places=4)
+            self.assertGreaterEqual(p_loom["mem_gib"], 0.11)
             _assert_valid_png(self, png_path, min_bytes=20_000, min_w=800, min_h=500)
 
             out_jsonl = tmp_dir / "resume_sector.jsonl"
@@ -1004,6 +1060,19 @@ class TestU1OtocGraphs(unittest.TestCase):
 
         self.assertEqual(sized["multi_gpu"]["n_gpus"], 6)
         self.assertGreaterEqual(sized["multi_gpu"]["workloads"]["qrack_rrg"]["paged_max_n"], 31)
+
+        self.assertIn("Zenodo N34 / N64 quick", probe_src)
+        self.assertIn("0.12 if USE_GPU_EFF else 0.05", code_cells["u1-nighthawk"])
+        self.assertEqual(sized["t4"]["workloads"]["nighthawk61"]["ace"]["ace_sites"], 64)
+        self.assertGreaterEqual(sized["t4"]["workloads"]["nighthawk61"]["ace"]["boundary_qubits"], 10)
+        self.assertLessEqual(sized["std_cpu"]["workloads"]["nighthawk61"]["ace"]["ace_max_width"], 20)
+        self.assertLessEqual(
+            sized["t4"]["workloads"]["zenodo"]["quick_gib"],
+            sized["t4"]["workloads"]["zenodo"]["max_gib"],
+        )
+        exec_cells = [c for c in cells if c.get("cell_type") == "code"]
+        self.assertEqual(len(exec_cells), 9)
+        self.assertTrue(all(bool(c.get("outputs")) for c in exec_cells))
 
         scaled_t4 = ns["dimension_resources"](
             profiles["t4"][0],
