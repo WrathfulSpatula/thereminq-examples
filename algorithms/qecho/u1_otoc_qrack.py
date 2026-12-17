@@ -41,13 +41,16 @@ from __future__ import annotations
 import argparse
 import cmath
 import collections
+import concurrent.futures
 import contextlib
 from fractions import Fraction
 import inspect
 import json
 import math
 import os
+import queue
 import re
+import subprocess
 import sys
 import tempfile
 import threading
@@ -151,6 +154,407 @@ def gtt_env(vram_gb: float, gtt_gb: float) -> None:
     if gtt_gb > 0:
         os.environ.setdefault("QRACK_MAX_ALLOC_MB", str(int((vram_gb + gtt_gb) * 1024)))
         os.environ.setdefault("QRACK_QPAGER_DEVICES_HOST_POINTER", "1")
+
+
+def parse_gpus(spec: Optional[str]) -> List[int]:
+    """Parse a comma/space/range GPU device list (e.g. '0,1', '0-3', '0 1') into ordered unique ints."""
+    if not spec:
+        return []
+    out: List[int] = []
+    seen: set[int] = set()
+    for tok in re.split(r"[\s,]+", str(spec).strip()):
+        if not tok:
+            continue
+        if "-" in tok and not tok.startswith("-"):
+            a_s, b_s = tok.split("-", 1)
+            a, b = int(a_s), int(b_s)
+            step = 1 if a <= b else -1
+            for val in range(a, b + step, step):
+                if val < 0:
+                    raise ValueError(f"Invalid negative GPU index: {val}")
+                if val not in seen:
+                    seen.add(val)
+                    out.append(val)
+        else:
+            val = int(tok)
+            if val < 0:
+                raise ValueError(f"Invalid negative GPU index: {val}")
+            if val not in seen:
+                seen.add(val)
+                out.append(val)
+    return out
+
+
+def parse_vram_gbs(spec: Optional[str]) -> List[float]:
+    """Parse a comma/space-separated list of per-GPU VRAM budgets (GiB)."""
+    if not spec:
+        return []
+    out: List[float] = []
+    for tok in re.split(r"[\s,]+", str(spec).strip()):
+        if not tok:
+            continue
+        val = float(tok)
+        if val <= 0.0:
+            raise ValueError(f"Invalid non-positive VRAM GiB entry: {tok}")
+        out.append(val)
+    return out
+
+
+def _assign_sims_to_gpus(
+    widths: Sequence[int],
+    gpu_ids: Sequence[int],
+    vram_gbs: Optional[Sequence[float]] = None,
+    ab: Optional[int] = None,
+) -> List[int]:
+    """Deterministic largest-first bin-packing of simulator widths onto gpu_ids by VRAM headroom."""
+    if not widths:
+        return []
+    if not gpu_ids:
+        return [0] * len(widths)
+    if len(gpu_ids) == 1:
+        g0 = int(gpu_ids[0])
+        return [g0] * len(widths)
+    b = amp_bytes(ab)
+    caps: List[float] = []
+    for i in range(len(gpu_ids)):
+        if vram_gbs and i < len(vram_gbs):
+            caps.append(float(vram_gbs[i]))
+        elif vram_gbs:
+            caps.append(float(vram_gbs[-1]))
+        else:
+            caps.append(1e9)
+    used = [0.0] * len(gpu_ids)
+    assigned = [0] * len(widths)
+    order = sorted(range(len(widths)), key=lambda idx: (-int(widths[idx]), idx))
+    for idx in order:
+        sz = patch_gib(int(widths[idx]), b)
+        best_slot = max(
+            range(len(gpu_ids)),
+            key=lambda j: (caps[j] - used[j], -used[j], -j),
+        )
+        used[best_slot] += sz
+        assigned[idx] = int(gpu_ids[best_slot])
+    return assigned
+
+
+def die_split_multi(
+    widths: Sequence[int],
+    vram_gb: float = 8.0,
+    gtt_gb: float = 0.0,
+    n_gpus: int = 1,
+    reserve_gb: float = GTT_RESERVE_GB,
+    ab: Optional[int] = None,
+    max_alloc_gb: Optional[float] = None,
+    vram_gbs: Optional[Sequence[float]] = None,
+) -> Dict[str, Any]:
+    """Place simulator widths across 1 or more OpenCL dies using largest-first bin-packing."""
+    if not vram_gbs and int(n_gpus) <= 1:
+        res = die_split(
+            widths,
+            vram_gb=vram_gb,
+            gtt_gb=gtt_gb,
+            reserve_gb=reserve_gb,
+            ab=ab,
+            max_alloc_gb=max_alloc_gb,
+        )
+        return {
+            **res,
+            "n_gpus": 1,
+            "active_gpus": 1 if widths else 0,
+            "per_gpu_vram": [res["vram"]] if widths else [0.0],
+            "per_gpu_fits": [res["fits"]],
+            "slot_of": [0] * len(widths),
+        }
+
+    caps = [float(x) for x in vram_gbs] if vram_gbs else [float(vram_gb)] * max(1, int(n_gpus))
+    ng = len(caps)
+    slot_of = _assign_sims_to_gpus(widths, list(range(ng)), vram_gbs=caps, ab=ab)
+    by_slot: List[List[int]] = [[] for _ in range(ng)]
+    for w, sl in zip(widths, slot_of):
+        by_slot[sl].append(int(w))
+
+    slot_splits: List[Dict[str, Any]] = []
+    for j in range(ng):
+        if by_slot[j]:
+            slot_splits.append(
+                die_split(
+                    by_slot[j],
+                    vram_gb=caps[j],
+                    gtt_gb=gtt_gb,
+                    reserve_gb=reserve_gb,
+                    ab=ab,
+                    max_alloc_gb=max_alloc_gb,
+                )
+            )
+        else:
+            slot_splits.append(
+                {
+                    "vram": 0.0,
+                    "gtt": 0.0,
+                    "total": 0.0,
+                    "fits": True,
+                    "single_ok": True,
+                    "limit_mb": int((caps[j] + gtt_gb) * 1024),
+                }
+            )
+
+    vram = round(sum(float(sp["vram"]) for sp in slot_splits), 4)
+    gtt = round(sum(float(sp["gtt"]) for sp in slot_splits), 4)
+    total = round(vram + gtt, 4)
+    per_gpu_vram = [float(sp["vram"]) for sp in slot_splits]
+    per_gpu_fits = [bool(sp["fits"]) for sp in slot_splits]
+    single_ok = all(bool(sp["single_ok"]) for sp in slot_splits)
+    fits = all(per_gpu_fits) and (gtt <= gtt_gb)
+    occupied = sum(1 for ws in by_slot if ws)
+    active_gpus = max(1, occupied) if widths else 0
+    return {
+        "vram": vram,
+        "gtt": gtt,
+        "total": total,
+        "fits": bool(fits),
+        "single_ok": bool(single_ok),
+        "limit_mb": max((int(sp["limit_mb"]) for sp in slot_splits), default=int((vram_gb + gtt_gb) * 1024)),
+        "n_gpus": ng,
+        "active_gpus": active_gpus,
+        "per_gpu_vram": per_gpu_vram,
+        "per_gpu_fits": per_gpu_fits,
+        "slot_of": slot_of,
+    }
+
+
+_ISO_OCL_KEYS = (
+    "OCL_ICD_VENDORS",
+    "DRI_PRIME",
+    "MESA_VK_DEVICE_SELECT_FORCE_DEFAULT_DEVICE",
+    "QRACK_OCL_DEFAULT_DEVICE",
+    "QRACK_QUNITMULTI_DEVICES",
+    "QRACK_QPAGER_DEVICES",
+)
+_OCL_ISO_PLAN: Dict[str, Any] = {}
+_OCL_ISO_PROBE = r'''
+import ctypes, json, sys
+cl = None
+for libname in (
+    "libOpenCL.so.1",
+    "libOpenCL.so",
+    "/System/Library/Frameworks/OpenCL.framework/OpenCL",
+):
+    try:
+        cl = ctypes.CDLL(libname)
+        break
+    except OSError:
+        continue
+if cl is None:
+    print("[]")
+    sys.exit(0)
+vp, u32, u64, sz = ctypes.c_void_p, ctypes.c_uint32, ctypes.c_uint64, ctypes.c_size_t
+cl.clGetPlatformIDs.argtypes = [u32, ctypes.POINTER(vp), ctypes.POINTER(u32)]
+cl.clGetPlatformInfo.argtypes = [vp, u32, sz, vp, ctypes.POINTER(sz)]
+cl.clGetDeviceIDs.argtypes = [vp, u64, u32, ctypes.POINTER(vp), ctypes.POINTER(u32)]
+cl.clGetDeviceInfo.argtypes = [vp, u32, sz, vp, ctypes.POINTER(sz)]
+
+def info_str(fn, obj, param):
+    n = sz()
+    if fn(obj, param, 0, None, ctypes.byref(n)) or not n.value:
+        return ""
+    b = ctypes.create_string_buffer(n.value)
+    fn(obj, param, n, b, None)
+    return b.value.decode(errors="replace").strip()
+
+def info_u32(d, param):
+    v = u32()
+    return int(v.value) if cl.clGetDeviceInfo(d, param, ctypes.sizeof(v), ctypes.byref(v), None) == 0 else 0
+
+def pci_address(d):
+    bus = (u32 * 4)()
+    if cl.clGetDeviceInfo(d, 0x410F, ctypes.sizeof(bus), bus, None) == 0:
+        if any(bus):
+            return list(bus)
+    topo = (ctypes.c_uint8 * 24)()
+    if cl.clGetDeviceInfo(d, 0x4037, ctypes.sizeof(topo), topo, None) == 0:
+        if int.from_bytes(bytes(topo[0:4]), "little") == 1:
+            if topo[21] or topo[22] or topo[23]:
+                return [0, topo[21], topo[22], topo[23]]
+    nv_bus, nv_slot, nv_dom = info_u32(d, 0x4008), info_u32(d, 0x4009), info_u32(d, 0x400A)
+    if nv_bus or nv_slot:
+        return [nv_dom, nv_bus, nv_slot >> 3, nv_slot & 7]
+    return None
+
+np_ = u32()
+if cl.clGetPlatformIDs(0, None, ctypes.byref(np_)) or not np_.value:
+    print("[]")
+    sys.exit(0)
+plats = (vp * np_.value)()
+cl.clGetPlatformIDs(np_.value, plats, None)
+out = []
+for p in plats:
+    pname = info_str(cl.clGetPlatformInfo, p, 0x0902)
+    nd = u32()
+    if cl.clGetDeviceIDs(p, 0xFFFFFFFF, 0, None, ctypes.byref(nd)) or not nd.value:
+        continue
+    devs = (vp * nd.value)()
+    cl.clGetDeviceIDs(p, 0xFFFFFFFF, nd.value, devs, None)
+    for d in devs:
+        out.append({"platform": pname, "device": info_str(cl.clGetDeviceInfo, d, 0x102B), "pci": pci_address(d)})
+print(json.dumps(out))
+'''
+
+
+def _base_ocl_env(base: Optional[Dict[str, str]] = None) -> Dict[str, str]:
+    """Return environment restored to pre-isolation OpenCL settings."""
+    env = dict(os.environ if base is None else base)
+    orig = env.pop("_U1_OTOC_ORIG_ENV", None)
+    if orig:
+        for k in _ISO_OCL_KEYS:
+            env.pop(k, None)
+        try:
+            loaded = json.loads(orig)
+            if isinstance(loaded, dict):
+                env.update({k: str(v) for k, v in loaded.items() if v is not None})
+        except ValueError:
+            pass
+    return env
+
+
+def _icd_files(base: Optional[Dict[str, str]] = None) -> List[Path]:
+    src = _base_ocl_env(base=base).get("OCL_ICD_VENDORS") or "/etc/OpenCL/vendors"
+    p = Path(src)
+    if p.is_file():
+        return [p]
+    return sorted(p.glob("*.icd")) if p.is_dir() else []
+
+
+def _is_clvk_icd(f: Path) -> bool:
+    try:
+        return "clvk" in f.name.lower() or "clvk" in f.read_text(encoding="utf-8", errors="ignore").lower()
+    except OSError:
+        return False
+
+
+def _icd_dir(name: str, files: Sequence[Path]) -> str:
+    d = Path(tempfile.gettempdir()) / f"u1_otoc_icd_{os.getuid()}" / name
+    d.mkdir(parents=True, exist_ok=True)
+    for old in d.glob("*.icd"):
+        old.unlink()
+    for f in files:
+        (d / f.name).write_text(f.read_text(encoding="utf-8"), encoding="utf-8")
+    return str(d)
+
+
+def _opencl_isolation_plan() -> Dict[str, Any]:
+    """Probe global OpenCL devices in a clean child process and prepare clvk/non-clvk ICD dirs."""
+    if "plan" in _OCL_ISO_PLAN:
+        return _OCL_ISO_PLAN["plan"]
+    icds = _icd_files()
+    clvk_icds = [f for f in icds if _is_clvk_icd(f)]
+    plan: Dict[str, Any] = {"devices": None, "clvk": bool(clvk_icds), "clvk_dir": "", "other_dir": ""}
+    if clvk_icds:
+        try:
+            res = subprocess.run(
+                [sys.executable, "-c", _OCL_ISO_PROBE],
+                capture_output=True,
+                text=True,
+                timeout=30,
+                env=_base_ocl_env(),
+            )
+            if res.returncode == 0 and res.stdout.strip():
+                for ln in reversed(res.stdout.splitlines()):
+                    s = ln.strip()
+                    if s.startswith("["):
+                        plan["devices"] = json.loads(s)
+                        break
+        except (subprocess.SubprocessError, ValueError, OSError):
+            plan["devices"] = None
+        plan["clvk_dir"] = _icd_dir("clvk", clvk_icds)
+        plan["other_dir"] = _icd_dir("noclvk", [f for f in icds if f not in clvk_icds])
+    _OCL_ISO_PLAN["plan"] = plan
+    return plan
+
+
+def build_gpu_worker_env(
+    dev_idx: int,
+    gpu_isolation: str = "auto",
+    vram_gb: float = 0.0,
+    gtt_gb: float = 0.0,
+    base: Optional[Dict[str, str]] = None,
+) -> Dict[str, str]:
+    """Build subprocess environment isolating a worker to global OpenCL device dev_idx."""
+    env = _base_ocl_env(base=base)
+    env["_U1_OTOC_ORIG_ENV"] = json.dumps({k: env.get(k) for k in _ISO_OCL_KEYS})
+    if vram_gb > 0 and gtt_gb > 0:
+        env.setdefault("QRACK_MAX_ALLOC_MB", str(int((float(vram_gb) + float(gtt_gb)) * 1024)))
+        env.setdefault("QRACK_QPAGER_DEVICES_HOST_POINTER", "1")
+    g = int(dev_idx)
+    if gpu_isolation != "off":
+        plan = _opencl_isolation_plan()
+        devs = plan.get("devices")
+        if plan.get("clvk") and devs and 0 <= g < len(devs):
+            d = devs[g]
+            if "clvk" in str(d.get("platform", "")).lower():
+                pci = d.get("pci")
+                if pci and len(pci) == 4 and any(pci):
+                    dom, bus, dev_n, fn = (int(x) for x in pci)
+                    env["DRI_PRIME"] = f"pci-{dom:04x}_{bus:02x}_{dev_n:02x}_{fn:x}"
+                    env["MESA_VK_DEVICE_SELECT_FORCE_DEFAULT_DEVICE"] = "1"
+                if plan.get("clvk_dir"):
+                    env["OCL_ICD_VENDORS"] = plan["clvk_dir"]
+                env["QRACK_OCL_DEFAULT_DEVICE"] = "0"
+                env["QRACK_QPAGER_DEVICES"] = "0"
+                env["QRACK_QUNITMULTI_DEVICES"] = "0"
+                return env
+            local = sum(1 for x in devs[:g] if "clvk" not in str(x.get("platform", "")).lower())
+            if plan.get("other_dir"):
+                env["OCL_ICD_VENDORS"] = plan["other_dir"]
+            env["QRACK_OCL_DEFAULT_DEVICE"] = str(local)
+            env["QRACK_QPAGER_DEVICES"] = str(local)
+            env["QRACK_QUNITMULTI_DEVICES"] = str(local)
+            return env
+    env["QRACK_OCL_DEFAULT_DEVICE"] = str(g)
+    env["QRACK_QPAGER_DEVICES"] = str(g)
+    env["QRACK_QUNITMULTI_DEVICES"] = str(g)
+    return env
+
+
+def build_multi_gpu_env(
+    gpu_ids: Sequence[int],
+    gpu_isolation: str = "auto",
+    vram_gb: float = 0.0,
+    gtt_gb: float = 0.0,
+    base: Optional[Dict[str, str]] = None,
+) -> Tuple[Dict[str, str], List[int]]:
+    """Build environment & local OpenCL device indices for in-process multi-GPU split execution."""
+    gids = [int(g) for g in gpu_ids]
+    env = _base_ocl_env(base=base)
+    env["_U1_OTOC_ORIG_ENV"] = json.dumps({k: env.get(k) for k in _ISO_OCL_KEYS})
+    if vram_gb > 0 and gtt_gb > 0:
+        env.setdefault("QRACK_MAX_ALLOC_MB", str(int((float(vram_gb) + float(gtt_gb)) * 1024)))
+        env.setdefault("QRACK_QPAGER_DEVICES_HOST_POINTER", "1")
+    if not gids:
+        return env, []
+    local_ids = list(gids)
+    if gpu_isolation != "off":
+        plan = _opencl_isolation_plan()
+        devs = plan.get("devices")
+        if plan.get("clvk") and devs and all(0 <= g < len(devs) for g in gids):
+            if all("clvk" not in str(devs[g].get("platform", "")).lower() for g in gids):
+                if plan.get("other_dir"):
+                    env["OCL_ICD_VENDORS"] = plan["other_dir"]
+                local_ids = [
+                    sum(1 for x in devs[:g] if "clvk" not in str(x.get("platform", "")).lower())
+                    for g in gids
+                ]
+            elif all("clvk" in str(devs[g].get("platform", "")).lower() for g in gids):
+                if plan.get("clvk_dir"):
+                    env["OCL_ICD_VENDORS"] = plan["clvk_dir"]
+                local_ids = [
+                    sum(1 for x in devs[:g] if "clvk" in str(x.get("platform", "")).lower())
+                    for g in gids
+                ]
+    dev_csv = ",".join(str(x) for x in local_ids)
+    env["QRACK_OCL_DEFAULT_DEVICE"] = str(local_ids[0])
+    env["QRACK_QPAGER_DEVICES"] = dev_csv
+    env["QRACK_QUNITMULTI_DEVICES"] = dev_csv
+    return env, local_ids
 
 
 def sector_peak_states_bound(n_qubits: int, q: int, k_order: int = 2) -> int:
@@ -1259,21 +1663,37 @@ def _need_qrack() -> None:
         sys.exit(f"PyQrack not importable: {_QRACK_ERR}")
 
 
+def _bind_qrack_devices(sim: Any, gpu_devices: Optional[Sequence[int]], gpu: bool = False) -> None:
+    """Pin a PyQrack simulator instance to 1 OpenCL device (set_device) or >=2 devices (set_device_list)."""
+    if not gpu or not gpu_devices:
+        return
+    devs = [int(d) for d in gpu_devices]
+    try:
+        if len(devs) == 1 and hasattr(sim, "set_device"):
+            sim.set_device(devs[0])
+        elif len(devs) >= 2 and hasattr(sim, "set_device_list"):
+            sim.set_device_list(devs)
+    except Exception:  # noqa: BLE001
+        pass
+
+
 def _make_qrack_sim(
     n_qubits: int,
     gpu: bool = False,
     bdd: bool = False,
     sdrp: float = 0.0,
+    gpu_devices: Optional[Sequence[int]] = None,
 ) -> "QrackSimulator":
     """Construct QrackSimulator matching timemachine_qrack (no TensorNetwork on folds)."""
     _need_qrack()
     sim = QrackSimulator.__new__(QrackSimulator)
     sim.is_pure_stabilizer = False
     sd = not bdd
+    is_sd_multi = bool(sd and gpu and gpu_devices and len(gpu_devices) >= 2)
     sim.sid = Qrack.qrack_lib.init_count_type(
         int(n_qubits),
         False,       # is_tensor_network (explicitly disabled on deep folded circuits)
-        False,       # is_schmidt_decompose_multi
+        is_sd_multi, # is_schmidt_decompose_multi
         bool(sd),    # is_schmidt_decompose
         False,       # is_stabilizer_hybrid
         bool(bdd),   # is_binary_decision_tree
@@ -1285,6 +1705,7 @@ def _make_qrack_sim(
         False,       # is_sparse
     )
     sim._throw_if_error()
+    _bind_qrack_devices(sim, gpu_devices, gpu=bool(gpu))
     if sdrp > 0.0:
         sim.set_sdrp(float(sdrp))
     return sim
@@ -1593,6 +2014,8 @@ def plan_otoc_ace(
     ace_error_detection: bool = False,
     ace_boundary_rep: bool = True,
     vram_gb: Optional[float] = None,
+    n_gpus: int = 1,
+    vram_gbs: Optional[Sequence[float]] = None,
     gtt_gb: float = 0.0,
     host_gb: Optional[float] = None,
     max_alloc_gb: Optional[float] = None,
@@ -1612,7 +2035,10 @@ def plan_otoc_ace(
         ace_max_width=ace_max_width,
     )
     cap_w = int(ace_max_width) if ace_max_width and ace_max_width > 0 else int(n_sites)
-    ctx_gib = OPENCL_CONTEXT_GIB if vram_gb is not None else 0.0
+    vlist = [float(v) for v in vram_gbs] if vram_gbs else []
+    has_gpu_budget = (vram_gb is not None) or bool(vlist)
+    eff_vram_gb = float(vram_gb) if vram_gb is not None else (min(vlist) if vlist else None)
+    eff_n_gpus = len(vlist) if vlist else max(1, int(n_gpus))
     candidates: List[Dict[str, Any]] = []
     best_fit: Optional[Tuple[Tuple[Any, ...], Dict[str, Any]]] = None
     best_any: Optional[Tuple[Tuple[Any, ...], Dict[str, Any]]] = None
@@ -1627,10 +2053,19 @@ def plan_otoc_ace(
         compose_gib = (0.5 * patch_gib(max(widths), ab)) if widths else 0.0
         host_gib = round(dense_gib + compose_gib + HOST_OVERHEAD_GIB, 4)
         gpu_split = (
-            die_split(widths, float(vram_gb), float(gtt_gb), max_alloc_gb=max_alloc_gb, ab=ab)
-            if vram_gb is not None
+            die_split_multi(
+                widths,
+                float(eff_vram_gb),
+                float(gtt_gb),
+                n_gpus=eff_n_gpus,
+                max_alloc_gb=max_alloc_gb,
+                ab=ab,
+                vram_gbs=vlist or None,
+            )
+            if has_gpu_budget and eff_vram_gb is not None
             else None
         )
+        ctx_gib = round(OPENCL_CONTEXT_GIB * max(1, int(gpu_split["active_gpus"])), 4) if gpu_split is not None else 0.0
         mem_ok = bool(gpu_split["fits"]) if gpu_split is not None else (host_gb is None or host_gib <= float(host_gb))
         width_ok = widest <= cap_w
         fits = bool(is_multi and mem_ok and width_ok)
@@ -1648,7 +2083,7 @@ def plan_otoc_ace(
             "context_gib": ctx_gib,
             "host_gib": host_gib,
             "gpu_split": gpu_split,
-            "mem_gib": round(gpu_split["total"] + OPENCL_CONTEXT_GIB, 4) if gpu_split is not None else host_gib,
+            "mem_gib": round(gpu_split["total"] + ctx_gib, 4) if gpu_split is not None else host_gib,
             "fits": fits,
         }
         candidates.append(row)
@@ -1670,6 +2105,8 @@ def plan_otoc_ace(
         "ace_max_width": cap_w,
         "ace_error_detection": bool(ace_error_detection),
         "ace_boundary_rep": bool(ace_boundary_rep),
+        "n_gpus": eff_n_gpus if has_gpu_budget else 0,
+        "active_gpus": int(chosen["gpu_split"]["active_gpus"]) if chosen["gpu_split"] is not None else 0,
         "fits": bool(best_fit is not None),
         "lrc": chosen["lrc"],
         "lrr": chosen["lrr"],
@@ -1794,6 +2231,8 @@ def run_otoc_ace(
     ace_layout: str = "anneal",
     topology: str = "rrg",
     seed: int = 42,
+    gpu_devices: Optional[Sequence[int]] = None,
+    vram_gbs: Optional[Sequence[float]] = None,
 ) -> Dict[str, Any]:
     """Run OTOC circuit on PyQrack QrackAceBackend with annealed site placement & seam cut-load stats."""
     _need_qrack()
@@ -1838,6 +2277,17 @@ def run_otoc_ace(
         is_boundary_repetition_code=bool(ace_boundary_rep),
         use_crossbars=True,
     )
+    patch_gpu_map: List[int] = []
+    if gpu and gpu_devices and hasattr(sim, "sim") and getattr(sim, "sim", None):
+        patch_sims = list(sim.sim)
+        patch_widths = list(geom.get("widths", []))
+        if len(patch_widths) == len(patch_sims):
+            patch_gpu_map = _assign_sims_to_gpus(patch_widths, list(gpu_devices), vram_gbs=vram_gbs)
+        else:
+            devs_list = [int(d) for d in gpu_devices]
+            patch_gpu_map = [devs_list[i % len(devs_list)] for i in range(len(patch_sims))]
+        for ps, dev_id in zip(patch_sims, patch_gpu_map):
+            _bind_qrack_devices(ps, [dev_id], gpu=True)
     cmap = geom["cmap"]
     bnd_sites = geom["bnd_sites"]
     site_sims = geom["site_sims"]
@@ -1920,6 +2370,7 @@ def run_otoc_ace(
         "routed_swaps": routed_swaps,
         "cut_load_x": round(cut_load_x, 4),
         "cut_fit_f": round(math.exp(-0.108 * (cut_load_x ** 2)), 4),
+        **({"gpu_devices": [int(d) for d in gpu_devices], "patch_gpu_map": patch_gpu_map} if gpu_devices else {}),
     }
 
 
@@ -2129,6 +2580,8 @@ def plan_otoc_loom(
     ace_boundary_rep: bool = True,
     graph: Optional[Dict[str, Any]] = None,
     vram_gb: Optional[float] = None,
+    n_gpus: int = 1,
+    vram_gbs: Optional[Sequence[float]] = None,
     gtt_gb: float = 0.0,
     host_gb: Optional[float] = None,
     max_alloc_gb: Optional[float] = None,
@@ -2242,13 +2695,26 @@ def plan_otoc_loom(
     dense_gib = round(dense_gb(sim_widths, ab), 4)
     compose_gib = (0.5 * patch_gib(max(sim_widths), ab)) if sim_widths else 0.0
     host_gib = round(dense_gib + compose_gib + HOST_OVERHEAD_GIB, 4)
+    vlist = [float(v) for v in vram_gbs] if vram_gbs else []
+    has_gpu_budget = (vram_gb is not None) or bool(vlist)
+    eff_vram_gb = float(vram_gb) if vram_gb is not None else (min(vlist) if vlist else None)
+    eff_n_gpus = len(vlist) if vlist else max(1, int(n_gpus))
     gpu_split = (
-        die_split(sim_widths, float(vram_gb), float(gtt_gb), max_alloc_gb=max_alloc_gb, ab=ab)
-        if vram_gb is not None
+        die_split_multi(
+            sim_widths,
+            float(eff_vram_gb),
+            float(gtt_gb),
+            n_gpus=eff_n_gpus,
+            max_alloc_gb=max_alloc_gb,
+            ab=ab,
+            vram_gbs=vlist or None,
+        )
+        if has_gpu_budget and eff_vram_gb is not None
         else None
     )
     fits = bool(gpu_split["fits"]) if gpu_split is not None else (host_gb is None or host_gib <= float(host_gb))
-    ctx_gib = OPENCL_CONTEXT_GIB if vram_gb is not None else 0.0
+    active_gpus = int(gpu_split["active_gpus"]) if gpu_split is not None else 0
+    ctx_gib = round(OPENCL_CONTEXT_GIB * max(1, active_gpus), 4) if gpu_split is not None else 0.0
     ghosts_per_chip = [w - b for w, b in zip(chip_widths, base_widths)]
 
     return {
@@ -2258,6 +2724,8 @@ def plan_otoc_loom(
         "loom_chips": n_chips,
         "loom_inside": loom_inside,
         "ace_boundary_rep": bool(ace_boundary_rep),
+        "n_gpus": eff_n_gpus if has_gpu_budget else 0,
+        "active_gpus": active_gpus,
         "ghost_hops": int(ghost_hops) if loom_mode == "ghost" else 0,
         "ghost_max_width": int(ghost_max_width),
         "chip_of": chip_of,
@@ -2282,7 +2750,7 @@ def plan_otoc_loom(
         "context_gib": ctx_gib,
         "host_gib": host_gib,
         "gpu_split": gpu_split,
-        "mem_gib": round(gpu_split["total"] + OPENCL_CONTEXT_GIB, 4) if gpu_split is not None else host_gib,
+        "mem_gib": round(gpu_split["total"] + ctx_gib, 4) if gpu_split is not None else host_gib,
         "fits": fits,
     }
 
@@ -2293,6 +2761,8 @@ def plan_otoc_bridge(
     bridge_patches: int = 2,
     bridge_wrap: bool = False,
     vram_gb: Optional[float] = None,
+    n_gpus: int = 1,
+    vram_gbs: Optional[Sequence[float]] = None,
     gtt_gb: float = 0.0,
     host_gb: Optional[float] = None,
     max_alloc_gb: Optional[float] = None,
@@ -2316,19 +2786,34 @@ def plan_otoc_bridge(
     dense_gib = round(dense_gb(widths, ab), 4)
     compose_gib = (0.5 * patch_gib(max(widths), ab)) if widths else 0.0
     host_gib = round(dense_gib + compose_gib + HOST_OVERHEAD_GIB, 4)
+    vlist = [float(v) for v in vram_gbs] if vram_gbs else []
+    has_gpu_budget = (vram_gb is not None) or bool(vlist)
+    eff_vram_gb = float(vram_gb) if vram_gb is not None else (min(vlist) if vlist else None)
+    eff_n_gpus = len(vlist) if vlist else max(1, int(n_gpus))
     gpu_split = (
-        die_split(widths, float(vram_gb), float(gtt_gb), max_alloc_gb=max_alloc_gb, ab=ab)
-        if vram_gb is not None
+        die_split_multi(
+            widths,
+            float(eff_vram_gb),
+            float(gtt_gb),
+            n_gpus=eff_n_gpus,
+            max_alloc_gb=max_alloc_gb,
+            ab=ab,
+            vram_gbs=vlist or None,
+        )
+        if has_gpu_budget and eff_vram_gb is not None
         else None
     )
     fits = bool(gpu_split["fits"]) if gpu_split is not None else (host_gb is None or host_gib <= float(host_gb))
-    ctx_gib = OPENCL_CONTEXT_GIB if vram_gb is not None else 0.0
+    active_gpus = int(gpu_split["active_gpus"]) if gpu_split is not None else 0
+    ctx_gib = round(OPENCL_CONTEXT_GIB * max(1, active_gpus), 4) if gpu_split is not None else 0.0
     return {
         "engine": "bridge",
         "n_qubits": n_q,
         "bonds": b,
         "bridge_patches": p_cnt,
         "bridge_wrap": use_wrap,
+        "n_gpus": eff_n_gpus if has_gpu_budget else 0,
+        "active_gpus": active_gpus,
         "base_sizes": base_sizes,
         "widths": widths,
         "widest_patch": max(widths) if widths else 0,
@@ -2336,7 +2821,7 @@ def plan_otoc_bridge(
         "context_gib": ctx_gib,
         "host_gib": host_gib,
         "gpu_split": gpu_split,
-        "mem_gib": round(gpu_split["total"] + OPENCL_CONTEXT_GIB, 4) if gpu_split is not None else host_gib,
+        "mem_gib": round(gpu_split["total"] + ctx_gib, 4) if gpu_split is not None else host_gib,
         "fits": fits,
     }
 
@@ -2345,6 +2830,7 @@ def plan_otoc_qrack(
     n_qubits: int,
     vram_gb: Optional[float] = None,
     n_gpus: int = 1,
+    vram_gbs: Optional[Sequence[float]] = None,
     gtt_gb: float = 0.0,
     host_gb: Optional[float] = None,
     max_alloc_gb: Optional[float] = None,
@@ -2354,26 +2840,40 @@ def plan_otoc_qrack(
     n_q = int(n_qubits)
     state_gib = patch_gib(n_q, ab)
     single_ok = (max_alloc_gb is None) or (state_gib <= float(max_alloc_gb))
+    vlist = [float(v) for v in vram_gbs] if vram_gbs else []
+    has_gpu_budget = (vram_gb is not None) or bool(vlist)
+    eff_n_gpus = len(vlist) if vlist else max(1, int(n_gpus))
+    eff_min_vram = min(vlist) if vlist else (float(vram_gb) if vram_gb is not None else None)
+    eff_max_vram = max(vlist) if vlist else (float(vram_gb) if vram_gb is not None else None)
     resident_gpu = bool(
-        vram_gb is not None
-        and (3.0 * state_gib <= float(vram_gb))
-        and (2.0 * state_gib <= float(vram_gb) - GTT_RESERVE_GB)
+        has_gpu_budget
+        and eff_max_vram is not None
+        and (3.0 * state_gib <= eff_max_vram)
+        and (2.0 * state_gib <= eff_max_vram - GTT_RESERVE_GB)
         and single_ok
     )
-    paged_gpu = bool(
-        vram_gb is not None
-        and (2.0 * state_gib <= max(1, int(n_gpus)) * max(0.0, float(vram_gb) - GTT_RESERVE_GB))
+    total_usable = (
+        sum(max(0.0, float(v) - GTT_RESERVE_GB) for v in vlist)
+        if vlist
+        else (eff_n_gpus * max(0.0, float(eff_min_vram) - GTT_RESERVE_GB) if eff_min_vram is not None else 0.0)
     )
+    paged_gpu = bool(has_gpu_budget and (2.0 * state_gib <= total_usable))
     host_gib = round(1.5 * state_gib + HOST_OVERHEAD_GIB, 4)
     host_fits = (host_gb is None) or (host_gib <= float(host_gb))
-    if vram_gb is not None:
+    if has_gpu_budget:
         gtt_ok = (not resident_gpu and not paged_gpu and gtt_gb > 0 and state_gib <= float(gtt_gb))
         fits = bool(resident_gpu or paged_gpu or gtt_ok)
         mode = "resident_gpu" if resident_gpu else ("paged_gpu" if paged_gpu else ("gtt_gpu" if gtt_ok else "overflow"))
+        if resident_gpu or eff_n_gpus == 1:
+            active_gpus = 1
+        else:
+            denom = max(0.5, float(eff_min_vram or 1.0) - GTT_RESERVE_GB)
+            active_gpus = min(eff_n_gpus, max(2, int(math.ceil(2.0 * state_gib / denom))))
     else:
         fits = bool(host_fits)
         mode = "host_cpu" if host_fits else "overflow"
-    ctx_gib = OPENCL_CONTEXT_GIB if vram_gb is not None else 0.0
+        active_gpus = 0
+    ctx_gib = round(OPENCL_CONTEXT_GIB * max(1, active_gpus), 4) if has_gpu_budget else 0.0
     return {
         "engine": "qrack",
         "n_qubits": n_q,
@@ -2381,7 +2881,9 @@ def plan_otoc_qrack(
         "dense_gib": round(state_gib, 4),
         "context_gib": ctx_gib,
         "host_gib": host_gib,
-        "mem_gib": round(state_gib + OPENCL_CONTEXT_GIB, 4) if vram_gb is not None else host_gib,
+        "mem_gib": round(state_gib + ctx_gib, 4) if has_gpu_budget else host_gib,
+        "n_gpus": eff_n_gpus if has_gpu_budget else 0,
+        "active_gpus": active_gpus,
         "resident_gpu": resident_gpu,
         "paged_gpu": paged_gpu,
         "host_fits": host_fits,
@@ -2452,6 +2954,8 @@ def run_otoc_loom(
     gpu: bool = False,
     seed: int = 42,
     graph: Optional[Dict[str, Any]] = None,
+    gpu_devices: Optional[Sequence[int]] = None,
+    vram_gbs: Optional[Sequence[float]] = None,
 ) -> Dict[str, Any]:
     """Run U(1) OTOC on the multi-chip Ghost/Mean-Field/Sample/Cut Loom coordinator."""
     _need_qrack()
@@ -2478,9 +2982,11 @@ def run_otoc_loom(
     chip_widths = list(plan_info["chip_widths"])
     ghost_of = plan_info["ghost_of"]
 
+    chip_gpu_map = _assign_sims_to_gpus(chip_widths, list(gpu_devices), vram_gbs=vram_gbs) if (gpu and gpu_devices) else []
+
     if loom_inside == "ace":
         sims = []
-        for w in chip_widths:
+        for c, w in enumerate(chip_widths):
             g_c = select_ace_geometry(
                 max(4, w),
                 topology="grid2d",
@@ -2488,20 +2994,31 @@ def run_otoc_loom(
                 ace_error_detection=ace_error_detection,
                 ace_boundary_rep=ace_boundary_rep,
             )
-            sims.append(
-                _make_ace_sim(
-                    int(w),
-                    long_range_columns=int(g_c["lrc"]),
-                    long_range_rows=int(g_c["lrr"]),
-                    is_torus=False,
-                    is_gpu=bool(gpu),
-                    is_error_detection=bool(ace_error_detection),
-                    is_boundary_repetition_code=bool(ace_boundary_rep),
-                    use_crossbars=True,
-                )
+            s_c = _make_ace_sim(
+                int(w),
+                long_range_columns=int(g_c["lrc"]),
+                long_range_rows=int(g_c["lrr"]),
+                is_torus=False,
+                is_gpu=bool(gpu),
+                is_error_detection=bool(ace_error_detection),
+                is_boundary_repetition_code=bool(ace_boundary_rep),
+                use_crossbars=True,
             )
+            if chip_gpu_map and hasattr(s_c, "sim") and getattr(s_c, "sim", None):
+                for ps in s_c.sim:
+                    _bind_qrack_devices(ps, [chip_gpu_map[c]], gpu=True)
+            sims.append(s_c)
     else:
-        sims = [_make_qrack_sim(w, gpu=gpu, bdd=False, sdrp=0.0) for w in chip_widths]
+        sims = [
+            _make_qrack_sim(
+                w,
+                gpu=gpu,
+                bdd=False,
+                sdrp=0.0,
+                gpu_devices=[chip_gpu_map[c]] if chip_gpu_map else None,
+            )
+            for c, w in enumerate(chip_widths)
+        ]
 
     def _reps(q: int) -> List[Tuple[int, int]]:
         return [(chip_of[q], local_of[q])] + ghost_of.get(q, [])
@@ -2599,6 +3116,7 @@ def run_otoc_loom(
         "meanfield_rzz": meanfield_rzz,
         "mean_ghost_drift": round(float(np.mean(drifts)) if drifts else 0.0, 6),
         "cut_load_x": round(cut_load_x, 4),
+        **({"gpu_devices": [int(d) for d in gpu_devices], "chip_gpu_map": chip_gpu_map} if gpu_devices else {}),
     }
 
 
@@ -2634,6 +3152,8 @@ def run_otoc_qrack(
     ghost_hops: int = 1,
     ghost_max_width: int = 26,
     loom_readout: str = "home",
+    gpu_devices: Optional[Sequence[int]] = None,
+    vram_gbs: Optional[Sequence[float]] = None,
 ) -> Dict[str, Any]:
     """Run OTOC circuit on PyQrack (qrack / qbdd / sdrp / ace / bridge / loom)."""
     _need_qrack()
@@ -2656,6 +3176,8 @@ def run_otoc_qrack(
             ace_layout=ace_layout,
             topology=topo,
             seed=seed,
+            gpu_devices=gpu_devices,
+            vram_gbs=vram_gbs,
         )
     if engine == "loom":
         return run_otoc_loom(
@@ -2676,6 +3198,8 @@ def run_otoc_qrack(
             gpu=gpu,
             seed=seed,
             graph=graph,
+            gpu_devices=gpu_devices,
+            vram_gbs=vram_gbs,
         )
 
     t0 = time.perf_counter()
@@ -2699,6 +3223,7 @@ def run_otoc_qrack(
             seed=seed64,
             is_tensor_network=False,
             is_schmidt_decompose=True,
+            is_schmidt_decompose_multi=bool(gpu and gpu_devices and len(gpu_devices) >= 2),
             is_gpu=bool(gpu),
         )
         for q in init_qubits:
@@ -2721,11 +3246,12 @@ def run_otoc_qrack(
             "truncations": int(getattr(sim, "truncations", 0)),
             "peak_bonds": int(getattr(sim, "peak_bonds", 0)),
             "fidelity_estimate": float(getattr(sim, "fidelity_estimate", 1.0)),
+            **({"gpu_devices": [int(d) for d in gpu_devices]} if (gpu and gpu_devices) else {}),
         }
     else:
         bdd = engine == "qbdd"
         eff_sdrp = float(sdrp) if engine == "sdrp" else 0.0
-        sim = _make_qrack_sim(n_qubits, gpu=gpu, bdd=bdd, sdrp=eff_sdrp)
+        sim = _make_qrack_sim(n_qubits, gpu=gpu, bdd=bdd, sdrp=eff_sdrp, gpu_devices=gpu_devices)
         for q in init_qubits:
             sim.x(q)
         for kind, qs, payload in ops:
@@ -2733,6 +3259,8 @@ def run_otoc_qrack(
         exp_z = 1.0 - 2.0 * float(sim.prob(qm))
         if engine == "sdrp" and hasattr(sim, "get_unitary_fidelity"):
             meta_extra["unitary_fidelity"] = float(sim.get_unitary_fidelity())
+        if gpu and gpu_devices:
+            meta_extra["gpu_devices"] = [int(d) for d in gpu_devices]
 
     dt = time.perf_counter() - t0
     return {
@@ -3160,6 +3688,101 @@ def cmd_run(args: argparse.Namespace) -> None:
         if args.transpile or args.engine in ("qrack", "qbdd", "sdrp", "ace", "bridge", "loom"):
             use_ops = compile_ops_to_trapped_ion(echo_ops, args.qubits)
 
+        def _format_run_rec(q_val: int, res_d: Dict[str, Any], th_d: Dict[str, Any]) -> Dict[str, Any]:
+            th_v = th_d["c2"] if args.k == 1 else th_d["c4"]
+            extra = {k: v for k, v in res_d.items() if k not in ("engine", "val", "seconds")}
+            if args.engine == "loom":
+                extra.setdefault("ghost_max_width", int(args.ghost_max_width))
+            elif args.engine == "ace":
+                extra.setdefault("ace_max_width", int(args.ace_max_width))
+            return {
+                "cmd": "run",
+                "section": "run_scan",
+                "N": args.qubits,
+                "t": args.depth,
+                "k": args.k,
+                "topology": args.topology,
+                "degree": graph["degree"],
+                "engine": args.engine,
+                "q": q_val,
+                "nu": q_val / args.qubits,
+                "z_psi": args.z_psi,
+                "val": res_d["val"],
+                "theory": th_v,
+                "diff": res_d["val"] - th_v,
+                "seconds": res_d["seconds"],
+                **extra,
+            }
+
+        vram_gbs = parse_vram_gbs(getattr(args, "vram_gbs", None))
+
+        if getattr(args, "_worker_loop", False):
+            worker_gpu = int(getattr(args, "_worker_gpu", -1))
+            split_env_str = os.environ.get("_U1_OTOC_SPLIT_DEVICES")
+            w_gpu_devices: Optional[List[int]] = None
+            if args.gpu:
+                if split_env_str:
+                    w_gpu_devices = parse_gpus(split_env_str)
+                elif worker_gpu >= 0:
+                    w_dev = os.environ.get("QRACK_OCL_DEFAULT_DEVICE")
+                    w_gpu_devices = [int(w_dev)] if (w_dev is not None and w_dev.lstrip("-").isdigit()) else [worker_gpu]
+            while True:
+                raw_ln = sys.stdin.readline()
+                if not raw_ln:
+                    break
+                s_ln = raw_ln.strip()
+                if not s_ln:
+                    continue
+                q_val = int(s_ln)
+                if (q_val == args.qubits and args.z_psi == 1) or (q_val == 0 and args.z_psi == -1):
+                    print(f"@SKIP {q_val}", flush=True)
+                    continue
+                init_qs = charge_qubits_for_q(graph, q_val, z_psi=args.z_psi)
+                th = exact_u1_otoc_theory(args.qubits, q_val, z_psi=args.z_psi)
+                if args.engine == "sector":
+                    res = run_otoc_sector_native(echo_ops, init_qs, graph["qm"], z_psi=args.z_psi, n_qubits=args.qubits)
+                else:
+                    res = run_otoc_qrack(
+                        args.qubits,
+                        use_ops,
+                        init_qs,
+                        graph["qm"],
+                        z_psi=args.z_psi,
+                        engine=args.engine,
+                        gpu=args.gpu,
+                        sdrp=args.sdrp,
+                        bonds=args.bonds,
+                        seed=args.gate_seed,
+                        graph=graph,
+                        bridge_patches=args.bridge_patches,
+                        bridge_wrap=args.bridge_wrap,
+                        bridge_truncation=args.bridge_truncation,
+                        bridge_lazy_bonds=args.bridge_lazy_bonds,
+                        bridge_rzz=args.bridge_rzz,
+                        bridge_order=args.bridge_order,
+                        ace_max_width=args.ace_max_width,
+                        ace_lrc=args.ace_lrc,
+                        ace_lrr=args.ace_lrr,
+                        ace_torus=args.ace_torus,
+                        ace_error_detection=args.ace_error_detection,
+                        ace_boundary_rep=args.ace_boundary_rep,
+                        ace_authority=args.ace_authority,
+                        ace_layout=args.ace_layout,
+                        loom_mode=args.loom_mode,
+                        loom_chips=args.loom_chips,
+                        loom_inside=args.loom_inside,
+                        ghost_hops=args.ghost_hops,
+                        ghost_max_width=args.ghost_max_width,
+                        loom_readout=args.loom_readout,
+                        gpu_devices=w_gpu_devices,
+                        vram_gbs=vram_gbs or None,
+                    )
+                rec = _format_run_rec(q_val, res, th)
+                if worker_gpu >= 0:
+                    rec["gpu_device"] = worker_gpu
+                print(f"@REC {json.dumps(rec)}", flush=True)
+            return
+
         if args.export_qasm:
             nat = compile_ops_to_trapped_ion(echo_ops, args.qubits)
             export_split_qasm(
@@ -3231,6 +3854,135 @@ def cmd_run(args: argparse.Namespace) -> None:
                             cached_by_q[qv] = rec
             out_fh = out_p.open("a", encoding="utf-8")
 
+        run_qs = [
+            q for q in q_list
+            if not ((q == args.qubits and args.z_psi == 1) or (q == 0 and args.z_psi == -1))
+        ]
+        pending_qs = [q for q in run_qs if q not in cached_by_q]
+
+        gpu_ids = parse_gpus(getattr(args, "gpus", None))
+        gpu_iso = str(getattr(args, "gpu_isolation", "auto") or "auto")
+        multi_mode = str(getattr(args, "multi_gpu_mode", "auto") or "auto")
+        per_gpu = max(1, int(getattr(args, "per_gpu", 1) or 1))
+        req_workers = int(getattr(args, "workers", 0) or 0)
+        eff_vram_1 = min(vram_gbs) if vram_gbs else float(getattr(args, "vram_gb", 0.0) or 0.0)
+        eff_gtt = float(getattr(args, "gtt", 0.0) or 0.0)
+
+        single_fits = True
+        if args.gpu and len(gpu_ids) >= 2 and eff_vram_1 > 0.0 and multi_mode == "auto" and args.engine != "sector":
+            if args.engine == "loom":
+                single_fits = bool(
+                    plan_otoc_loom(
+                        args.qubits,
+                        ops=use_ops,
+                        qm=graph["qm"],
+                        loom_mode=args.loom_mode,
+                        loom_chips=args.loom_chips,
+                        loom_inside=args.loom_inside,
+                        ghost_hops=args.ghost_hops,
+                        ghost_max_width=args.ghost_max_width,
+                        ace_max_width=args.ace_max_width,
+                        ace_error_detection=args.ace_error_detection,
+                        ace_boundary_rep=args.ace_boundary_rep,
+                        graph=graph,
+                        vram_gb=eff_vram_1,
+                        n_gpus=1,
+                        gtt_gb=eff_gtt,
+                    )["fits"]
+                )
+            elif args.engine == "ace":
+                single_fits = bool(
+                    plan_otoc_ace(
+                        args.qubits,
+                        topology=args.topology,
+                        ace_max_width=args.ace_max_width,
+                        ace_lrc=args.ace_lrc,
+                        ace_lrr=args.ace_lrr,
+                        ace_torus=args.ace_torus,
+                        ace_error_detection=args.ace_error_detection,
+                        ace_boundary_rep=args.ace_boundary_rep,
+                        vram_gb=eff_vram_1,
+                        n_gpus=1,
+                        gtt_gb=eff_gtt,
+                    )["fits"]
+                )
+            elif args.engine == "bridge":
+                single_fits = bool(
+                    plan_otoc_bridge(
+                        args.qubits,
+                        bonds=args.bonds,
+                        bridge_patches=args.bridge_patches,
+                        bridge_wrap=args.bridge_wrap,
+                        vram_gb=eff_vram_1,
+                        n_gpus=1,
+                        gtt_gb=eff_gtt,
+                    )["fits"]
+                )
+            else:
+                p_q1 = plan_otoc_qrack(args.qubits, vram_gb=eff_vram_1, n_gpus=1, gtt_gb=eff_gtt)
+                single_fits = bool(p_q1["resident_gpu"])
+
+        if args.gpu and len(gpu_ids) >= 2 and args.engine != "sector" and (
+            multi_mode == "split"
+            or (multi_mode == "auto" and (not single_fits or (len(pending_qs) == 1 and args.engine in ("loom", "ace"))))
+        ):
+            eff_mode = "split"
+        elif multi_mode != "split" and len(pending_qs) >= 2 and (
+            (args.gpu and gpu_ids and (len(gpu_ids) * per_gpu >= 2 or req_workers >= 2))
+            or ((not args.gpu or not gpu_ids) and req_workers >= 2)
+        ):
+            eff_mode = "parallel"
+        else:
+            eff_mode = "single"
+
+        def _build_child_cmd() -> List[str]:
+            cmd_c = [
+                sys.executable,
+                os.path.abspath(__file__),
+                *(["--gpu"] if args.gpu else []),
+                "run",
+                "--qubits", str(args.qubits),
+                "--depth", str(args.depth),
+                "--k", str(args.k),
+                "--degree", str(args.degree),
+                "--topology", str(args.topology),
+                "--l-couplers", str(getattr(args, "l_couplers", 4)),
+                "--otoc-dist", str(getattr(args, "otoc_dist", 0)),
+                "--graph-seed", str(args.graph_seed),
+                "--gate-seed", str(args.gate_seed),
+                "--z-psi", str(args.z_psi),
+                "--engine", str(args.engine),
+                "--sdrp", str(args.sdrp),
+                "--bonds", str(args.bonds),
+                "--bridge-patches", str(args.bridge_patches),
+                *(["--bridge-wrap"] if args.bridge_wrap else []),
+                "--bridge-truncation", str(args.bridge_truncation),
+                "--bridge-lazy-bonds", str(args.bridge_lazy_bonds),
+                "--bridge-rzz", str(args.bridge_rzz),
+                "--bridge-order", str(args.bridge_order),
+                "--ace-max-width", str(args.ace_max_width),
+                "--ace-lrc", str(args.ace_lrc),
+                "--ace-lrr", str(args.ace_lrr),
+                *(["--ace-torus"] if args.ace_torus else []),
+                ("--ace-error-detection" if args.ace_error_detection else "--no-ace-error-detection"),
+                ("--ace-boundary-rep" if args.ace_boundary_rep else "--no-ace-boundary-rep"),
+                "--ace-authority", str(args.ace_authority),
+                "--ace-layout", str(args.ace_layout),
+                "--loom", str(args.loom_mode),
+                "--loom-chips", str(args.loom_chips),
+                "--loom-inside", str(args.loom_inside),
+                "--ghost-hops", str(args.ghost_hops),
+                "--ghost-max-width", str(args.ghost_max_width),
+                "--loom-readout", str(args.loom_readout),
+                *(["--no-light-cone"] if args.no_light_cone else []),
+                *(["--transpile"] if args.transpile else []),
+                "--vram-gb", str(getattr(args, "vram_gb", 0.0) or 0.0),
+                "--gtt", str(eff_gtt),
+                *(["--vram-gbs", str(args.vram_gbs)] if getattr(args, "vram_gbs", None) else []),
+                "--_worker-loop",
+            ]
+            return cmd_c
+
         print(
             f"Circuit N={args.qubits}, t={args.depth}, k={args.k}, topo={args.topology}(d={graph['degree']}), "
             f"qm={graph['qm']}, qb={graph['qb']}, diam={graph['diameter']}, engine={args.engine}, ops={len(use_ops)}"
@@ -3239,9 +3991,7 @@ def cmd_run(args: argparse.Namespace) -> None:
         rows: List[Dict[str, Any]] = []
         new_count = 0
         try:
-            for q in q_list:
-                if (q == args.qubits and args.z_psi == 1) or (q == 0 and args.z_psi == -1):
-                    continue
+            for q in run_qs:
                 if q in cached_by_q:
                     rec = cached_by_q[q]
                     print(
@@ -3249,76 +3999,273 @@ def cmd_run(args: argparse.Namespace) -> None:
                         f"{float(rec['diff']):+10.6f} {float(rec['seconds']):8.3f}"
                     )
                     rows.append(rec)
-                    continue
 
-                init_qs = charge_qubits_for_q(graph, q, z_psi=args.z_psi)
-                th = exact_u1_otoc_theory(args.qubits, q, z_psi=args.z_psi)
-                if args.engine == "sector":
-                    res = run_otoc_sector_native(echo_ops, init_qs, graph["qm"], z_psi=args.z_psi, n_qubits=args.qubits)
-                else:
-                    res = run_otoc_qrack(
-                        args.qubits,
-                        use_ops,
-                        init_qs,
-                        graph["qm"],
-                        z_psi=args.z_psi,
-                        engine=args.engine,
-                        gpu=args.gpu,
-                        sdrp=args.sdrp,
-                        bonds=args.bonds,
-                        seed=args.gate_seed,
-                        graph=graph,
-                        bridge_patches=args.bridge_patches,
-                        bridge_wrap=args.bridge_wrap,
-                        bridge_truncation=args.bridge_truncation,
-                        bridge_lazy_bonds=args.bridge_lazy_bonds,
-                        bridge_rzz=args.bridge_rzz,
-                        bridge_order=args.bridge_order,
-                        ace_max_width=args.ace_max_width,
-                        ace_lrc=args.ace_lrc,
-                        ace_lrr=args.ace_lrr,
-                        ace_torus=args.ace_torus,
-                        ace_error_detection=args.ace_error_detection,
-                        ace_boundary_rep=args.ace_boundary_rep,
-                        ace_authority=args.ace_authority,
-                        ace_layout=args.ace_layout,
-                        loom_mode=args.loom_mode,
-                        loom_chips=args.loom_chips,
-                        loom_inside=args.loom_inside,
-                        ghost_hops=args.ghost_hops,
-                        ghost_max_width=args.ghost_max_width,
-                        loom_readout=args.loom_readout,
+            if pending_qs and eff_mode == "parallel":
+                if args.gpu and gpu_ids:
+                    if req_workers >= 2:
+                        slots: List[Tuple[Optional[int], int]] = [
+                            (gpu_ids[i % len(gpu_ids)], i // len(gpu_ids))
+                            for i in range(req_workers)
+                        ]
+                    else:
+                        slots = [(g, k) for k in range(per_gpu) for g in gpu_ids]
+                    slots = slots[:len(pending_qs)]
+                    print(
+                        f"# multi-device parallel: {len(slots)} worker(s) across GPUs {gpu_ids} "
+                        f"(mode=parallel, isolation={gpu_iso})",
+                        flush=True,
                     )
-                th_v = th["c2"] if args.k == 1 else th["c4"]
-                print(f"{q:3d} {res['val']:11.6f} {th_v:11.6f} {res['val'] - th_v:+10.6f} {res['seconds']:8.3f}")
-                extra = {k: v for k, v in res.items() if k not in ("engine", "val", "seconds")}
-                if args.engine == "loom":
-                    extra.setdefault("ghost_max_width", int(args.ghost_max_width))
-                elif args.engine == "ace":
-                    extra.setdefault("ace_max_width", int(args.ace_max_width))
-                rec = {
-                    "cmd": "run",
-                    "section": "run_scan",
-                    "N": args.qubits,
-                    "t": args.depth,
-                    "k": args.k,
-                    "topology": args.topology,
-                    "degree": graph["degree"],
-                    "engine": args.engine,
-                    "q": q,
-                    "nu": q / args.qubits,
-                    "z_psi": args.z_psi,
-                    "val": res["val"],
-                    "theory": th_v,
-                    "diff": res["val"] - th_v,
-                    "seconds": res["seconds"],
-                    **extra,
-                }
-                rows.append(rec)
-                if out_fh is not None:
-                    out_fh.write(json.dumps(rec) + "\n")
-                    out_fh.flush()
-                    new_count += 1
+                else:
+                    n_w = min(len(pending_qs), max(2, req_workers))
+                    slots = [(None, k) for k in range(n_w)]
+                    print(f"# multi-worker parallel: {len(slots)} CPU worker(s) across {len(pending_qs)} charges", flush=True)
+
+                q_work: queue.Queue[int] = queue.Queue()
+                for q in pending_qs:
+                    q_work.put(q)
+                child_base = _build_child_cmd()
+                io_lock = threading.Lock()
+                rec_by_q: Dict[int, Dict[str, Any]] = {}
+                procs: List[subprocess.Popen] = []
+
+                try:
+                    for g_slot, _k_slot in slots:
+                        c_cmd = list(child_base)
+                        if g_slot is not None:
+                            c_cmd += ["--_worker-gpu", str(g_slot)]
+                            c_env = build_gpu_worker_env(
+                                g_slot,
+                                gpu_isolation=gpu_iso,
+                                vram_gb=float(getattr(args, "vram_gb", 0.0) or 0.0),
+                                gtt_gb=eff_gtt,
+                            )
+                        else:
+                            c_env = os.environ.copy()
+                        proc = subprocess.Popen(
+                            c_cmd,
+                            stdin=subprocess.PIPE,
+                            stdout=subprocess.PIPE,
+                            stderr=subprocess.STDOUT,
+                            text=True,
+                            bufsize=1,
+                            env=c_env,
+                        )
+                        procs.append(proc)
+
+                    def _worker_thread(slot_idx: int) -> None:
+                        nonlocal new_count
+                        g_slot, _ = slots[slot_idx]
+                        proc = procs[slot_idx]
+                        assert proc.stdin is not None and proc.stdout is not None
+                        while True:
+                            try:
+                                q_val = q_work.get_nowait()
+                            except queue.Empty:
+                                break
+                            try:
+                                proc.stdin.write(f"{q_val}\n")
+                                proc.stdin.flush()
+                                rec: Optional[Dict[str, Any]] = None
+                                while True:
+                                    ln = proc.stdout.readline()
+                                    if not ln:
+                                        rc = proc.wait()
+                                        raise RuntimeError(
+                                            f"Worker slot {slot_idx} (gpu={g_slot}) exited (rc={rc}) while running q={q_val}"
+                                        )
+                                    if ln.startswith("@REC "):
+                                        rec = json.loads(ln[5:])
+                                        break
+                                    if ln.startswith("@SKIP "):
+                                        break
+                                    s_out = ln.strip()
+                                    if s_out and not s_out.startswith("Circuit N="):
+                                        with io_lock:
+                                            print(s_out, flush=True)
+                                if rec is not None:
+                                    tag = f"  [gpu{g_slot}]" if g_slot is not None else f"  [w{slot_idx}]"
+                                    with io_lock:
+                                        print(
+                                            f"{q_val:3d} {float(rec['val']):11.6f} {float(rec['theory']):11.6f} "
+                                            f"{float(rec['diff']):+10.6f} {float(rec['seconds']):8.3f}{tag}",
+                                            flush=True,
+                                        )
+                                        rec_by_q[q_val] = rec
+                                        if out_fh is not None:
+                                            out_fh.write(json.dumps(rec) + "\n")
+                                            out_fh.flush()
+                                            new_count += 1
+                            finally:
+                                q_work.task_done()
+
+                    with concurrent.futures.ThreadPoolExecutor(max_workers=len(slots)) as ex:
+                        futs = [ex.submit(_worker_thread, i) for i in range(len(slots))]
+                        for fut in futs:
+                            fut.result()
+                finally:
+                    for proc in procs:
+                        try:
+                            if proc.stdin and not proc.stdin.closed:
+                                proc.stdin.close()
+                        except OSError:
+                            pass
+                    for proc in procs:
+                        try:
+                            proc.wait(timeout=5)
+                        except subprocess.TimeoutExpired:
+                            proc.kill()
+                            proc.wait()
+
+                for q_val in pending_qs:
+                    if q_val in rec_by_q:
+                        rows.append(rec_by_q[q_val])
+
+            elif pending_qs:
+                single_gpu_devices: Optional[List[int]] = None
+                use_isolated_child = False
+                child_env = os.environ.copy()
+
+                if eff_mode == "split":
+                    print(
+                        f"# multi-device split: distributing {args.engine} across GPUs {gpu_ids} (isolation={gpu_iso})",
+                        flush=True,
+                    )
+                    split_env, local_gpu_ids = build_multi_gpu_env(
+                        gpu_ids,
+                        gpu_isolation=gpu_iso,
+                        vram_gb=float(getattr(args, "vram_gb", 0.0) or 0.0),
+                        gtt_gb=eff_gtt,
+                    )
+                    single_gpu_devices = local_gpu_ids
+                    if split_env.get("OCL_ICD_VENDORS") != os.environ.get("OCL_ICD_VENDORS"):
+                        use_isolated_child = True
+                        child_env = {
+                            **split_env,
+                            "_U1_OTOC_SPLIT_DEVICES": ",".join(str(x) for x in local_gpu_ids),
+                        }
+                    else:
+                        for k in ("QRACK_OCL_DEFAULT_DEVICE", "QRACK_QPAGER_DEVICES", "QRACK_QUNITMULTI_DEVICES"):
+                            if k in split_env:
+                                os.environ[k] = split_env[k]
+                elif args.gpu and len(gpu_ids) == 1:
+                    w_env = build_gpu_worker_env(
+                        gpu_ids[0],
+                        gpu_isolation=gpu_iso,
+                        vram_gb=float(getattr(args, "vram_gb", 0.0) or 0.0),
+                        gtt_gb=eff_gtt,
+                    )
+                    local_d = int(w_env.get("QRACK_OCL_DEFAULT_DEVICE", str(gpu_ids[0])))
+                    single_gpu_devices = [local_d]
+                    if w_env.get("OCL_ICD_VENDORS") != os.environ.get("OCL_ICD_VENDORS"):
+                        use_isolated_child = True
+                        child_env = w_env
+                    else:
+                        for k in ("QRACK_OCL_DEFAULT_DEVICE", "QRACK_QPAGER_DEVICES", "QRACK_QUNITMULTI_DEVICES"):
+                            if k in w_env:
+                                os.environ[k] = w_env[k]
+
+                if use_isolated_child:
+                    c_cmd = _build_child_cmd() + (["--_worker-gpu", str(gpu_ids[0])] if len(gpu_ids) == 1 else [])
+                    proc = subprocess.Popen(
+                        c_cmd,
+                        stdin=subprocess.PIPE,
+                        stdout=subprocess.PIPE,
+                        stderr=subprocess.STDOUT,
+                        text=True,
+                        bufsize=1,
+                        env=child_env,
+                    )
+                    try:
+                        assert proc.stdin is not None and proc.stdout is not None
+                        for q_val in pending_qs:
+                            proc.stdin.write(f"{q_val}\n")
+                            proc.stdin.flush()
+                            rec = None
+                            while True:
+                                ln = proc.stdout.readline()
+                                if not ln:
+                                    rc = proc.wait()
+                                    raise RuntimeError(f"Isolated GPU worker exited (rc={rc}) at q={q_val}")
+                                if ln.startswith("@REC "):
+                                    rec = json.loads(ln[5:])
+                                    break
+                                if ln.startswith("@SKIP "):
+                                    break
+                                s_out = ln.strip()
+                                if s_out and not s_out.startswith("Circuit N="):
+                                    print(s_out, flush=True)
+                            if rec is not None:
+                                print(
+                                    f"{q_val:3d} {float(rec['val']):11.6f} {float(rec['theory']):11.6f} "
+                                    f"{float(rec['diff']):+10.6f} {float(rec['seconds']):8.3f}",
+                                    flush=True,
+                                )
+                                rows.append(rec)
+                                if out_fh is not None:
+                                    out_fh.write(json.dumps(rec) + "\n")
+                                    out_fh.flush()
+                                    new_count += 1
+                    finally:
+                        try:
+                            if proc.stdin and not proc.stdin.closed:
+                                proc.stdin.close()
+                        except OSError:
+                            pass
+                        try:
+                            proc.wait(timeout=5)
+                        except subprocess.TimeoutExpired:
+                            proc.kill()
+                            proc.wait()
+                else:
+                    for q_val in pending_qs:
+                        init_qs = charge_qubits_for_q(graph, q_val, z_psi=args.z_psi)
+                        th = exact_u1_otoc_theory(args.qubits, q_val, z_psi=args.z_psi)
+                        if args.engine == "sector":
+                            res = run_otoc_sector_native(echo_ops, init_qs, graph["qm"], z_psi=args.z_psi, n_qubits=args.qubits)
+                        else:
+                            res = run_otoc_qrack(
+                                args.qubits,
+                                use_ops,
+                                init_qs,
+                                graph["qm"],
+                                z_psi=args.z_psi,
+                                engine=args.engine,
+                                gpu=args.gpu,
+                                sdrp=args.sdrp,
+                                bonds=args.bonds,
+                                seed=args.gate_seed,
+                                graph=graph,
+                                bridge_patches=args.bridge_patches,
+                                bridge_wrap=args.bridge_wrap,
+                                bridge_truncation=args.bridge_truncation,
+                                bridge_lazy_bonds=args.bridge_lazy_bonds,
+                                bridge_rzz=args.bridge_rzz,
+                                bridge_order=args.bridge_order,
+                                ace_max_width=args.ace_max_width,
+                                ace_lrc=args.ace_lrc,
+                                ace_lrr=args.ace_lrr,
+                                ace_torus=args.ace_torus,
+                                ace_error_detection=args.ace_error_detection,
+                                ace_boundary_rep=args.ace_boundary_rep,
+                                ace_authority=args.ace_authority,
+                                ace_layout=args.ace_layout,
+                                loom_mode=args.loom_mode,
+                                loom_chips=args.loom_chips,
+                                loom_inside=args.loom_inside,
+                                ghost_hops=args.ghost_hops,
+                                ghost_max_width=args.ghost_max_width,
+                                loom_readout=args.loom_readout,
+                                gpu_devices=single_gpu_devices,
+                                vram_gbs=vram_gbs or None,
+                            )
+                        th_v = th["c2"] if args.k == 1 else th["c4"]
+                        print(f"{q_val:3d} {res['val']:11.6f} {th_v:11.6f} {res['val'] - th_v:+10.6f} {res['seconds']:8.3f}")
+                        rec = _format_run_rec(q_val, res, th)
+                        rows.append(rec)
+                        if out_fh is not None:
+                            out_fh.write(json.dumps(rec) + "\n")
+                            out_fh.flush()
+                            new_count += 1
         finally:
             if out_fh is not None:
                 out_fh.close()
@@ -3948,7 +4895,9 @@ def cmd_plan(args: argparse.Namespace) -> None:
             fwd = sample_forward_cycle_ops(args.qubits, args.depth, graph, gate_seed=args.gate_seed)
             echo_ops = build_echo_ops(fwd, qb=graph["qb"], qm=graph["qm"], k_order=args.k, light_cone=not args.no_light_cone)
 
-        vram_gb = float(args.vram_gb) if (args.vram_gb is not None and args.vram_gb > 0) else None
+        vram_gbs = parse_vram_gbs(getattr(args, "vram_gbs", None))
+        vram_gb = float(args.vram_gb) if (args.vram_gb is not None and args.vram_gb > 0) else (min(vram_gbs) if vram_gbs else None)
+        eff_n_gpus = max(int(getattr(args, "n_gpus", 1) or 1), len(vram_gbs))
         host_gb = float(args.host_gb) if (args.host_gb is not None and args.host_gb > 0) else None
         max_alloc_gb = float(args.max_alloc_gb) if (args.max_alloc_gb is not None and args.max_alloc_gb > 0) else None
         ab = int(args.amp_bytes) if (args.amp_bytes is not None and args.amp_bytes > 0) else None
@@ -3970,6 +4919,8 @@ def cmd_plan(args: argparse.Namespace) -> None:
                 ace_boundary_rep=args.ace_boundary_rep,
                 graph=graph,
                 vram_gb=vram_gb,
+                n_gpus=eff_n_gpus,
+                vram_gbs=vram_gbs or None,
                 gtt_gb=gtt_gb,
                 host_gb=host_gb,
                 max_alloc_gb=max_alloc_gb,
@@ -3986,6 +4937,8 @@ def cmd_plan(args: argparse.Namespace) -> None:
                 ace_error_detection=args.ace_error_detection,
                 ace_boundary_rep=args.ace_boundary_rep,
                 vram_gb=vram_gb,
+                n_gpus=eff_n_gpus,
+                vram_gbs=vram_gbs or None,
                 gtt_gb=gtt_gb,
                 host_gb=host_gb,
                 max_alloc_gb=max_alloc_gb,
@@ -3998,6 +4951,8 @@ def cmd_plan(args: argparse.Namespace) -> None:
                 bridge_patches=args.bridge_patches,
                 bridge_wrap=args.bridge_wrap,
                 vram_gb=vram_gb,
+                n_gpus=eff_n_gpus,
+                vram_gbs=vram_gbs or None,
                 gtt_gb=gtt_gb,
                 host_gb=host_gb,
                 max_alloc_gb=max_alloc_gb,
@@ -4014,7 +4969,8 @@ def cmd_plan(args: argparse.Namespace) -> None:
             plan_info = plan_otoc_qrack(
                 args.qubits,
                 vram_gb=vram_gb,
-                n_gpus=args.n_gpus,
+                n_gpus=eff_n_gpus,
+                vram_gbs=vram_gbs or None,
                 gtt_gb=gtt_gb,
                 host_gb=host_gb,
                 max_alloc_gb=max_alloc_gb,
@@ -4043,6 +4999,8 @@ def cmd_plan(args: argparse.Namespace) -> None:
             "diameter": int(graph["diameter"]) if graph is not None else None,
             "graph_diameter": int(graph["graph_diameter"]) if graph is not None else None,
             "vram_gb": vram_gb,
+            "n_gpus": int(eff_n_gpus if (vram_gb is not None or vram_gbs) else 0),
+            **({"vram_gbs": vram_gbs} if vram_gbs else {}),
             "gtt_gb": gtt_gb,
             "host_gb": host_gb,
             "amp_bytes": amp_bytes(ab),
@@ -4054,7 +5012,8 @@ def cmd_plan(args: argparse.Namespace) -> None:
         return
 
     fit_str = "FITS" if payload["fits"] else "DOES NOT FIT"
-    print(f"Plan: N={args.qubits} topo={args.topology} depth={args.depth} k={args.k} engine={args.engine} -> {fit_str}")
+    gpu_note = f", gpus={payload.get('active_gpus', 0)}/{payload['n_gpus']}" if payload.get("n_gpus", 0) > 1 else ""
+    print(f"Plan: N={args.qubits} topo={args.topology} depth={args.depth} k={args.k} engine={args.engine} -> {fit_str}{gpu_note}")
     if args.engine == "loom":
         print(
             f"  loom={payload['loom_mode']} ({payload['loom_chips']} chips, inside={payload['loom_inside']}), "
@@ -4902,6 +5861,14 @@ def build_arg_parser() -> argparse.ArgumentParser:
     pr.add_argument("--vram-gb", type=float, default=0.0, help="Device VRAM ceiling (GiB) for optional GTT spill configuration")
     pr.add_argument("--gtt", type=float, default=0.0, help="Host-mapped GTT spill ceiling (GiB) above VRAM")
     pr.add_argument("--max-rss-gb", type=float, default=0.0, help="Resident host memory watchdog limit (GiB); 0 disables")
+    pr.add_argument("--gpus", type=str, default=None, help="Comma/range list of global OpenCL GPU indices (e.g. '0,1')")
+    pr.add_argument("--per-gpu", type=int, default=1, help="Parallel charge workers per GPU")
+    pr.add_argument("--workers", type=int, default=0, help="Explicit parallel worker count (0 = auto from --gpus x --per-gpu, else 1)")
+    pr.add_argument("--gpu-isolation", type=str, default="auto", choices=["auto", "off"], help="Isolate clvk OpenCL ICD per worker")
+    pr.add_argument("--multi-gpu-mode", type=str, default="auto", choices=["auto", "parallel", "split"], help="Multi-GPU strategy across charges vs split circuit")
+    pr.add_argument("--vram-gbs", type=str, default=None, help="Comma-separated per-GPU VRAM budgets (GiB) for heterogeneous bin-packing")
+    pr.add_argument("--_worker-loop", action="store_true", help=argparse.SUPPRESS)
+    pr.add_argument("--_worker-gpu", type=int, default=-1, help=argparse.SUPPRESS)
     pr.add_argument("--resume", action="store_true", help="Resume incrementally from existing --out JSONL")
     pr.add_argument("--out", type=str, default=None)
 
@@ -4958,6 +5925,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     pp.add_argument("--no-light-cone", action="store_true")
     pp.add_argument("--vram-gb", type=float, default=None)
     pp.add_argument("--n-gpus", type=int, default=1)
+    pp.add_argument("--vram-gbs", type=str, default=None, help="Comma-separated per-GPU VRAM budgets (GiB)")
     pp.add_argument("--max-alloc-gb", type=float, default=None)
     pp.add_argument("--gtt", type=float, default=0.0)
     pp.add_argument("--host-gb", type=float, default=None)

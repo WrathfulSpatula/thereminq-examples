@@ -913,8 +913,12 @@ class TestU1OtocGraphs(unittest.TestCase):
         self.assertIn('"PYTHONUNBUFFERED": "1"', code_cells["u1-fetch"])
         self.assertIn("u1-gpu-sweep", code_cells)
         self.assertIn('globals().get("USE_GPU"', code_cells["u1-gpu-sweep"])
+        self.assertIn("gpu_run_cli_args(RESOURCE_CONFIG)", code_cells["u1-gpu-sweep"])
+        self.assertIn("*multi_gpu_flags", code_cells["u1-gpu-sweep"])
         self.assertIn("u1-nighthawk", code_cells)
         self.assertIn('globals().get("USE_GPU"', code_cells["u1-nighthawk"])
+        self.assertIn("gpu_run_cli_args(RESOURCE_CONFIG)", code_cells["u1-nighthawk"])
+        self.assertIn("*multi_gpu_flags", code_cells["u1-nighthawk"])
         self.assertIn("def _with_depth(", code_cells["u1-nighthawk"])
         self.assertIn('_with_depth(loom_p["run_args"], NH_DEPTH)', code_cells["u1-nighthawk"])
         self.assertIn('_with_depth(ace_p["run_args"], NH_DEPTH)', code_cells["u1-nighthawk"])
@@ -1105,6 +1109,94 @@ class TestU1OtocGraphs(unittest.TestCase):
             mg3 = ns["dimension_resources"](mg_ram, mg_devs, amp_bytes=8, cpu_cores=mg_cores)
             self.assertEqual(mg3["n_gpus"], 1)
             self.assertEqual(mg3["gpu_indices"], [2])
+
+            os.environ.pop("QRACK_OCL_DEFAULT_DEVICE", None)
+            os.environ.pop("_U1_OTOC_AUTO_OCL_DEFAULT_DEVICE", None)
+            os.environ.pop("QRACK_QPAGER_DEVICES", None)
+            os.environ.pop("_U1_OTOC_AUTO_OCL_GPU_LIST", None)
+            dual_platform_distinct = [
+                {
+                    "index": 0,
+                    "type": "GPU",
+                    "platform": "rusticl",
+                    "device": "AMD Radeon Pro VII",
+                    "global_mem_gib": 16.0,
+                    "max_alloc_gib": 4.0,
+                    "free_mem_gib": None,
+                    "pci": "0000:05:00.0",
+                    "duplicate_of": None,
+                },
+                {
+                    "index": 1,
+                    "type": "GPU",
+                    "platform": "NVIDIA CUDA",
+                    "device": "GTX 1080 Ti",
+                    "global_mem_gib": 11.0,
+                    "max_alloc_gib": 2.75,
+                    "free_mem_gib": None,
+                    "pci": "0000:01:00.0",
+                    "duplicate_of": None,
+                },
+            ]
+            dual_cfg = ns["dimension_resources"](
+                {"total_gib": 64.0, "avail_gib": 64.0},
+                dual_platform_distinct,
+                amp_bytes=8,
+                cpu_cores=16,
+            )
+            ns["size_all_workloads"](dual_cfg, plan_fn=local_plan_fn)
+            self.assertEqual(dual_cfg["n_gpus"], 2)
+            self.assertEqual(dual_cfg["gpu_indices"], [0, 1])
+            self.assertEqual(dual_cfg["gpu_vrams"], [16.0, 11.0])
+            self.assertAlmostEqual(dual_cfg["total_vram_gib"], 27.0, places=2)
+            self.assertGreaterEqual(dual_cfg["workloads"]["qrack_rrg"]["frontier_n"], 29)
+            dual_cli = ns["gpu_run_cli_args"](dual_cfg)
+            self.assertIn("--gpus", dual_cli)
+            self.assertEqual(dual_cli[dual_cli.index("--gpus") + 1], "0,1")
+            self.assertIn("--vram-gbs", dual_cli)
+            self.assertEqual(dual_cli[dual_cli.index("--vram-gbs") + 1], "16,11")
+
+            dup_pci_devs = [
+                {
+                    "index": 0,
+                    "type": "GPU",
+                    "platform": "rusticl",
+                    "device": "AMD Radeon Pro VII",
+                    "global_mem_gib": 16.0,
+                    "max_alloc_gib": 4.0,
+                    "free_mem_gib": None,
+                    "pci": "0000:05:00.0",
+                    "duplicate_of": None,
+                },
+                {
+                    "index": 1,
+                    "type": "GPU",
+                    "platform": "clvk",
+                    "device": "AMD Radeon Pro VII",
+                    "global_mem_gib": 15.75,
+                    "max_alloc_gib": 3.94,
+                    "free_mem_gib": None,
+                    "pci": "0000:05:00.0",
+                    "duplicate_of": 0,
+                },
+            ]
+            dup_default = ns["dimension_resources"](
+                {"total_gib": 64.0, "avail_gib": 64.0},
+                dup_pci_devs,
+                amp_bytes=8,
+                cpu_cores=16,
+            )
+            self.assertEqual(dup_default["n_gpus"], 1)
+            self.assertEqual(dup_default["gpu_indices"], [0])
+            dup_override = ns["dimension_resources"](
+                {"total_gib": 64.0, "avail_gib": 64.0},
+                dup_pci_devs,
+                amp_bytes=8,
+                cpu_cores=16,
+                override_gpus="0,1",
+            )
+            self.assertEqual(dup_override["n_gpus"], 2)
+            self.assertEqual(dup_override["gpu_indices"], [0, 1])
 
         noisy = (
             'Device #0, Building JIT.\nDefault platform: rusticl\n'
@@ -1330,6 +1422,220 @@ class TestU1OtocGraphs(unittest.TestCase):
             png_trace = Path(f"{stem}.mem.png")
             _assert_valid_png(self, png_trace, min_bytes=5_000, min_w=600, min_h=250)
             self.assertEqual(displayed, [f"{stem}.mem.png"])
+
+        # Case 5: Mocked 2-GPU bench_otoc trace (per-GPU delta breakdown + valid 2-GPU PNG)
+        tns["OCL_DEVS"] = [
+            {"index": 0, "global_mem_gib": 16.0},
+            {"index": 1, "global_mem_gib": 11.0},
+        ]
+        tns["RESOURCE_CONFIG"] = {
+            "stack": "opencl-gpu",
+            "vram_gib": 11.0,
+            "total_vram_gib": 27.0,
+            "sys_total_gib": 80.0,
+        }
+        mem_state["phase"] = "base"
+        mem_state["base"] = {0: 0.2, 1: 0.3, "host": 2.0}
+        mem_state["peak"] = {0: 2.2, 1: 1.8, "host": 2.5}
+        mem_state["peak_hits"] = 0
+        mem_state["target_hits"] = 2
+        mem_state["lines"] = ["  4    0.750000    0.750000  +0.000000   1.000\n"]
+        mem_state["event"] = threading.Event()
+        out_mgpu = io.StringIO()
+        with contextlib.redirect_stdout(out_mgpu):
+            res_mgpu = tns["bench_otoc"](
+                "Multi-GPU Loom",
+                ["python", "u1_otoc_qrack.py", "--gpu", "run", "--engine", "loom", "--gpus", "0,1"],
+                4.0,
+                "data/test_mgpu",
+            )
+        self.assertEqual(res_mgpu["target"], "GPU")
+        self.assertFalse(res_mgpu["contended"])
+        self.assertAlmostEqual(res_mgpu["gpu_used"], 3.5, places=6)
+        self.assertIn("per-GPU delta:", out_mgpu.getvalue())
+        self.assertIn("GPU 0=2.00 GiB (peak 2.20)", out_mgpu.getvalue())
+        self.assertIn("GPU 1=1.50 GiB (peak 1.80)", out_mgpu.getvalue())
+        self.assertEqual(trace_calls[-1]["keys"], [0, 1, "host"])
+        self.assertIsNotNone(trace_calls[-1]["planned"])
+        self.assertAlmostEqual(trace_calls[-1]["planned"], 2.3, places=6)
+        with tempfile.TemporaryDirectory() as td_mgpu:
+            mgpu_stem = str(Path(td_mgpu) / "mgpu_trace")
+            fake_mgpu_trace = [
+                {"t": 0.0, "q": 4, "mem": {0: 0.2, 1: 0.3, "host": 2.0}, "workers": {}},
+                {"t": 1.0, "q": 4, "mem": {0: 2.2, 1: 1.8, "host": 2.5}, "workers": {}},
+            ]
+            sns["SERIES"] = ["#2563eb", "#16a34a", "#ea580c"]
+            sns["save_mem_trace"](
+                fake_mgpu_trace,
+                [0, 1, "host"],
+                {0: "GPU 0", 1: "GPU 1", "host": "host RAM"},
+                [],
+                2.3,
+                16.0,
+                mgpu_stem,
+            )
+            _assert_valid_png(self, Path(f"{mgpu_stem}.mem.png"), min_bytes=5_000, min_w=600, min_h=250)
+
+    def test_multi_gpu_planning_and_isolation(self) -> None:
+        from unittest import mock
+
+        self.assertEqual(uq.parse_gpus(None), [])
+        self.assertEqual(uq.parse_gpus("0,1"), [0, 1])
+        self.assertEqual(uq.parse_gpus("0-2,4"), [0, 1, 2, 4])
+        self.assertEqual(uq.parse_vram_gbs(None), [])
+        self.assertEqual(uq.parse_vram_gbs("16,11"), [16.0, 11.0])
+
+        self.assertEqual(uq._assign_sims_to_gpus([28, 28, 28, 28], [0, 1]), [0, 1, 0, 1])
+        hetero_even = uq._assign_sims_to_gpus([28, 28, 28, 28], [0, 1], vram_gbs=[16.0, 11.0])
+        self.assertEqual(set(hetero_even), {0, 1})
+        self.assertEqual(
+            uq._assign_sims_to_gpus([28, 27, 26, 25], [0, 1], vram_gbs=[16.0, 11.0]),
+            [0, 0, 0, 0],
+        )
+
+        ds1 = uq.die_split_multi([28, 28, 28, 28], vram_gb=8.0, n_gpus=1)
+        ds2 = uq.die_split_multi([28, 28, 28, 28], vram_gb=8.0, n_gpus=2)
+        ds_het = uq.die_split_multi([29, 28, 28], vram_gbs=[16.0, 11.0])
+        self.assertFalse(ds1["fits"])
+        self.assertEqual(ds1["active_gpus"], 1)
+        self.assertTrue(ds2["fits"])
+        self.assertEqual(ds2["active_gpus"], 2)
+        self.assertTrue(ds_het["fits"])
+        self.assertEqual(ds_het["active_gpus"], 2)
+
+        g78 = uq.build_matching_graph(78, topology="nighthawk78", otoc_dist=4)
+        fwd78 = uq.sample_forward_cycle_ops(78, 12, g78, gate_seed=11685)
+        e78 = uq.build_echo_ops(fwd78, g78["qb"], g78["qm"], k_order=2, light_cone=True)
+        loom1 = uq.plan_otoc_loom(
+            78, ops=e78, qm=g78["qm"], loom_mode="ghost", loom_chips=4,
+            ghost_hops=1, ghost_max_width=28, graph=g78, vram_gb=8.0, n_gpus=1,
+        )
+        loom2 = uq.plan_otoc_loom(
+            78, ops=e78, qm=g78["qm"], loom_mode="ghost", loom_chips=4,
+            ghost_hops=1, ghost_max_width=28, graph=g78, vram_gb=8.0, n_gpus=2,
+        )
+        self.assertFalse(loom1["fits"])
+        self.assertTrue(loom2["fits"])
+        self.assertEqual(loom2["active_gpus"], 2)
+        self.assertAlmostEqual(loom2["context_gib"], 0.22, places=4)
+
+        ace1 = uq.plan_otoc_ace(
+            78, topology="nighthawk78", ace_max_width=0, ace_error_detection=False, vram_gb=1.0, n_gpus=1,
+        )
+        ace2 = uq.plan_otoc_ace(
+            78, topology="nighthawk78", ace_max_width=0, ace_error_detection=False, vram_gb=1.0, n_gpus=2,
+        )
+        self.assertFalse(ace1["fits"])
+        self.assertTrue(ace2["fits"])
+        self.assertEqual(ace2["active_gpus"], 2)
+
+        p_bridge = uq.plan_otoc_bridge(24, bonds=4, bridge_patches=2, vram_gbs=[16.0, 11.0])
+        self.assertTrue(p_bridge["fits"])
+        self.assertEqual(p_bridge["n_gpus"], 2)
+
+        p_qrack = uq.plan_otoc_qrack(30, vram_gbs=[16.0, 11.0])
+        self.assertTrue(p_qrack["fits"])
+        self.assertEqual(p_qrack["n_gpus"], 2)
+        self.assertEqual(p_qrack["active_gpus"], 2)
+        self.assertAlmostEqual(p_qrack["context_gib"], 0.22, places=4)
+
+        cli_plan = subprocess.run(
+            [sys.executable, str(QRACK_SCRIPT), "plan", "--engine", "qrack", "--qubits", "30", "--vram-gbs", "16,11", "--json"],
+            cwd=str(REPO_ROOT),
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+        cli_data = json.loads(cli_plan.stdout)
+        self.assertTrue(cli_data["fits"])
+        self.assertEqual(cli_data["n_gpus"], 2)
+        self.assertEqual(cli_data["active_gpus"], 2)
+        self.assertEqual(cli_data["vram_gbs"], [16.0, 11.0])
+
+        clean_base = {"PATH": "/usr/bin"}
+        no_clvk_plan = {"devices": None, "clvk": False, "clvk_dir": "", "other_dir": ""}
+        with mock.patch.object(uq, "_opencl_isolation_plan", return_value=no_clvk_plan):
+            env_w1 = uq.build_gpu_worker_env(1, base=clean_base)
+            self.assertNotIn("OCL_ICD_VENDORS", env_w1)
+            self.assertEqual(env_w1["QRACK_OCL_DEFAULT_DEVICE"], "1")
+            self.assertEqual(env_w1["QRACK_QPAGER_DEVICES"], "1")
+            self.assertEqual(env_w1["QRACK_QUNITMULTI_DEVICES"], "1")
+            env_multi, local_multi = uq.build_multi_gpu_env([0, 1], base=clean_base)
+            self.assertNotIn("OCL_ICD_VENDORS", env_multi)
+            self.assertEqual(local_multi, [0, 1])
+            self.assertEqual(env_multi["QRACK_QPAGER_DEVICES"], "0,1")
+
+        mixed_plan = {
+            "devices": [
+                {"platform": "rusticl", "device": "A", "pci": [0, 5, 0, 0]},
+                {"platform": "clvk", "device": "A", "pci": [0, 5, 0, 0]},
+                {"platform": "rusticl", "device": "B", "pci": [0, 9, 0, 0]},
+            ],
+            "clvk": True,
+            "clvk_dir": "/tmp/fake_clvk",
+            "other_dir": "/tmp/fake_other",
+        }
+        with mock.patch.object(uq, "_opencl_isolation_plan", return_value=mixed_plan):
+            env_clvk = uq.build_gpu_worker_env(1, base=clean_base)
+            self.assertEqual(env_clvk["OCL_ICD_VENDORS"], "/tmp/fake_clvk")
+            self.assertEqual(env_clvk["DRI_PRIME"], "pci-0000_05_00_0")
+            self.assertEqual(env_clvk["MESA_VK_DEVICE_SELECT_FORCE_DEFAULT_DEVICE"], "1")
+            self.assertEqual(env_clvk["QRACK_OCL_DEFAULT_DEVICE"], "0")
+            self.assertEqual(env_clvk["QRACK_QPAGER_DEVICES"], "0")
+            self.assertEqual(env_clvk["QRACK_QUNITMULTI_DEVICES"], "0")
+
+            env_other = uq.build_gpu_worker_env(2, base=clean_base)
+            self.assertEqual(env_other["OCL_ICD_VENDORS"], "/tmp/fake_other")
+            self.assertEqual(env_other["QRACK_OCL_DEFAULT_DEVICE"], "1")
+            self.assertEqual(env_other["QRACK_QPAGER_DEVICES"], "1")
+            self.assertEqual(env_other["QRACK_QUNITMULTI_DEVICES"], "1")
+
+            env_pair, local_pair = uq.build_multi_gpu_env([0, 2], base=clean_base)
+            self.assertEqual(env_pair["OCL_ICD_VENDORS"], "/tmp/fake_other")
+            self.assertEqual(local_pair, [0, 1])
+            self.assertEqual(env_pair["QRACK_QPAGER_DEVICES"], "0,1")
+
+            env_clvk_m, local_clvk_m = uq.build_multi_gpu_env([1], base=clean_base)
+            self.assertEqual(env_clvk_m["OCL_ICD_VENDORS"], "/tmp/fake_clvk")
+            self.assertEqual(local_clvk_m, [0])
+
+    def test_multi_worker_parallel_cli_and_resume(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp)
+            w1_out = tmp_dir / "w1.jsonl"
+            w2_out = tmp_dir / "w2.jsonl"
+            common_args = [
+                sys.executable, str(QRACK_SCRIPT), "run",
+                "--topology", "nighthawk_dual", "--qubits", "8", "--depth", "4",
+                "--charges", "0", "1", "2", "3", "4",
+            ]
+            p_w1 = subprocess.run(
+                [*common_args, "--workers", "1", "--out", str(w1_out)],
+                cwd=str(REPO_ROOT), check=True, capture_output=True, text=True,
+            )
+            self.assertEqual(p_w1.returncode, 0)
+            p_w2 = subprocess.run(
+                [*common_args, "--workers", "2", "--out", str(w2_out)],
+                cwd=str(REPO_ROOT), check=True, capture_output=True, text=True,
+            )
+            self.assertEqual(p_w2.returncode, 0)
+            self.assertIn("# multi-worker parallel: 2 CPU worker(s)", p_w2.stdout)
+            self.assertTrue("[w0]" in p_w2.stdout or "[w1]" in p_w2.stdout)
+
+            r1 = {rec["q"]: rec for rec in (json.loads(ln) for ln in w1_out.read_text(encoding="utf-8").splitlines() if ln.strip())}
+            r2 = {rec["q"]: rec for rec in (json.loads(ln) for ln in w2_out.read_text(encoding="utf-8").splitlines() if ln.strip())}
+            self.assertEqual(sorted(r1), [0, 1, 2, 3, 4])
+            self.assertEqual(sorted(r2), [0, 1, 2, 3, 4])
+            for q_val in (0, 1, 2, 3, 4):
+                self.assertAlmostEqual(r2[q_val]["val"], r1[q_val]["val"], places=12)
+
+            p_res = subprocess.run(
+                [*common_args, "--workers", "2", "--resume", "--out", str(w2_out)],
+                cwd=str(REPO_ROOT), check=True, capture_output=True, text=True,
+            )
+            self.assertIn("# resume: 5 cached, wrote 0 new records", p_res.stdout)
+            lines_after = [ln for ln in w2_out.read_text(encoding="utf-8").splitlines() if ln.strip()]
+            self.assertEqual(len(lines_after), 5)
 
 
 if __name__ == "__main__":
