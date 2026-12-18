@@ -1,0 +1,86 @@
+{
+  "non_ft_prep": {
+    "ft_prep": false,
+    "stateprep_wall_s": 6.075,
+    "hgs_wall_s": 50.969,
+    "stateprep_target_ppp": 0.9152910512597741,
+    "stateprep_error_mpp": 0.047205328699681436,
+    "stateprep_single_block_pass": 0.7973966322669652,
+    "hgs_strict": {
+      "accepted": 1,
+      "supported": 1,
+      "support_fraction": 1.0,
+      "nlxeb": 1.0,
+      "robbins_95": [
+        0.02476190476190477,
+        1.0
+      ],
+      "clopper_pearson_95": [
+        0.024761904761904763,
+        1.0
+      ],
+      "max_recovered_blocks": 0,
+      "yield": 0.0005
+    },
+    "hgs_recovered": {
+      "accepted": 31,
+      "supported": 3,
+      "support_fraction": 0.0967741935483871,
+      "nlxeb": 0.09655362558588365,
+      "robbins_95": [
+        0.007303948710924422,
+        0.33987834967846436
+      ],
+      "clopper_pearson_95": [
+        0.020180648979046752,
+        0.2573577554860085
+      ],
+      "max_recovered_blocks": 10,
+      "yield": 0.0155
+    },
+    "hgs_pair_avg_nlxeb_strict": 0.7107391335767705,
+    "hgs_pair_avg_nlxeb_recovered": 0.5700270681698277
+  },
+  "ft_ancilla_prep": {
+    "ft_prep": true,
+    "stateprep_wall_s": 8.724,
+    "hgs_wall_s": 63.219,
+    "stateprep_target_ppp": 0.9610843289317403,
+    "stateprep_error_mpp": 0.0037029274086494797,
+    "stateprep_single_block_pass": 0.8208432941003709,
+    "hgs_strict": {
+      "accepted": 1,
+      "supported": 0,
+      "support_fraction": 0.0,
+      "nlxeb": -0.0002442002442002442,
+      "robbins_95": [
+        -0.0002442002442002442,
+        0.974993894993895
+      ],
+      "clopper_pearson_95": [
+        -0.0002442002442002442,
+        0.974993894993895
+      ],
+      "max_recovered_blocks": 0,
+      "yield": 0.0005
+    },
+    "hgs_recovered": {
+      "accepted": 36,
+      "supported": 1,
+      "support_fraction": 0.027777777777777776,
+      "nlxeb": 0.027540360873694207,
+      "robbins_95": [
+        -0.00020660411223538019,
+        0.2193105738852418
+      ],
+      "clopper_pearson_95": [
+        0.00045899664063149656,
+        0.1450805441765839
+      ],
+      "max_recovered_blocks": 10,
+      "yield": 0.018
+    },
+    "hgs_pair_avg_nlxeb_strict": 0.7595888296847096,
+    "hgs_pair_avg_nlxeb_recovered": 0.615879929266514
+  }
+}

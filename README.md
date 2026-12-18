@@ -107,6 +107,7 @@ Exact-reference PyQrack studies of IBM Nighthawk experiments. The `*-nighthawk` 
 
 | Path | Content |
 | :--- | :--- |
+| [`released/squale80/`](./devices/released/squale80/) | Infleqtion Sqale 80-physical-qubit (30-logical-qubit) neutral-atom digital twin [[13]](#ref-13): exact 16-qubit sliding-window HGS engine, 8-qubit separable Mortgage-Pooling QUBO fast path, `[[8,3,2]]` & `[[16,6,4]]` Tesseract decoders, unified calibrated noise/loss model, Robbins anytime-valid CIs, Phase 7 extensions (`B=10..100`, up to 800q), and Colab runner |
 | [`released/sycamore56/`](./devices/released/sycamore56/) | Pointer to [`twobombs/thereminq-classiq`](https://github.com/twobombs/thereminq-classiq) |
 | [`released/willow/`](./devices/released/willow/) | Early patched simulation of larger circuits: patch-quadrant timing CSV, runner script and 28-qubit FP32 `nn_qab` results |
 | [`virtual/stargate/`](./devices/virtual/stargate/) | Virtual ER=EPR Holographic Stargate Device (ER-GATE) views and posters |
@@ -180,6 +181,8 @@ Identifiers checked against their arXiv records on 2026-11-10. Module-level refe
 <a id="ref-11"></a>**[11]** T. Sedrakyan, Y. Zhang, H. Karapetyan, J. D. Baktay, H. Gharibyan *et al.*, "Quantum computational advantage in random-circuit sampling on IBM superconducting quantum computers," (2026), [arXiv:2609.28657](https://arxiv.org/abs/2609.28657).
 
 <a id="ref-12"></a>**[12]** H. Gharibyan, S. Hariprakash, N. E. Sherman, C.-J. Lin, H. Karapetyan, M. Z. Mullath, L. Broers, S. Yunoki, and H. Tepanyan, "Heuristic Quantum Advantage from the Butterfly Effect: OTOCs of Charge-Conserving Circuits on a Trapped-Ion Processor," (2026), [arXiv:2612.10163](https://arxiv.org/abs/2612.10163).
+
+<a id="ref-13"></a>**[13]** D. C. Cole, E. Novakoski, R. Rines, B. Thotakura *et al.*, "Logical IQP circuits with in-place entangling gates on a neutral atom quantum processor," (2026), [arXiv:2612.14493](https://arxiv.org/abs/2612.14493).
 
 ---
 

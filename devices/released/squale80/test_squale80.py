@@ -1,0 +1,368 @@
+"""Comprehensive pytest suite for the Sqale 80-qubit PyQrack digital twin (arXiv:2612.14493v1)."""
+
+from __future__ import annotations
+
+import itertools
+import json
+import math
+import random
+import sys
+from pathlib import Path
+
+import numpy as np
+import pytest
+
+HERE = Path(__file__).resolve().parent
+if str(HERE) not in sys.path:
+    sys.path.insert(0, str(HERE))
+
+import squale80_qrack as sq  # noqa: E402
+
+
+# ---------------------------------------------------------------------------
+# Phase 1 & 3: [[8,3,2]] code, Fig. 2 state prep, and Appendix C double-CZ
+# ---------------------------------------------------------------------------
+
+
+def test_precision_fp32_or_better():
+    info = sq.precision_info()
+    assert info["fppow"] >= 5, f"Expected FPPOW>=5 (fp32/fp64), got {info['fppow']}"
+    assert info["window_16q_kb"] == (512.0 if info["fppow"] == 5 else 1024.0)
+
+
+def test_fig2_stateprep_exact_and_single_z_mpp_fault():
+    """Verify Fig. 2 prepares exact |+++>_L and Z_5 after H(5) yields |-++>_L with S_X=+1."""
+    sim = sq.make_simulator(8, is_gpu=False)
+    slot = list(range(8))
+    alive = [True] * 8
+    ls = [sq.LOSS_ALIVE] * 8
+    z_noise = sq.SqaleNoiseParams.noiseless()
+    cdf = z_noise.cz_pauli_cdf()
+    rng = random.Random(101)
+
+    for _ in range(40):
+        sq.prep_block(sim, slot, alive, ls, rng, z_noise, cdf)
+        rec = np.zeros(8, dtype=np.uint8)
+        sq.measure_and_reset_slot(sim, slot, alive, rng, z_noise, rec, 0)
+        assert int(rec.sum()) % 2 == 0
+        assert (int(rec[0] ^ rec[1] ^ rec[2] ^ rec[3]),
+                int(rec[0] ^ rec[1] ^ rec[4] ^ rec[5]),
+                int(rec[0] ^ rec[2] ^ rec[4] ^ rec[6])) == (0, 0, 0)
+    # All qubits reset cleanly to |0>
+    assert all(sim.prob(q) < 1e-10 for q in range(8))
+
+    # Inject single Z on qubit 5 right after initial H(5) -> undetectable |-++>_L error
+    for j in sq.PREP_INIT_H:
+        sim.h(j)
+    sim.z(5)
+    for ia, ib in sq.PREP_LAYER0_CZ:
+        sim.mcz([ia], ib)
+    for j in sq.PREP_LAYER0_POST_H:
+        sim.h(j)
+    for ia, ib in sq.PREP_LAYER1_CZ:
+        sim.mcz([ia], ib)
+    for j in sq.PREP_LAYER1_POST_H:
+        sim.h(j)
+    for ia, ib in sq.PREP_LAYER2_CZ:
+        sim.mcz([ia], ib)
+    for j in sq.PREP_LAYER2_POST_H:
+        sim.h(j)
+    rec = np.zeros(8, dtype=np.uint8)
+    sq.measure_and_reset_slot(sim, slot, alive, rng, z_noise, rec, 0)
+    assert int(rec.sum()) % 2 == 0  # passes S_X check!
+    assert (int(rec[0] ^ rec[1] ^ rec[2] ^ rec[3]),
+            int(rec[0] ^ rec[1] ^ rec[4] ^ rec[5]),
+            int(rec[0] ^ rec[2] ^ rec[4] ^ rec[6])) == (1, 0, 0)  # |-++>_L!
+
+
+def test_transversal_cz_and_ccz_in_pyqrack():
+    """Verify CZbar_{01}, CZbar_{02}, CZbar_{12}, and CCZbar_{012} on all 8 encoded basis states."""
+    sim = sq.make_simulator(8, is_gpu=False)
+
+    def prepare_encoded_ket(a0: int, a1: int, a2: int) -> None:
+        # |a0,a1,a2>_L = Zbar_0^{a0} Zbar_1^{a1} Zbar_2^{a2} |+++>_L? No, Xbar!
+        # Start from |+++>_L then check logical X? Easier: prepare |000>_L = (|00000000>+|11111111>)/sqrt(2),
+        # then apply Xbar_0^{a0} Xbar_1^{a1} Xbar_2^{a2}.
+        sim.h(0)
+        for q in range(1, 8):
+            sim.mcx([0], q)
+        if a0:
+            for q in sq.LOGICAL_X_SUPPORTS[0]:
+                sim.x(q)
+        if a1:
+            for q in sq.LOGICAL_X_SUPPORTS[1]:
+                sim.x(q)
+        if a2:
+            for q in sq.LOGICAL_X_SUPPORTS[2]:
+                sim.x(q)
+
+    def reset_8() -> None:
+        for q in range(8):
+            if sim.m(q):
+                sim.x(q)
+
+    # Check phase relative to reference |000>_L using an ancilla-free interference check:
+    # Apply gate to |+++>_L = (1/sqrt(8)) sum |a0,a1,a2>_L, then apply H^{\otimes 8} and check Xbar outcome!
+    # Wait: even simpler, check exact phase on |a0,a1,a2>_L by inspecting first nonzero amplitude of out_ket()!
+    for label, phases, expected_fn in [
+        ("CZ01", sq.compile_intrablock_phases(cz_pairs=((0, 1),)), lambda a, b, c: (-1) ** (a & b)),
+        ("CZ02", sq.compile_intrablock_phases(cz_pairs=((0, 2),)), lambda a, b, c: (-1) ** (a & c)),
+        ("CZ12", sq.compile_intrablock_phases(cz_pairs=((1, 2),)), lambda a, b, c: (-1) ** (b & c)),
+        ("CCZ012", sq.compile_intrablock_phases(has_ccz=True), lambda a, b, c: (-1) ** (a & b & c)),
+    ]:
+        for a0, a1, a2 in itertools.product((0, 1), repeat=3):
+            prepare_encoded_ket(a0, a1, a2)
+            ket_before = sim.out_ket()
+            idx_nz = max(range(256), key=lambda k: abs(ket_before[k]))
+            amp_before = ket_before[idx_nz]
+            for q in range(8):
+                sq._apply_rz_eighth_turns(sim, q, phases[q])
+            ket_after = sim.out_ket()
+            ratio = ket_after[idx_nz] / amp_before
+            exp = expected_fn(a0, a1, a2)
+            assert abs(ratio - exp) < 1e-4, f"{label} at ({a0},{a1},{a2}): got {ratio}, expected {exp}"
+            reset_8()
+
+
+@pytest.mark.parametrize(
+    "sites,expected_fn",
+    [
+        (sq.DOUBLE_CZ_12, lambda a, b: (-1) ** ((a[1] & b[2]) ^ (a[2] & b[1]))),
+        (sq.DOUBLE_CZ_01, lambda a, b: (-1) ** ((a[0] & b[1]) ^ (a[1] & b[0]))),
+        (sq.DOUBLE_CZ_02, lambda a, b: (-1) ** ((a[0] & b[2]) ^ (a[2] & b[0]))),
+        (
+            sq.DOUBLE_CZ_HGS_SEAM,
+            lambda a, b: (-1) ** ((a[0] & b[1]) ^ (a[1] & b[0]) ^ (a[0] & b[2]) ^ (a[2] & b[0])),
+        ),
+    ],
+)
+def test_appendix_c_double_cz_primitives_pyqrack(sites, expected_fn):
+    """Test all four 4-CZ interblock double-CZ primitives on QrackSimulator(16)."""
+    sim = sq.make_simulator(16, is_gpu=False)
+
+    def prep_block_ket(off: int, bits: tuple[int, int, int]) -> None:
+        sim.h(off)
+        for q in range(1, 8):
+            sim.mcx([off], off + q)
+        for l_idx, val in enumerate(bits):
+            if val:
+                for q in sq.LOGICAL_X_SUPPORTS[l_idx]:
+                    sim.x(off + q)
+
+    def reset_16() -> None:
+        for q in range(16):
+            if sim.m(q):
+                sim.x(q)
+
+    # Sample representative encoded basis pairs covering all logical phase patterns
+    sample_pairs = [
+        ((0, 0, 0), (0, 0, 0)),
+        ((1, 0, 0), (0, 1, 0)),
+        ((1, 0, 0), (0, 0, 1)),
+        ((0, 1, 0), (1, 0, 0)),
+        ((0, 1, 0), (0, 0, 1)),
+        ((0, 0, 1), (0, 1, 0)),
+        ((1, 1, 0), (1, 1, 0)),
+        ((1, 1, 1), (1, 1, 1)),
+        ((1, 0, 1), (0, 1, 1)),
+    ]
+    for a, b in sample_pairs:
+        prep_block_ket(0, a)
+        prep_block_ket(8, b)
+        ket0 = sim.out_ket()
+        idx = max(range(len(ket0)), key=lambda k: abs(ket0[k]))
+        amp0 = ket0[idx]
+        for j in sites:
+            sim.mcz([j], 8 + j)
+        ket1 = sim.out_ket()
+        ratio = ket1[idx] / amp0
+        exp = expected_fn(a, b)
+        assert abs(ratio - exp) < 1e-4, f"sites={sites} a={a} b={b}: got {ratio}, exp {exp}"
+        reset_16()
+
+
+# ---------------------------------------------------------------------------
+# Phase 2 & 5: Sliding-window purity, HGS exact support, marginals, and QUBO
+# ---------------------------------------------------------------------------
+
+
+def test_hgs_80q_noiseless_support_and_slot_purity():
+    z_noise = sq.SqaleNoiseParams.noiseless()
+    sim = sq.make_simulator(16, is_gpu=False)
+    rng = random.Random(202)
+    rec = np.empty(80, dtype=np.uint8)
+    ls = np.empty(80, dtype=np.int8)
+    for _ in range(60):
+        sq.run_hgs_shot(sim, 10, rng, z_noise, z_noise.cz_pauli_cdf(), rec, ls)
+        assert all(sim.prob(q) < 1e-10 for q in range(16)), "Slot not pure |0> after shot"
+        acc, log30, _ = sq.decode_832_dataset(rec[None, :], max_recovered_blocks=0)
+        assert int(acc.sum()) == 1
+        assert sq.hgs_exact_in_support(log30[0])
+
+
+def test_hgs_6lq_marginals_match_transfer_matrix():
+    z_noise = sq.SqaleNoiseParams.noiseless()
+    recs, _, _ = sq.simulate_batch("hgs", 400, n_blocks=10, noise=z_noise, seed=303)
+    res = sq.analyze_hgs_dataset(recs, n_bootstrap=0)
+    assert res["strict"]["accepted"] == 400
+    assert res["strict"]["supported"] == 400
+    assert abs(res["strict"]["nlxeb"] - 1.0) < 1e-12
+    # Ideal pair-averaged NL-XEB must be ~1.0 (within Monte Carlo variance)
+    assert res["pair_avg_nlxeb_strict"] > 0.85
+    # Verify exact ideal marginal sums to 1 and matches Fig. 4b support counts (16, 32, 32, 32, 16)
+    expected_nz = [16, 32, 32, 32, 16]
+    for p_entry, exp_nz in zip(res["pair_marginals"], expected_nz):
+        ideal = np.array(p_entry["ideal"])
+        assert abs(ideal.sum() - 1.0) < 1e-12
+        assert int((ideal > 1e-12).sum()) == exp_nz
+
+
+def test_qubo_80q_noiseless_and_appendix_f_lp():
+    z_noise = sq.SqaleNoiseParams.noiseless()
+    recs, _, _ = sq.simulate_batch("qubo", 80, n_blocks=10, noise=z_noise, seed=404)
+    res = sq.analyze_qubo_dataset(recs)
+    assert res["strict"]["accepted"] == 80
+    assert res["strict"]["in_support"] == 80
+    assert res["strict"]["in_support_fraction"] == 1.0
+
+    # Exact enumeration over 2^15 ideal support
+    ideal = sq.mp_ideal_summary()
+    assert ideal["support_size"] == (1 << 15)
+    assert ideal["feasible_count"] == 90
+    assert 0.10 <= ideal["feasible_mass"] <= 0.11
+
+    # Table 2 solution exact feasibility & payoff (98.73 / 110.02 = 89.7%)
+    t2 = [0] * 30
+    for m in (5, 7, 8):
+        t2[3 * (m - 1) + 0] = 1
+    for m in (4, 6, 9):
+        t2[3 * (m - 1) + 1] = 1
+    for m in (2, 3):
+        t2[3 * (m - 1) + 2] = 1
+    t2[27] = t2[28] = t2[29] = 1
+    ok, pay, w = sq.mp_check_feasible_and_payoff(t2)
+    assert ok and pay == 98.73 and w == (353, 361, 324)
+    assert abs(pay / sq.MP_OPTIMAL_PAYOFF - 0.897) < 0.001
+
+
+# ---------------------------------------------------------------------------
+# Phase 5: Tesseract [[16,6,4]] exhaustive decoder & Robbins anytime-valid CI
+# ---------------------------------------------------------------------------
+
+
+def test_tesseract_decoder_exhaustive_2wz_plus_wl_le_3():
+    """Verify exact recovery for ALL error patterns obeying 2*w_Z + w_L <= 3."""
+    # Start with zero codeword (linear code -> covers every codeword identically)
+    # 1. w_L = 0, w_Z <= 1 (16 patterns + trivial)
+    assert sq.tesseract_decode_block([0] * 16, "L0Z0") == (0,) * 16
+    assert sq.tesseract_decode_block([0] * 16, "L0Z1") == (0,) * 16
+    for z in range(16):
+        tr = [0] * 16
+        tr[z] = 1
+        assert sq.tesseract_decode_block(tr, "L0Z0") is None
+        assert sq.tesseract_decode_block(tr, "L0Z1") == (0,) * 16
+        assert sq.tesseract_decode_block(tr, "L3Z0+L1Z1") == (0,) * 16
+
+    # 2. w_L in {1, 2, 3}, w_Z = 0 (all C(16,1)+C(16,2)+C(16,3) = 696 patterns)
+    for wl in (1, 2, 3):
+        for sites in itertools.combinations(range(16), wl):
+            tr = [0] * 16
+            for s in sites:
+                tr[s] = sq.ERASED
+            assert sq.tesseract_decode_block(tr, "L3Z0") == (0,) * 16
+            assert sq.tesseract_decode_block(tr, "L3Z0+L1Z1") == (0,) * 16
+
+    # 3. w_L = 1, w_Z = 1 (all 16 * 15 = 240 patterns)
+    for e in range(16):
+        for z in range(16):
+            if e == z:
+                continue
+            tr = [0] * 16
+            tr[e] = sq.ERASED
+            tr[z] = 1
+            assert sq.tesseract_decode_block(tr, "L3Z0") is None
+            assert sq.tesseract_decode_block(tr, "L3Z0+L1Z1") == (0,) * 16
+
+    # 4. w_L = 4 must be rejected by all policies
+    tr4 = [0] * 16
+    for s in (0, 1, 2, 3):
+        tr4[s] = sq.ERASED
+    for pol in sq.TESSERACT_POLICIES:
+        assert sq.tesseract_decode_block(tr4, pol) is None
+
+
+def test_robbins_ci_matches_paper_table1():
+    s = sq.nlxeb_uniform(39, 8, 30, 18)
+    assert abs(s["nlxeb"] * 100.0 - 20.49) < 0.05
+    assert abs(s["robbins_95"][0] * 100.0 - 5.79) < 0.05
+    assert abs(s["robbins_95"][1] * 100.0 - 44.19) < 0.05
+
+    r = sq.nlxeb_uniform(1408, 96, 30, 18)
+    assert abs(r["nlxeb"] * 100.0 - 6.80) < 0.05
+    assert abs(r["robbins_95"][0] * 100.0 - 4.55) < 0.05
+    assert abs(r["robbins_95"][1] * 100.0 - 9.61) < 0.05
+
+
+# ---------------------------------------------------------------------------
+# Phase 4 & 6: Unified noisy digital-twin sanity checks
+# ---------------------------------------------------------------------------
+
+
+def test_noisy_stateprep_and_tesseract_calibration():
+    recs, _, _ = sq.simulate_batch("stateprep", 1500, seed=505)
+    sp = sq.analyze_stateprep_dataset(recs)
+    # 80-atom survival near 23.5%, single-block pass near 78.8%, +++ near 91.8%, -++ near 4.0%
+    assert 0.19 <= sp["correlations"]["all_alive_fraction"] <= 0.28
+    assert 0.72 <= sp["correlations"]["single_block_pass_cond_block"] <= 0.85
+    assert 0.88 <= sp["target_ppp"] <= 0.96
+    assert 0.02 <= sp["error_mpp"] <= 0.075
+    # Tesseract mixed recovery improves K_X massively with Q_X dropping from ~100% toward ~74%
+    tess = sp["tesseract"]["policies"]
+    assert tess["L0Z0"]["Q_X"] >= 0.90
+    assert 0.65 <= tess["L3Z0+L1Z1"]["Q_X"] <= 0.85
+    assert tess["L3Z0+L1Z1"]["K_X_gain_vs_strict"] >= 15.0
+
+
+def test_noisy_qubo_and_hgs_recovery_slope():
+    q_recs, _, _ = sq.simulate_batch("qubo", 1500, seed=606)
+    q = sq.analyze_qubo_dataset(q_recs)
+    assert 0.004 <= q["strict"]["yield"] <= 0.030
+    assert q["strict"]["in_support_fraction"] >= 0.45
+    assert q["strict"]["nlxeb"] > 0.0
+    assert q["recovered"]["feasible_count"] >= q["strict"]["feasible_count"]
+
+    h_recs, h_ls, _ = sq.simulate_batch("hgs", 600, seed=607)
+    h = sq.analyze_hgs_dataset(h_recs, n_bootstrap=20)
+    # 6LQ marginal NL-XEB drops from strict (~69%) to recovered (~54%)
+    assert 0.55 <= h["pair_avg_nlxeb_strict"] <= 0.85
+    assert 0.40 <= h["pair_avg_nlxeb_recovered"] <= 0.70
+    assert h["pair_avg_nlxeb_strict"] > h["pair_avg_nlxeb_recovered"]
+    # Delayed-erasure analyzer runs cleanly on recorded loss timestamps
+    de = sq.analyze_delayed_erasure(h_recs, h_ls)
+    assert de["n_raw"] == 600
+
+
+# ---------------------------------------------------------------------------
+# Phase 7: Follow-on research extensions (incl. B=100 / 800-physical-qubit chain)
+# ---------------------------------------------------------------------------
+
+
+def test_phase7_scaling_to_800_physical_qubits():
+    res = sq.run_scaling_benchmark(block_counts=(10, 100), shots_noiseless=4, shots_noisy=4)
+    rows = {r["blocks"]: r for r in res["rows"]}
+    assert rows[100]["physical_qubits"] == 800
+    assert rows[100]["logical_qubits"] == 300
+    assert rows[100]["support_log2"] == 198
+    assert rows[100]["noiseless_exact_support_rate"] == 1.0
+    assert rows[100]["statevector_kb"] == rows[10]["statevector_kb"]
+
+
+def test_colab_notebook_valid_json_and_python_syntax():
+    nb_path = HERE / "squale80_colab.ipynb"
+    nb = json.loads(nb_path.read_text(encoding="utf-8"))
+    assert nb["nbformat"] == 4
+    code_cells = [c for c in nb["cells"] if c["cell_type"] == "code"]
+    assert len(code_cells) >= 4
+    for i, cell in enumerate(code_cells):
+        src = "".join(cell["source"])
+        compile(src, f"squale80_colab_cell_{i}.py", "exec")

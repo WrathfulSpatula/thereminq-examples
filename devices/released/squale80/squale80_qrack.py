@@ -1,0 +1,2383 @@
+#!/usr/bin/env python3
+"""squale80_qrack.py: Exact physical-level PyQrack digital twin of Infleqtion's Sqale 80-qubit processor.
+
+Reproduces the two 30-logical-qubit (80-physical-qubit) Instantaneous Quantum Polynomial-time
+(IQP) demonstrations on Infleqtion's Sqale neutral-atom quantum processor reported in:
+
+    D. C. Cole, E. Novakoski, R. Rines, B. Thotakura et al. (Infleqtion & JPMorganChase),
+    "Logical IQP circuits with in-place entangling gates on a neutral atom quantum processor,"
+    arXiv:2612.14493v1 (Dec 2026).
+
+Architecture (following Sqale_80-Qubit_Digital_Twin_Engineering_Plan_(PyQrack).pdf):
+  * Phase 1: Single-precision PyQrack (FPPOW=5, fp32 -> 512 KB / 16-qubit window),
+             multi-process CPU/OpenCL worker pools, hardware planner (`plan --json`).
+  * Phase 2: Causal-order 16-qubit sliding-window ("measure-and-recycle") engine for the
+             open-1D-chain HGS circuit (constant 512 KB statevector for B=10..100+ blocks),
+             plus 8-qubit separable fast path for State-Prep control and Mortgage-Pooling QUBO.
+  * Phase 3: Bit-for-bit [[8,3,2]] stabilizer/logical conventions, Fig. 2 2x4 state-prep
+             circuit (10 nearest-neighbor CZs), Appendix C double-CZ primitives (4 physical
+             CZs per seam on j in {1,2,5,6}), Fig. 3 HGS circuit, and Fig. 6 compiled
+             Mortgage-Pooling QUBO circuit + Eqs. (27)-(29) XORs + Appendix F LP/QUBO data.
+  * Phase 4: Unified hardware-calibrated noise & loss model (SqaleNoiseParams) shared across
+             all circuits without per-circuit retuning: prep loss (23.5% full-80 survival),
+             2-qubit Rydberg CZ Pauli error (98.8% postselected fidelity), early-loss partner
+             kicks, MCR loss (37.4%) + continuous Gaussian RZ dephasing (97.2%/98.2% Ramsey),
+             and toggleable post-MCR thermal acceleration.
+  * Phase 5: Raw 80-trit ({0,1,ERASED}) dataset logging (.npz), [[8,3,2]] strict + single-
+             erasure sweep (r=0..B), [[16,6,4]] Tesseract decoder (L0Z0, L3Z0, L0Z1,
+             L3Z0+L1Z1), exact O(B) transfer-matrix HGS support & 6LQ marginals, Robbins
+             anytime-valid 95% CIs (Appendix H), and 10x10 stabilizer-failure correlations.
+  * Phase 6: End-to-end validation harness (`validate`) comparing against all 8 Sqale targets.
+  * Phase 7: Follow-on research extensions (`deconvolve`, `ft-prep`, `delayed-erasure`, `scale`).
+"""
+
+from __future__ import annotations
+
+import argparse
+import concurrent.futures
+import dataclasses
+import functools
+import json
+import math
+import multiprocessing as mp
+import os
+import platform
+import random
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+from collections import Counter
+from pathlib import Path
+from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
+
+# Configure compiled libqrack path & CPU ceilings BEFORE importing pyqrack.
+QRACK_LIB_PATH = os.environ.get("QRACK_LIB_PATH", "/usr/local/lib/qrack/libqrack_pinvoke.so")
+if os.path.exists(QRACK_LIB_PATH):
+    os.environ.setdefault("PYQRACK_SHARED_LIB_PATH", QRACK_LIB_PATH)
+if "--cpu" in sys.argv:
+    _cpu_qb = "18" if "ft-prep" in sys.argv else "16"
+    os.environ.setdefault("QRACK_MAX_CPU_QB", _cpu_qb)
+    _no_icd = os.path.join(tempfile.gettempdir(), "squale80_no_icd")
+    os.makedirs(_no_icd, exist_ok=True)
+    os.environ.setdefault("OCL_ICD_VENDORS", _no_icd)
+
+import numpy as np
+
+try:
+    from pyqrack import Pauli, QrackSimulator
+    from pyqrack.qrack_system import Qrack
+
+    HAVE_QRACK = True
+    _QRACK_ERR: Optional[Exception] = None
+except Exception as exc:  # noqa: BLE001
+    Pauli = None  # type: ignore[assignment]
+    QrackSimulator = None  # type: ignore[assignment]
+    Qrack = None  # type: ignore[assignment]
+    HAVE_QRACK = False
+    _QRACK_ERR = exc
+
+# ---------------------------------------------------------------------------
+# Constants: Physical encoding, circuit definitions, and Sqale targets
+# ---------------------------------------------------------------------------
+
+ERASED = 2  # Trit encoding: 0, 1, ERASED=2
+LOSS_ALIVE = -1
+LOSS_PREP_L0 = 0
+LOSS_PREP_L1 = 1
+LOSS_PREP_L2 = 2
+LOSS_MCR = 3
+LOSS_INTERBLOCK = 4
+LOSS_FT_CHECK = 5
+
+LOSS_STAGE_NAMES = {
+    LOSS_ALIVE: "alive",
+    LOSS_PREP_L0: "prep_L0",
+    LOSS_PREP_L1: "prep_L1",
+    LOSS_PREP_L2: "prep_L2",
+    LOSS_MCR: "mcr",
+    LOSS_INTERBLOCK: "interblock_cz",
+    LOSS_FT_CHECK: "ft_check",
+}
+
+# [[8,3,2]] code conventions (arXiv:2612.14493v1, Section II.2, Eqs. 3-14)
+# Vertex j = 4*x + 2*y + z in F_2^3
+LOGICAL_X_SUPPORTS: Tuple[Tuple[int, ...], ...] = (
+    (0, 1, 2, 3),  # Xbar_0
+    (0, 1, 4, 5),  # Xbar_1
+    (0, 2, 4, 6),  # Xbar_2
+)
+LOGICAL_Z_SUPPORTS: Tuple[Tuple[int, ...], ...] = (
+    (0, 4),  # Zbar_0
+    (0, 2),  # Zbar_1
+    (0, 1),  # Zbar_2
+)
+Z_STABILIZER_SUPPORTS: Tuple[Tuple[int, ...], ...] = (
+    (0, 1, 2, 3, 4, 5, 6, 7),  # S_Z,0
+    (0, 1, 2, 3),              # S_Z,1
+    (0, 1, 4, 5),              # S_Z,2
+    (0, 2, 4, 6),              # S_Z,3
+)
+
+# Signed RZ phases in multiples of pi/4 (mod 8) on physical qubits 0..7
+LOGICAL_Z_PHASES: Dict[int, Tuple[int, ...]] = {
+    0: (4, 0, 0, 0, 4, 0, 0, 0),  # Z0 Z4
+    1: (4, 0, 4, 0, 0, 0, 0, 0),  # Z0 Z2
+    2: (4, 4, 0, 0, 0, 0, 0, 0),  # Z0 Z1
+}
+LOGICAL_CZ_PHASES: Dict[Tuple[int, int], Tuple[int, ...]] = {
+    (0, 1): (-2, 0, 2, 0, 2, 0, -2, 0),   # S0^dg S2 S4 S6^dg
+    (0, 2): (-2, 2, 0, 0, 2, -2, 0, 0),   # S0^dg S1 S4 S5^dg
+    (1, 2): (-2, 2, 2, -2, 0, 0, 0, 0),   # S0^dg S1 S2 S3^dg
+}
+LOGICAL_CCZ_PHASES: Tuple[int, ...] = (1, -1, -1, 1, -1, 1, 1, -1)  # T0 T1^dg T2^dg T3 T4^dg T5 T6 T7^dg
+
+# Exact Fig. 2 non-fault-tolerant |+++>_L preparation circuit compiled to native {H, CZ}
+# on a 2x4 physical grid (10 nearest-neighbor CZs).
+PREP_INIT_H: Tuple[int, ...] = (1, 2, 5, 6)
+PREP_LAYER0_CZ: Tuple[Tuple[int, int], ...] = ((1, 2), (5, 6))
+PREP_LAYER0_POST_H: Tuple[int, ...] = (2, 6, 0, 3, 4, 7)
+PREP_LAYER1_CZ: Tuple[Tuple[int, int], ...] = ((1, 0), (2, 3), (5, 4), (6, 7))
+PREP_LAYER1_POST_H: Tuple[int, ...] = (1, 2, 5, 6)
+PREP_LAYER2_CZ: Tuple[Tuple[int, int], ...] = ((0, 4), (1, 5), (2, 6), (3, 7))
+PREP_LAYER2_POST_H: Tuple[int, ...] = (4, 5, 6, 7)
+
+# Appendix C interblock double-CZ primitives (physical indices j paired between blocks A and B)
+DOUBLE_CZ_12: Tuple[int, ...] = (0, 1, 2, 3)       # CZbar_{A1,B2} CZbar_{A2,B1}
+DOUBLE_CZ_01: Tuple[int, ...] = (0, 2, 4, 6)       # CZbar_{A0,B1} CZbar_{A1,B0}
+DOUBLE_CZ_02: Tuple[int, ...] = (0, 1, 4, 5)       # CZbar_{A0,B2} CZbar_{A2,B0}
+# Product of DOUBLE_CZ_01 and DOUBLE_CZ_02 cancels j=0,4 -> 4 physical CZs per HGS seam
+DOUBLE_CZ_HGS_SEAM: Tuple[int, ...] = (1, 2, 5, 6)
+
+# Fig. 10 AOD reconfiguration partition: 4 moved atoms and 4 spectator atoms per block
+MCR_MOVED_INDICES: Tuple[int, ...] = (0, 1, 2, 3)
+MCR_SPECTATOR_INDICES: Tuple[int, ...] = (4, 5, 6, 7)
+
+# [[16,6,4]] Tesseract code parity-check & logical matrices (Appendix B)
+TESSERACT_HX = np.array(
+    [
+        [1, 1, 1, 1, 1, 1, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0],
+        [0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1],
+        [1, 1, 1, 1, 0, 0, 0, 0, 1, 1, 1, 1, 0, 0, 0, 0],
+        [1, 1, 0, 0, 1, 1, 0, 0, 1, 1, 0, 0, 1, 1, 0, 0],
+        [1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0],
+    ],
+    dtype=np.uint8,
+)
+TESSERACT_LX = np.array(
+    [
+        [1, 1, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],  # Xbar_0^(16) = Xbar_0^(8,A)
+        [1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0],  # Xbar_1^(16)
+        [1, 1, 0, 0, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],  # Xbar_2^(16) = Xbar_1^(8,A)
+        [1, 0, 1, 0, 0, 0, 0, 0, 1, 0, 1, 0, 0, 0, 0, 0],  # Xbar_3^(16)
+        [1, 0, 1, 0, 1, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0],  # Xbar_4^(16) = Xbar_2^(8,A)
+        [1, 1, 0, 0, 0, 0, 0, 0, 1, 1, 0, 0, 0, 0, 0, 0],  # Xbar_5^(16)
+    ],
+    dtype=np.uint8,
+)
+TESSERACT_COL_SYNDROMES: Tuple[int, ...] = tuple(
+    int(sum(int(TESSERACT_HX[r, c]) << r for r in range(5))) for c in range(16)
+)
+TESSERACT_SYN_TO_COL: Dict[int, int] = {syn: col for col, syn in enumerate(TESSERACT_COL_SYNDROMES)}
+TESSERACT_POLICIES: Tuple[str, ...] = ("L0Z0", "L3Z0", "L0Z1", "L3Z0+L1Z1")
+
+# Compiled Fig. 6 Mortgage-Pooling QUBO circuit (10 blocks, zero post-prep CZs, zero MCR)
+# Derived by pushing transversal CNOT ladder left into |+++>_L and canceling odd CZ/CCZ pairs.
+MP_COMPILED_BLOCKS: Tuple[Tuple[Tuple[int, ...], Tuple[Tuple[int, int], ...], bool], ...] = (
+    ((), ((0, 1), (1, 2)), True),   # Block 0: x_{1,1}, x_{1,2}, x_{1,3}
+    ((2,), (), False),               # Block 1: x_{2,1}, x_{2,2}, x_{2,3}
+    ((2,), ((0, 2), (1, 2)), True),  # Block 2: x_{3,1}, x_{3,2}, x_{3,3}
+    ((1,), (), False),               # Block 3: x_{4,1}, x_{4,2}, x_{4,3}
+    ((), ((0, 1), (0, 2)), True),    # Block 4: x_{5,1}, x_{5,2}, x_{5,3}
+    ((1,), (), False),               # Block 5: x_{6,1}, x_{6,2}, x_{6,3}
+    ((), ((0, 1), (0, 2)), True),    # Block 6: x_{7,1}, x_{7,2}, x_{7,3}
+    ((0,), (), False),               # Block 7: x_{8,1}, x_{8,2}, x_{8,3}
+    ((0,), ((0, 1), (0, 2)), True),  # Block 8: x_{9,1}, x_{9,2}, x_{9,3}
+    ((0, 1, 2), (), False),          # Block 9: y_1, y_2, y_3
+)
+
+# Appendix F Mortgage-Pooling instance data (9 mortgages, 3 pools)
+MP_BALANCES: Tuple[int, ...] = (215, 147, 177, 137, 115, 122, 90, 148, 102)
+MP_BASE_PAYOFFS: Tuple[float, ...] = (10.99, 11.12, 8.24, 13.74, 18.57, 17.42, 8.63, 9.49, 10.02)
+MP_CAPACITIES: Tuple[int, ...] = (430, 428, 410)
+MP_MIN_FILLS: Tuple[int, ...] = (237, 235, 226)
+MP_DELTA: int = 146
+MP_OPTIMAL_PAYOFF: float = 110.02
+MP_TABLE2_PAYOFF: float = 98.73
+MP_TABLE2_QUBO_ENERGY: float = -106.85
+
+# Experimental validation targets (arXiv:2612.14493v1 & Blueprint Phase 6 table)
+SQALE_TARGETS: Dict[str, Any] = {
+    "stateprep_80_survival": 0.235,
+    "stateprep_80_survival_ci": 0.007,
+    "stateprep_target_ppp": 0.918,
+    "stateprep_target_ppp_ci": 0.009,
+    "stateprep_error_mpp": 0.040,
+    "stateprep_error_mpp_ci": 0.005,
+    "stateprep_single_block_pass": 0.788,
+    "stateprep_single_block_pass_ci": 0.004,
+    "stateprep_joint_10_pass": 0.1115,
+    "stateprep_joint_10_indep": 0.1033,
+    "hgs_strict_yield": 39 / 88218,
+    "hgs_strict_nlxeb": 0.205,
+    "hgs_strict_nlxeb_ci": (0.0579, 0.4419),
+    "hgs_recovered_yield": 1408 / 88218,
+    "hgs_recovered_support_gain": 12.0,
+    "hgs_recovered_nlxeb": 0.068,
+    "hgs_recovered_nlxeb_ci": (0.0455, 0.0961),
+    "hgs_single_block_pass": 0.578,
+    "hgs_pair_nlxeb_strict": 0.693,
+    "hgs_pair_nlxeb_recovered": 0.537,
+    "hgs_joint_10_pass": 0.0117,
+    "hgs_joint_10_indep": 0.0065,
+    "qubo_strict_yield": 0.0115,
+    "qubo_strict_in_support": 0.58,
+    "qubo_strict_nlxeb": 0.643,
+    "qubo_strict_nlxeb_ci": (0.297, 1.042),
+    "qubo_feasible_gain": 0.69,
+    "qubo_best_payoff_ratio": 0.897,
+    "tesseract_kx_gain": 33.0,
+    "tesseract_qx_strict": 1.00,
+    "tesseract_qx_mixed": 0.7437,
+    "tesseract_qx_loss_only": 0.9810,
+    "tesseract_qx_stab_only": 0.8839,
+    "mcr_80_survival": 0.374,
+    "mcr_ramsey_moved": 0.972,
+    "mcr_ramsey_spectator": 0.982,
+    "cz_postselected_fidelity": 0.988,
+}
+
+# Precomputed 15 non-identity 2-qubit Pauli pairs: (0=I, 1=X, 2=Y, 3=Z)
+_TWO_Q_PAULIS: Tuple[Tuple[int, int], ...] = tuple(
+    (pa, pb) for pa in range(4) for pb in range(4) if (pa, pb) != (0, 0)
+)
+
+
+# ---------------------------------------------------------------------------
+# Phase 1: Qrack configuration, precision check, and simulator construction
+# ---------------------------------------------------------------------------
+
+
+def _need_qrack() -> None:
+    if not HAVE_QRACK:
+        raise RuntimeError(
+            "PyQrack failed to import. Install `pyqrack-cpu` (or OpenCL `pyqrack`) "
+            f"and system BLAS (`libopenblas0`). Original error: {_QRACK_ERR}"
+        )
+
+
+def get_qrack_fppow() -> int:
+    """Return active Qrack floating-point power (4=fp16, 5=fp32, 6=fp64)."""
+    if not HAVE_QRACK:
+        return 5
+    try:
+        return int(Qrack.fppow)
+    except Exception:  # noqa: BLE001
+        return 5
+
+
+def precision_info(fppow: Optional[int] = None) -> Dict[str, Any]:
+    fp = get_qrack_fppow() if fppow is None else int(fppow)
+    amp_bytes = 2 ** (fp - 2)  # complex pair: fp16=4B, fp32=8B, fp64=16B
+    label = {4: "fp16 (NOT recommended)", 5: "fp32 (recommended baseline)", 6: "fp64 (reference)"}.get(
+        fp, f"fppow={fp}"
+    )
+    warning = None
+    if fp == 4:
+        warning = (
+            "FPPOW=4 (fp16) coarsely quantizes small MCR dephasing angles and suffers "
+            "subnormal underflow below 2^-14 (~6.1e-5). Rebuild with FPPOW=5."
+        )
+    return {
+        "fppow": fp,
+        "precision": label,
+        "amp_bytes": amp_bytes,
+        "window_16q_bytes": (1 << 16) * amp_bytes,
+        "window_16q_kb": ((1 << 16) * amp_bytes) / 1024.0,
+        "separable_8q_bytes": (1 << 8) * amp_bytes,
+        "warning": warning,
+    }
+
+
+def make_simulator(
+    n_qubits: int,
+    *,
+    is_gpu: bool = False,
+    is_stabilizer_hybrid: bool = False,
+    is_schmidt_decompose: bool = True,
+    device_id: Optional[int] = None,
+) -> "QrackSimulator":
+    """Construct a PyQrack QrackSimulator with exact tensor-network-free settings.
+
+    Keeping ``is_schmidt_decompose=True`` with ``is_stabilizer_hybrid=False`` allows the
+    16-qubit sliding-window register to execute each block's state prep and MCR gates in
+    an 8-qubit product partition (256 amplitudes), fusing to 16 qubits only during the
+    4 interblock CZs, then splitting back immediately after Slot A is measured out.
+    """
+    _need_qrack()
+    if device_id is not None and is_gpu:
+        dev_str = str(int(device_id))
+        os.environ["QRACK_DEFAULT_DEVICE"] = dev_str
+        os.environ["QRACK_OCL_DEFAULT_DEVICE"] = dev_str
+        os.environ["QRACK_QUNITMULTI_DEVICES"] = dev_str
+        os.environ["QRACK_QPAGER_DEVICES"] = dev_str
+    elif not is_gpu:
+        os.environ.setdefault("QRACK_MAX_CPU_QB", str(max(16, int(n_qubits))))
+
+    if hasattr(Qrack, "qrack_lib") and hasattr(Qrack.qrack_lib, "init_count_type"):
+        sim = QrackSimulator.__new__(QrackSimulator)
+        sim.is_pure_stabilizer = False
+        sim.sid = Qrack.qrack_lib.init_count_type(
+            int(n_qubits),
+            False,                      # is_tensor_network
+            False,                      # is_schmidt_decompose_multi
+            bool(is_schmidt_decompose), # is_schmidt_decompose
+            bool(is_stabilizer_hybrid), # is_stabilizer_hybrid
+            False,                      # is_binary_decision_tree
+            False,                      # is_paged (8q/16q fits in 2 KB / 512 KB L2/L3 cache)
+            False,                      # use internal Qrack noise (we apply explicit channel)
+            True,                       # is_cpu_gpu_hybrid
+            bool(is_gpu),               # is_gpu
+            False,                      # is_host_pointer
+            False,                      # is_sparse
+        )
+        sim._throw_if_error()
+        return sim
+
+    return QrackSimulator(
+        int(n_qubits),
+        is_stabilizer_hybrid=bool(is_stabilizer_hybrid),
+        is_gpu=bool(is_gpu),
+    )
+
+
+def detect_opencl_gpus() -> List[Dict[str, Any]]:
+    """Probe available OpenCL GPU devices via clinfo without initializing Qrack."""
+    gpus: List[Dict[str, Any]] = []
+    if shutil.which("clinfo"):
+        try:
+            out = subprocess.run(["clinfo", "-l"], capture_output=True, text=True, timeout=5).stdout
+            idx = 0
+            for ln in out.splitlines():
+                if "Device #" in ln and not any(tok in ln.lower() for tok in ("cpu", "pthread", "pocl")):
+                    gpus.append({"index": idx, "name": ln.split(":", 1)[-1].strip()})
+                    idx += 1
+        except Exception:  # noqa: BLE001
+            pass
+    return gpus
+
+
+def build_hardware_plan() -> Dict[str, Any]:
+    pinfo = precision_info()
+    cpus = os.cpu_count() or 1
+    gpus = detect_opencl_gpus()
+    mem_gb = None
+    try:
+        with open("/proc/meminfo", "r", encoding="utf-8") as fh:
+            for line in fh:
+                if line.startswith("MemTotal:"):
+                    mem_gb = round(int(line.split()[1]) / (1024 * 1024), 2)
+                    break
+    except OSError:
+        pass
+    rec_workers = max(1, len(gpus)) if gpus else max(1, cpus)
+    return {
+        "device": "squale80",
+        "reference": "arXiv:2612.14493v1",
+        "platform": platform.platform(),
+        "python": sys.version.split()[0],
+        "qrack_available": HAVE_QRACK,
+        "precision": pinfo,
+        "cpu_cores": cpus,
+        "host_ram_gb": mem_gb,
+        "opencl_gpus": gpus,
+        "recommended_backend": "opencl" if gpus else "cpu",
+        "recommended_workers": rec_workers,
+        "hgs_target_shots": [100_000, 1_000_000],
+        "expected_hgs_strict_hits_at_100k": round(100_000 * SQALE_TARGETS["hgs_strict_yield"]),
+        "expected_hgs_supported_at_100k": round(100_000 * (8 / 88218)),
+        "scaling_law": "Constant 512 KB (fp32) statevector, O(B) runtime per shot",
+    }
+
+
+# ---------------------------------------------------------------------------
+# Phase 4: Unified Hardware-Calibrated Noise & Loss Model
+# ---------------------------------------------------------------------------
+
+
+@dataclasses.dataclass(frozen=True)
+class SqaleNoiseParams:
+    """Single unified physical error & loss model shared across ALL circuits.
+
+    No per-circuit branching is permitted: differences between State-Prep, Mortgage-Pooling
+    QUBO, and HGS emerge purely from the physical operations each circuit executes.
+
+    Hardware-locked parameters (Cole et al., arXiv:2612.14493v1):
+      * ``cz_infidelity = 0.012``       -> 98.8% postselected CZ fidelity
+      * ``prep_survival_80 = 0.235``    -> 23.5(7)% full 80-atom state-prep survival
+      * ``mcr_survival_80 = 0.374``     -> 37.4(23)% full 80-atom 3-move MCR survival
+      * ``ramsey_moved = 0.972``        -> 97.2(4)% moved-atom Ramsey fidelity
+      * ``ramsey_spectator = 0.982``    -> 98.2(2)% spectator-atom Ramsey fidelity
+    """
+
+    # Locked Sqale telemetry
+    cz_infidelity: float = 0.012
+    prep_survival_80: float = 0.235
+    mcr_survival_80: float = 0.374
+    ramsey_moved: float = 0.972
+    ramsey_spectator: float = 0.982
+
+    # Calibrated physical channel shape (unified across all circuits)
+    cz_z_bias: float = 2.0
+    prep_idle_z_layers: Tuple[float, float, float] = (0.0040, 0.0060, 0.0060)
+    single_qubit_rz_error: float = 0.0018
+    readout_flip_prob: float = 0.0235
+
+    # Early-loss partner kick (unblocked single-qubit Rydberg evolution when partner is missing)
+    partner_kick_angle: float = 0.90
+    partner_kick_pauli_prob: float = 0.55
+    partner_kick_z_fraction: float = 0.80
+
+    # Post-MCR thermal acceleration (heating from 3 AOD moves degrades subsequent CZs)
+    thermal_alpha: float = 3.0
+    thermal_cz_loss_prob: float = 0.0032
+    thermal_shot_sigma: float = 0.55
+
+    # Optional research toggles (Phase 7 deconvolution)
+    seam_pauli_enabled: bool = True
+    early_loss_kick_enabled: bool = True
+
+    @property
+    def prep_atom_loss_total(self) -> float:
+        return 1.0 - (self.prep_survival_80 ** (1.0 / 80.0))
+
+    @property
+    def prep_layer_loss_prob(self) -> float:
+        # Distributed across the 3 global trap-drop CZ layers so exact 80-atom survival = 0.235
+        surv_per_atom = self.prep_survival_80 ** (1.0 / 80.0)
+        return 1.0 - (surv_per_atom ** (1.0 / 3.0))
+
+    @property
+    def mcr_atom_loss_prob(self) -> float:
+        return 1.0 - (self.mcr_survival_80 ** (1.0 / 80.0))
+
+    @property
+    def sigma_moved(self) -> float:
+        # F = (1 + exp(-sigma^2 / 2)) / 2  =>  sigma = sqrt(-2 * ln(2F - 1))
+        val = max(1e-9, 2.0 * self.ramsey_moved - 1.0)
+        return math.sqrt(-2.0 * math.log(val))
+
+    @property
+    def sigma_spectator(self) -> float:
+        val = max(1e-9, 2.0 * self.ramsey_spectator - 1.0)
+        return math.sqrt(-2.0 * math.log(val))
+
+    def cz_pauli_cdf(self) -> Tuple[float, ...]:
+        weights = [
+            self.cz_z_bias if (pa in (0, 3) and pb in (0, 3)) else 1.0
+            for pa, pb in _TWO_Q_PAULIS
+        ]
+        tot = sum(weights)
+        acc = 0.0
+        cdf = []
+        for w in weights:
+            acc += w / tot
+            cdf.append(acc)
+        cdf[-1] = 1.0
+        return tuple(cdf)
+
+    def to_dict(self) -> Dict[str, Any]:
+        return dataclasses.asdict(self)
+
+    @classmethod
+    def noiseless(cls) -> "SqaleNoiseParams":
+        return cls(
+            cz_infidelity=0.0,
+            prep_survival_80=1.0,
+            mcr_survival_80=1.0,
+            ramsey_moved=1.0,
+            ramsey_spectator=1.0,
+            prep_idle_z_layers=(0.0, 0.0, 0.0),
+            single_qubit_rz_error=0.0,
+            readout_flip_prob=0.0,
+            partner_kick_angle=0.0,
+            partner_kick_pauli_prob=0.0,
+            thermal_alpha=1.0,
+            thermal_cz_loss_prob=0.0,
+            thermal_shot_sigma=0.0,
+            seam_pauli_enabled=False,
+            early_loss_kick_enabled=False,
+        )
+
+
+def _sample_cdf(u: float, cdf: Tuple[float, ...]) -> int:
+    for idx, c in enumerate(cdf):
+        if u <= c:
+            return idx
+    return len(cdf) - 1
+
+
+# ---------------------------------------------------------------------------
+# Phase 2 & 3: Low-level PyQrack physical primitives & exact circuit builders
+# ---------------------------------------------------------------------------
+
+
+def _apply_single_pauli(sim: "QrackSimulator", q: int, code: int) -> None:
+    if code == 1:
+        sim.x(q)
+    elif code == 2:
+        sim.y(q)
+    elif code == 3:
+        sim.z(q)
+
+
+def _apply_rz_eighth_turns(sim: "QrackSimulator", q: int, k_pi_over_4: int) -> int:
+    """Apply diag(1, exp(i * k * pi / 4)) on qubit q; return 1 if non-identity gate applied."""
+    k = k_pi_over_4 % 8
+    if k == 0:
+        return 0
+    if k == 1:
+        sim.t(q)
+    elif k == 2:
+        sim.s(q)
+    elif k == 3:
+        sim.s(q)
+        sim.t(q)
+    elif k == 4:
+        sim.z(q)
+    elif k == 5:
+        sim.z(q)
+        sim.t(q)
+    elif k == 6:
+        sim.adjs(q)
+    elif k == 7:
+        sim.adjt(q)
+    return 1
+
+
+def _kill_and_reset_atom(
+    sim: "QrackSimulator",
+    slot: List[int],
+    alive: List[bool],
+    loss_stage: List[int],
+    idx: int,
+    stage: int,
+) -> None:
+    """Exact Stinespring partial trace of a lost atom: measure, discard outcome, reset to |0>."""
+    if not alive[idx]:
+        return
+    q = slot[idx]
+    alive[idx] = False
+    loss_stage[idx] = stage
+    if sim.m(q):
+        sim.x(q)
+
+
+def _apply_partner_kick(
+    sim: "QrackSimulator",
+    q_surv: int,
+    rng: random.Random,
+    noise: SqaleNoiseParams,
+    alpha_eff: float,
+) -> None:
+    """Unblocked single-qubit Rydberg kick on surviving partner when paired atom was lost."""
+    if not noise.early_loss_kick_enabled:
+        return
+    if noise.partner_kick_angle != 0.0:
+        sim.r(Pauli.PauliZ, noise.partner_kick_angle, q_surv)
+    p_kick = min(0.75, noise.partner_kick_pauli_prob * (0.85 + 0.15 * alpha_eff))
+    if p_kick > 0.0 and rng.random() < p_kick:
+        if rng.random() < noise.partner_kick_z_fraction:
+            sim.z(q_surv)
+        else:
+            sim.x(q_surv) if rng.random() < 0.5 else sim.y(q_surv)
+
+
+def _apply_physical_cz(
+    sim: "QrackSimulator",
+    slot_a: List[int],
+    alive_a: List[bool],
+    loss_a: List[int],
+    ia: int,
+    slot_b: List[int],
+    alive_b: List[bool],
+    loss_b: List[int],
+    ib: int,
+    rng: random.Random,
+    noise: SqaleNoiseParams,
+    cz_cdf: Tuple[float, ...],
+    *,
+    stage: int,
+    alpha_eff: float = 1.0,
+    allow_post_loss: bool = False,
+    apply_pauli: bool = True,
+) -> None:
+    aa = alive_a[ia]
+    ab = alive_b[ib]
+    if not aa and not ab:
+        return
+    if aa and not ab:
+        _apply_partner_kick(sim, slot_a[ia], rng, noise, alpha_eff)
+        return
+    if ab and not aa:
+        _apply_partner_kick(sim, slot_b[ib], rng, noise, alpha_eff)
+        return
+
+    qa, qb = slot_a[ia], slot_b[ib]
+    sim.mcz([qa], qb)
+
+    if apply_pauli:
+        p_err = min(0.9375, noise.cz_infidelity * alpha_eff)
+        if p_err > 0.0 and rng.random() < p_err:
+            pa, pb = _TWO_Q_PAULIS[_sample_cdf(rng.random(), cz_cdf)]
+            _apply_single_pauli(sim, qa, pa)
+            _apply_single_pauli(sim, qb, pb)
+
+    if allow_post_loss and noise.thermal_cz_loss_prob > 0.0:
+        p_loss = min(0.5, noise.thermal_cz_loss_prob * alpha_eff)
+        if rng.random() < p_loss:
+            _kill_and_reset_atom(sim, slot_a, alive_a, loss_a, ia, stage)
+        if rng.random() < p_loss:
+            _kill_and_reset_atom(sim, slot_b, alive_b, loss_b, ib, stage)
+
+
+def _apply_prep_layer_hazards(
+    sim: "QrackSimulator",
+    slot: List[int],
+    alive: List[bool],
+    loss_stage: List[int],
+    rng: random.Random,
+    p_loss: float,
+    p_idle_z: float,
+    stage: int,
+) -> None:
+    """Apply global trap-drop idle Z-dephasing and atom-loss hazard at the end of a prep layer."""
+    for j in range(8):
+        if not alive[j]:
+            continue
+        if p_idle_z > 0.0 and rng.random() < p_idle_z:
+            sim.z(slot[j])
+        if p_loss > 0.0 and rng.random() < p_loss:
+            _kill_and_reset_atom(sim, slot, alive, loss_stage, j, stage)
+
+
+def prep_block(
+    sim: "QrackSimulator",
+    slot: List[int],
+    alive: List[bool],
+    loss_stage: List[int],
+    rng: random.Random,
+    noise: SqaleNoiseParams,
+    cz_cdf: Tuple[float, ...],
+    *,
+    ft_ancilla: Optional[int] = None,
+    max_ft_attempts: int = 8,
+) -> int:
+    """Prepare one [[8,3,2]] block in |+++>_L using the exact Fig. 2 2x4 circuit (10 CZs).
+
+    When ``ft_ancilla`` is provided (Phase 7 fault-tolerant prep extension), performs a
+    flagged/postselected ancilla parity verification of Xbar_0 = X0 X1 X2 X3 inside the
+    single-block partition (rejecting and re-preparing on non-zero syndrome, up to
+    ``max_ft_attempts``). Note: Xbar_0 detects the dominant |-++>_L error without disturbing
+    ideal |+++>_L. Returns number of preparation attempts used.
+    """
+    p_layer_loss = noise.prep_layer_loss_prob
+    iz0, iz1, iz2 = noise.prep_idle_z_layers
+
+    attempts = 0
+    while True:
+        attempts += 1
+        for j in range(8):
+            alive[j] = True
+            loss_stage[j] = LOSS_ALIVE
+
+        for j in PREP_INIT_H:
+            sim.h(slot[j])
+
+        # Prep Layer 0 (2 CZs)
+        for ia, ib in PREP_LAYER0_CZ:
+            _apply_physical_cz(
+                sim, slot, alive, loss_stage, ia, slot, alive, loss_stage, ib,
+                rng, noise, cz_cdf, stage=LOSS_PREP_L0, alpha_eff=1.0,
+            )
+        _apply_prep_layer_hazards(sim, slot, alive, loss_stage, rng, p_layer_loss, iz0, LOSS_PREP_L0)
+        for j in PREP_LAYER0_POST_H:
+            if alive[j]:
+                sim.h(slot[j])
+
+        # Prep Layer 1 (4 CZs)
+        for ia, ib in PREP_LAYER1_CZ:
+            _apply_physical_cz(
+                sim, slot, alive, loss_stage, ia, slot, alive, loss_stage, ib,
+                rng, noise, cz_cdf, stage=LOSS_PREP_L1, alpha_eff=1.0,
+            )
+        _apply_prep_layer_hazards(sim, slot, alive, loss_stage, rng, p_layer_loss, iz1, LOSS_PREP_L1)
+        for j in PREP_LAYER1_POST_H:
+            if alive[j]:
+                sim.h(slot[j])
+
+        # Prep Layer 2 (4 CZs)
+        for ia, ib in PREP_LAYER2_CZ:
+            _apply_physical_cz(
+                sim, slot, alive, loss_stage, ia, slot, alive, loss_stage, ib,
+                rng, noise, cz_cdf, stage=LOSS_PREP_L2, alpha_eff=1.0,
+            )
+        _apply_prep_layer_hazards(sim, slot, alive, loss_stage, rng, p_layer_loss, iz2, LOSS_PREP_L2)
+        for j in PREP_LAYER2_POST_H:
+            if alive[j]:
+                sim.h(slot[j])
+
+        if ft_ancilla is None:
+            return attempts
+
+        # Fault-tolerant postselected prep gadget: measure Xbar_0 = X0 X1 X2 X3 via ancilla.
+        # In ideal |+++>_L, Xbar_0 = +1 (ancilla measures 0). A Z error producing |-++>_L flips
+        # ancilla to 1 and triggers re-preparation (also rejecting lost qubits in the check).
+        if all(alive[j] for j in (0, 1, 2, 3)) and attempts < max_ft_attempts:
+            sim.h(ft_ancilla)
+            for j in (0, 1, 2, 3):
+                sim.mcx([ft_ancilla], slot[j])
+                # Model small ancilla-check CZ error (same physical CZ fidelity)
+                if noise.cz_infidelity > 0.0 and rng.random() < noise.cz_infidelity:
+                    pa, pb = _TWO_Q_PAULIS[_sample_cdf(rng.random(), cz_cdf)]
+                    _apply_single_pauli(sim, ft_ancilla, pa)
+                    _apply_single_pauli(sim, slot[j], pb)
+            sim.h(ft_ancilla)
+            flag = sim.m(ft_ancilla)
+            if flag:
+                sim.x(ft_ancilla)
+                # Reset slot qubits to |0> and retry preparation
+                for j in range(8):
+                    if alive[j] and sim.m(slot[j]):
+                        sim.x(slot[j])
+                continue
+        return attempts
+
+
+def apply_mcr_noise(
+    sim: "QrackSimulator",
+    slot: List[int],
+    alive: List[bool],
+    loss_stage: List[int],
+    rng: random.Random,
+    noise: SqaleNoiseParams,
+) -> None:
+    """Apply 3-move mid-circuit reconfiguration loss and continuous Gaussian RZ dephasing."""
+    p_loss = noise.mcr_atom_loss_prob
+    sig_m = noise.sigma_moved
+    sig_s = noise.sigma_spectator
+    for j in range(8):
+        if not alive[j]:
+            continue
+        if p_loss > 0.0 and rng.random() < p_loss:
+            _kill_and_reset_atom(sim, slot, alive, loss_stage, j, LOSS_MCR)
+            continue
+        sigma = sig_m if j in MCR_MOVED_INDICES else sig_s
+        if sigma > 0.0:
+            sim.r(Pauli.PauliZ, rng.gauss(0.0, sigma), slot[j])
+
+
+def compile_intrablock_phases(
+    z_qubits: Sequence[int] = (),
+    cz_pairs: Sequence[Tuple[int, int]] = (),
+    has_ccz: bool = False,
+) -> Tuple[int, ...]:
+    """Compile logical Z, CZ, CCZ on one [[8,3,2]] block into net physical RZ(k * pi/4) mod 8."""
+    phases = [0] * 8
+    for q in z_qubits:
+        for j, d in enumerate(LOGICAL_Z_PHASES[q]):
+            phases[j] += d
+    for a, b in cz_pairs:
+        key = (min(a, b), max(a, b))
+        for j, d in enumerate(LOGICAL_CZ_PHASES[key]):
+            phases[j] += d
+    if has_ccz:
+        for j, d in enumerate(LOGICAL_CCZ_PHASES):
+            phases[j] += d
+    return tuple(p % 8 for p in phases)
+
+
+def apply_compiled_phases(
+    sim: "QrackSimulator",
+    slot: List[int],
+    alive: List[bool],
+    phases_eighth_turns: Sequence[int],
+    rng: random.Random,
+    noise: SqaleNoiseParams,
+) -> None:
+    """Apply compiled transversal single-qubit RZ gates with calibrated single-qubit error."""
+    p_rz = noise.single_qubit_rz_error
+    for j in range(8):
+        if not alive[j]:
+            continue
+        applied = _apply_rz_eighth_turns(sim, slot[j], phases_eighth_turns[j])
+        if applied and p_rz > 0.0 and rng.random() < p_rz:
+            sim.z(slot[j])
+
+
+def measure_and_reset_slot(
+    sim: "QrackSimulator",
+    slot: List[int],
+    alive: List[bool],
+    rng: random.Random,
+    noise: SqaleNoiseParams,
+    out_record: np.ndarray,
+    offset: int,
+) -> None:
+    """Measure surviving atoms in the X-basis (H + m), emit ERASED for lost atoms, reset to |0>."""
+    p_ro = noise.readout_flip_prob
+    for j in range(8):
+        q = slot[j]
+        if alive[j]:
+            if p_ro > 0.0 and rng.random() < p_ro:
+                sim.z(q)
+            sim.h(q)
+            bit = int(sim.m(q))
+            if bit:
+                sim.x(q)
+            out_record[offset + j] = bit
+        else:
+            # Already collapsed & reset to |0> when lost.
+            out_record[offset + j] = ERASED
+
+
+# Precomputed phase vectors for HGS and Mortgage-Pooling QUBO blocks
+_HGS_PHASE_END = compile_intrablock_phases(cz_pairs=((0, 1), (0, 2)))
+_HGS_PHASE_CCZ = compile_intrablock_phases(has_ccz=True)
+_HGS_PHASE_ID = (0,) * 8
+
+_MP_BLOCK_PHASES: Tuple[Tuple[int, ...], ...] = tuple(
+    compile_intrablock_phases(z_qubits=zs, cz_pairs=czs, has_ccz=ccz)
+    for zs, czs, ccz in MP_COMPILED_BLOCKS
+)
+
+
+def hgs_block_phases(block_idx: int) -> Tuple[int, ...]:
+    """Return net physical RZ(k * pi/4) phases for block b in the generalized B-block HGS chain."""
+    if block_idx in (0, 1):
+        return _HGS_PHASE_END
+    if block_idx % 2 == 0:
+        return _HGS_PHASE_CCZ
+    return _HGS_PHASE_ID
+
+
+def _sample_shot_thermal_alpha(rng: random.Random, noise: SqaleNoiseParams) -> float:
+    """Return effective post-MCR thermal CZ multiplier for this shot."""
+    base = max(0.0, float(noise.thermal_alpha))
+    if noise.thermal_shot_sigma <= 0.0:
+        return base
+    # Mean-1 log-normal fluctuation (preserves average CZ infidelity while inducing shot correlations)
+    sig = float(noise.thermal_shot_sigma)
+    factor = math.exp(rng.gauss(-0.5 * sig * sig, sig))
+    return max(0.1, base * factor)
+
+
+def run_hgs_shot(
+    sim: "QrackSimulator",
+    n_blocks: int,
+    rng: random.Random,
+    noise: SqaleNoiseParams,
+    cz_cdf: Tuple[float, ...],
+    out_record: np.ndarray,
+    out_loss_stage: np.ndarray,
+    *,
+    ft_ancilla: Optional[int] = None,
+) -> None:
+    """Execute one exact 8*n_blocks-physical-qubit HGS shot on a 16-qubit sliding window."""
+    if n_blocks < 2:
+        raise ValueError("HGS sliding window requires n_blocks >= 2")
+    slot_a = list(range(8))
+    slot_b = list(range(8, 16))
+    alive_a = [True] * 8
+    alive_b = [True] * 8
+    loss_a = [LOSS_ALIVE] * 8
+    loss_b = [LOSS_ALIVE] * 8
+
+    alpha_eff = _sample_shot_thermal_alpha(rng, noise)
+
+    # 1. Initialize Slot A as Block 0
+    prep_block(sim, slot_a, alive_a, loss_a, rng, noise, cz_cdf, ft_ancilla=ft_ancilla)
+    apply_mcr_noise(sim, slot_a, alive_a, loss_a, rng, noise)
+
+    # 2. Slide across seams k = 0 .. n_blocks - 2
+    for k in range(n_blocks - 1):
+        # 2a. Initialize Slot B (already pure |0>^8 after previous measure-and-reset)
+        prep_block(sim, slot_b, alive_b, loss_b, rng, noise, cz_cdf, ft_ancilla=ft_ancilla)
+        apply_mcr_noise(sim, slot_b, alive_b, loss_b, rng, noise)
+
+        # 2b. Apply 4-CZ interblock double-CZ primitive across seam (k, k+1)
+        for j in DOUBLE_CZ_HGS_SEAM:
+            if noise.seam_pauli_enabled:
+                _apply_physical_cz(
+                    sim, slot_a, alive_a, loss_a, j, slot_b, alive_b, loss_b, j,
+                    rng, noise, cz_cdf, stage=LOSS_INTERBLOCK,
+                    alpha_eff=alpha_eff, allow_post_loss=True, apply_pauli=True,
+                )
+            else:
+                # Deconvolution mode: keep ideal entanglement & loss, replace correlated 2q Pauli
+                # with independent per-qubit Z/depolarizing flips of matching marginal rate.
+                _apply_physical_cz(
+                    sim, slot_a, alive_a, loss_a, j, slot_b, alive_b, loss_b, j,
+                    rng, noise, cz_cdf, stage=LOSS_INTERBLOCK,
+                    alpha_eff=alpha_eff, allow_post_loss=True, apply_pauli=False,
+                )
+                p_marg = min(0.5, 0.5 * noise.cz_infidelity * alpha_eff)
+                if p_marg > 0.0:
+                    if alive_a[j] and rng.random() < p_marg:
+                        _apply_single_pauli(sim, slot_a[j], rng.choice((1, 2, 3)))
+                    if alive_b[j] and rng.random() < p_marg:
+                        _apply_single_pauli(sim, slot_b[j], rng.choice((1, 2, 3)))
+
+        # 2c. Apply Block k intrablock logical gates on Slot A
+        apply_compiled_phases(sim, slot_a, alive_a, hgs_block_phases(k), rng, noise)
+
+        # 2d. Measure Slot A in X-basis and reset to |0>^8
+        off = 8 * k
+        measure_and_reset_slot(sim, slot_a, alive_a, rng, noise, out_record, off)
+        out_loss_stage[off:off + 8] = loss_a
+
+        # 2e. Swap logical pointers
+        slot_a, slot_b = slot_b, slot_a
+        alive_a, alive_b = alive_b, alive_a
+        loss_a, loss_b = loss_b, loss_a
+
+    # 3. Apply final Block (n_blocks - 1) intrablock gates and measure/reset
+    k_last = n_blocks - 1
+    apply_compiled_phases(sim, slot_a, alive_a, hgs_block_phases(k_last), rng, noise)
+    off_last = 8 * k_last
+    measure_and_reset_slot(sim, slot_a, alive_a, rng, noise, out_record, off_last)
+    out_loss_stage[off_last:off_last + 8] = loss_a
+
+
+def run_separable_shot(
+    sim: "QrackSimulator",
+    n_blocks: int,
+    block_phases: Sequence[Tuple[int, ...]],
+    rng: random.Random,
+    noise: SqaleNoiseParams,
+    cz_cdf: Tuple[float, ...],
+    out_record: np.ndarray,
+    out_loss_stage: np.ndarray,
+    *,
+    ft_ancilla: Optional[int] = None,
+) -> None:
+    """Execute one 8-qubit separable shot (State-Prep control or Mortgage-Pooling QUBO)."""
+    slot = list(range(8))
+    alive = [True] * 8
+    loss_stage = [LOSS_ALIVE] * 8
+    for b in range(n_blocks):
+        prep_block(sim, slot, alive, loss_stage, rng, noise, cz_cdf, ft_ancilla=ft_ancilla)
+        if any(block_phases[b]):
+            apply_compiled_phases(sim, slot, alive, block_phases[b], rng, noise)
+        off = 8 * b
+        measure_and_reset_slot(sim, slot, alive, rng, noise, out_record, off)
+        out_loss_stage[off:off + 8] = loss_stage
+
+
+# ---------------------------------------------------------------------------
+# Multi-process parallel shot execution
+# ---------------------------------------------------------------------------
+
+
+def _worker_simulate_chunk(
+    args: Tuple[str, int, int, int, Dict[str, Any], bool, bool, Optional[int], bool]
+) -> Tuple[np.ndarray, np.ndarray, float]:
+    mode, n_shots, n_blocks, seed, noise_dict, is_gpu, is_stab, device_id, ft_prep = args
+    noise = SqaleNoiseParams(**noise_dict)
+    cz_cdf = noise.cz_pauli_cdf()
+    rng = random.Random(seed)
+
+    if mode == "hgs":
+        n_q = 17 if ft_prep else 16
+        ft_anc = 16 if ft_prep else None
+    else:
+        n_q = 9 if ft_prep else 8
+        ft_anc = 8 if ft_prep else None
+
+    sim = make_simulator(
+        n_q,
+        is_gpu=is_gpu,
+        is_stabilizer_hybrid=is_stab,
+        is_schmidt_decompose=True,
+        device_id=device_id,
+    )
+
+    records = np.empty((n_shots, 8 * n_blocks), dtype=np.uint8)
+    loss_stages = np.full((n_shots, 8 * n_blocks), LOSS_ALIVE, dtype=np.int8)
+
+    t0 = time.perf_counter()
+    if mode == "hgs":
+        for i in range(n_shots):
+            run_hgs_shot(sim, n_blocks, rng, noise, cz_cdf, records[i], loss_stages[i], ft_ancilla=ft_anc)
+    elif mode == "stateprep":
+        zero_phases = ((0,) * 8,) * n_blocks
+        for i in range(n_shots):
+            run_separable_shot(
+                sim, n_blocks, zero_phases, rng, noise, cz_cdf, records[i], loss_stages[i], ft_ancilla=ft_anc
+            )
+    elif mode == "qubo":
+        if n_blocks != 10:
+            raise ValueError("Mortgage-Pooling QUBO requires n_blocks=10")
+        for i in range(n_shots):
+            run_separable_shot(
+                sim, 10, _MP_BLOCK_PHASES, rng, noise, cz_cdf, records[i], loss_stages[i], ft_ancilla=ft_anc
+            )
+    else:
+        raise ValueError(f"Unknown simulation mode: {mode}")
+    dt = time.perf_counter() - t0
+    return records, loss_stages, dt
+
+
+def simulate_batch(
+    mode: str,
+    n_shots: int,
+    *,
+    n_blocks: int = 10,
+    noise: Optional[SqaleNoiseParams] = None,
+    seed: int = 20261218,
+    workers: int = 1,
+    is_gpu: bool = False,
+    gpus: Optional[Sequence[int]] = None,
+    is_stabilizer_hybrid: bool = False,
+    ft_prep: bool = False,
+) -> Tuple[np.ndarray, np.ndarray, float]:
+    """Run ``n_shots`` Monte Carlo trajectories across CPU cores or OpenCL GPUs."""
+    params = SqaleNoiseParams() if noise is None else noise
+    noise_dict = params.to_dict()
+    n_workers = max(1, min(int(workers), int(n_shots)))
+
+    if n_workers == 1:
+        dev = gpus[0] if (is_gpu and gpus) else None
+        return _worker_simulate_chunk(
+            (mode, n_shots, n_blocks, seed, noise_dict, is_gpu, is_stabilizer_hybrid, dev, ft_prep)
+        )
+
+    base, rem = divmod(n_shots, n_workers)
+    tasks = []
+    for w in range(n_workers):
+        chunk = base + (1 if w < rem else 0)
+        dev = gpus[w % len(gpus)] if (is_gpu and gpus) else None
+        tasks.append(
+            (mode, chunk, n_blocks, seed + 100003 * w, noise_dict, is_gpu, is_stabilizer_hybrid, dev, ft_prep)
+        )
+
+    t0 = time.perf_counter()
+    ctx = mp.get_context("spawn")
+    with concurrent.futures.ProcessPoolExecutor(max_workers=n_workers, mp_context=ctx) as ex:
+        results = list(ex.map(_worker_simulate_chunk, tasks))
+    wall = time.perf_counter() - t0
+    records = np.concatenate([r[0] for r in results], axis=0)
+    loss_stages = np.concatenate([r[1] for r in results], axis=0)
+    return records, loss_stages, wall
+
+
+# ---------------------------------------------------------------------------
+# Phase 5: Classical Decoding, Postselection & Statistical Diagnostics
+# ---------------------------------------------------------------------------
+
+
+def save_dataset_npz(
+    path: Path,
+    records: np.ndarray,
+    loss_stages: np.ndarray,
+    metadata: Dict[str, Any],
+) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    np.savez_compressed(
+        path,
+        records=records.astype(np.uint8, copy=False),
+        loss_stages=loss_stages.astype(np.int8, copy=False),
+        metadata=np.array([json.dumps(metadata)], dtype=object),
+    )
+
+
+def load_dataset_npz(path: Path) -> Tuple[np.ndarray, np.ndarray, Dict[str, Any]]:
+    data = np.load(path, allow_pickle=True)
+    meta = json.loads(str(data["metadata"][0]))
+    return data["records"], data["loss_stages"], meta
+
+
+def decode_832_dataset(
+    records: np.ndarray,
+    max_recovered_blocks: int = 0,
+    *,
+    apply_mp_xors: bool = False,
+) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Vectorized [[8,3,2]] decoder with single-erasure recovery up to ``max_recovered_blocks``.
+
+    Returns:
+      * ``accepted_mask``: bool[N]
+      * ``logical_bits``: uint8[N_acc, 3*B]
+      * ``n_recovered_per_shot``: uint8[N_acc] (count of 1-erasure reconstructed blocks)
+    """
+    n_shots, n_phys = records.shape
+    if n_phys % 8 != 0:
+        raise ValueError(f"Expected multiple of 8 physical qubits, got {n_phys}")
+    n_blocks = n_phys // 8
+    blk = records.reshape(n_shots, n_blocks, 8)
+    erased = blk == ERASED
+    n_erased = erased.sum(axis=2)  # [N, B]
+    clean = np.where(erased, 0, blk).astype(np.uint8)
+    parity = clean.sum(axis=2) & 1  # [N, B]
+
+    # Intact blocks must have even parity; 1-erasure blocks reconstruct uniquely; >=2 reject
+    intact_ok = (n_erased == 0) & (parity == 0)
+    one_erased = n_erased == 1
+    block_ok = intact_ok | one_erased
+    n_rec_total = one_erased.sum(axis=1)
+    accepted = block_ok.all(axis=1) & (n_rec_total <= max_recovered_blocks)
+
+    if not np.any(accepted):
+        return accepted, np.empty((0, 3 * n_blocks), dtype=np.uint8), np.empty((0,), dtype=np.uint8)
+
+    acc_clean = clean[accepted].copy()
+    acc_erased = erased[accepted]
+    acc_one = one_erased[accepted]
+    acc_par = parity[accepted]
+    # For single-erasure blocks, y_s = xor_{j != s} y_j = parity of remaining bits (erased was set to 0)
+    fill_mask = acc_erased & acc_one[:, :, None]
+    acc_clean[fill_mask] = np.broadcast_to(acc_par[:, :, None], acc_clean.shape)[fill_mask]
+
+    # Decode logical Xbar_0=(0,1,2,3), Xbar_1=(0,1,4,5), Xbar_2=(0,2,4,6)
+    x0 = (acc_clean[:, :, 0] ^ acc_clean[:, :, 1] ^ acc_clean[:, :, 2] ^ acc_clean[:, :, 3])
+    x1 = (acc_clean[:, :, 0] ^ acc_clean[:, :, 1] ^ acc_clean[:, :, 4] ^ acc_clean[:, :, 5])
+    x2 = (acc_clean[:, :, 0] ^ acc_clean[:, :, 2] ^ acc_clean[:, :, 4] ^ acc_clean[:, :, 6])
+    logical = np.stack([x0, x1, x2], axis=2).reshape(-1, 3 * n_blocks).astype(np.uint8)
+
+    if apply_mp_xors and n_blocks == 10:
+        # Exact Eqs. (27)-(29) from Cole et al.: computed from raw decoded bits
+        b1 = logical[:, 1].copy()
+        b3 = logical[:, 3].copy()
+        b5 = logical[:, 5].copy()
+        b26 = logical[:, 26].copy()
+        b28 = logical[:, 28].copy()
+        logical[:, 1] = b1 ^ b5
+        logical[:, 5] = b5 ^ b3
+        logical[:, 26] = b26 ^ b28
+
+    return accepted, logical, n_rec_total[accepted].astype(np.uint8)
+
+
+def tesseract_decode_block(trits16: Sequence[int], policy: str) -> Optional[Tuple[int, ...]]:
+    """Decode one 16-trit [[16,6,4]] tesseract block under policy in TESSERACT_POLICIES."""
+    if policy not in TESSERACT_POLICIES:
+        raise ValueError(f"Unknown tesseract policy: {policy}")
+    lost = [i for i, v in enumerate(trits16) if v == ERASED]
+    w_l = len(lost)
+    vals = [0 if v == ERASED else int(v) for v in trits16]
+    syn = 0
+    for i, v in enumerate(vals):
+        if v:
+            syn ^= TESSERACT_COL_SYNDROMES[i]
+
+    if policy == "L0Z0":
+        return tuple(vals) if (w_l == 0 and syn == 0) else None
+
+    if policy == "L0Z1":
+        if w_l != 0:
+            return None
+        if syn == 0:
+            return tuple(vals)
+        col = TESSERACT_SYN_TO_COL.get(syn)
+        if col is None:
+            return None
+        vals[col] ^= 1
+        return tuple(vals)
+
+    if policy in ("L3Z0", "L3Z0+L1Z1"):
+        if w_l > 3:
+            return None
+        # Loss-only step: unique erasure assignment giving trivial 5-bit syndrome (cubic-cell check)
+        sols = []
+        for mask in range(1 << w_l):
+            s = syn
+            for k, site in enumerate(lost):
+                if (mask >> k) & 1:
+                    s ^= TESSERACT_COL_SYNDROMES[site]
+            if s == 0:
+                sols.append(mask)
+        if len(sols) == 1:
+            mask = sols[0]
+            for k, site in enumerate(lost):
+                vals[site] = (mask >> k) & 1
+            return tuple(vals)
+        if policy == "L3Z0":
+            return None
+
+        # Mixed step: w_L <= 1 combined with 1 physical Z error on a surviving atom
+        if w_l <= 1:
+            z_sols = []
+            for mask in range(1 << w_l):
+                s = syn
+                for k, site in enumerate(lost):
+                    if (mask >> k) & 1:
+                        s ^= TESSERACT_COL_SYNDROMES[site]
+                col = TESSERACT_SYN_TO_COL.get(s)
+                if col is not None and col not in lost:
+                    z_sols.append((mask, col))
+            if len(z_sols) == 1:
+                mask, col = z_sols[0]
+                for k, site in enumerate(lost):
+                    vals[site] = (mask >> k) & 1
+                vals[col] ^= 1
+                return tuple(vals)
+        return None
+    return None
+
+
+def decode_tesseract_dataset(records: np.ndarray) -> Dict[str, Any]:
+    """Re-analyze 80-trit state-prep dataset as five [[16,6,4]] tesseract blocks."""
+    n_shots, n_phys = records.shape
+    if n_phys % 16 != 0:
+        raise ValueError(f"Expected multiple of 16 physical qubits, got {n_phys}")
+    n_pairs = n_phys // 16
+    n_even_checks = 3 * n_pairs
+    results: Dict[str, Any] = {}
+    strict_kx = 0
+    pair0_mixed_counts = Counter()
+
+    for pol in TESSERACT_POLICIES:
+        n_acc = 0
+        k_x = 0
+        for s in range(n_shots):
+            row = records[s]
+            ok = True
+            on_target = True
+            for p_idx in range(n_pairs):
+                rec = tesseract_decode_block(row[16 * p_idx:16 * (p_idx + 1)], pol)
+                if rec is None:
+                    ok = False
+                    break
+                # Compute 6 logical X outcomes via L_X
+                lx = [sum(int(TESSERACT_LX[j, c]) * rec[c] for c in range(16)) & 1 for j in range(6)]
+                if p_idx == 0 and pol == "L3Z0+L1Z1":
+                    pair0_mixed_counts[tuple(lx)] += 1
+                if lx[0] != 0 or lx[2] != 0 or lx[4] != 0:
+                    on_target = False
+            if ok:
+                n_acc += 1
+                if on_target:
+                    k_x += 1
+        q_x = (k_x / n_acc) if n_acc > 0 else 0.0
+        if pol == "L0Z0":
+            strict_kx = k_x
+        results[pol] = {
+            "N_acc": n_acc,
+            "acceptance_rate": n_acc / n_shots if n_shots else 0.0,
+            "K_X": k_x,
+            "Q_X": q_x,
+            "per_logical_agreement": (q_x ** (1.0 / n_even_checks)) if q_x > 0 else 0.0,
+            "K_X_gain_vs_strict": (k_x / strict_kx) if strict_kx > 0 else None,
+        }
+
+    # Format 64-outcome pair (0,1) distribution under Mixed Recovery
+    tot_p0 = sum(pair0_mixed_counts.values())
+    pair0_hist = [0.0] * 64
+    if tot_p0 > 0:
+        for (l0, l1, l2, l3, l4, l5), cnt in pair0_mixed_counts.items():
+            even_idx = (l0 << 2) | (l2 << 1) | l4
+            odd_idx = (l1 << 2) | (l3 << 1) | l5
+            pair0_hist[(even_idx << 3) | odd_idx] = cnt / tot_p0
+
+    return {
+        "n_raw": n_shots,
+        "n_pairs": n_pairs,
+        "policies": results,
+        "pair0_mixed_6lq_hist": pair0_hist,
+    }
+
+
+# ---------------------------------------------------------------------------
+# Exact O(B) HGS transfer matrix, 6LQ marginals, and Robbins anytime-valid CIs
+# ---------------------------------------------------------------------------
+
+
+@functools.lru_cache(maxsize=64)
+def _hgs_block_matrices(block_idx: int) -> Tuple[Tuple[Tuple[int, ...], ...], ...]:
+    """4-state (a0, a1^a2) exact integer transfer matrices M[xb][prev_s][curr_s] for HGS."""
+    bm = []
+    for xb in range(8):
+        x0, x1, x2 = (xb >> 2) & 1, (xb >> 1) & 1, xb & 1
+        mat = []
+        for ps in range(4):
+            pa0, pa12 = (ps >> 1) & 1, ps & 1
+            row = [0, 0, 0, 0]
+            for z in range(8):
+                z0, z1, z2 = (z >> 2) & 1, (z >> 1) & 1, z & 1
+                cs = (z0 << 1) | (z1 ^ z2)
+                if block_idx in (0, 1):
+                    intra = z0 & (z1 ^ z2)
+                elif block_idx % 2 == 0:
+                    intra = z0 & z1 & z2
+                else:
+                    intra = 0
+                ph = intra ^ (x0 & z0) ^ (x1 & z1) ^ (x2 & z2)
+                if block_idx > 0:
+                    ph ^= (pa0 & (z1 ^ z2)) ^ (pa12 & z0)
+                row[cs] += -1 if ph else 1
+            mat.append(tuple(row))
+        bm.append(tuple(mat))
+    return tuple(bm)
+
+
+def hgs_exact_in_support(logical_bits_3b: Sequence[int]) -> bool:
+    """Exact O(B) membership test in the uniform support |S(B)| = 2^{2B-2} of the HGS circuit."""
+    n_blocks = len(logical_bits_3b) // 3
+    x0 = (int(logical_bits_3b[0]) << 2) | (int(logical_bits_3b[1]) << 1) | int(logical_bits_3b[2])
+    v = list(_hgs_block_matrices(0)[x0][0])
+    for b in range(1, n_blocks):
+        xb = (
+            (int(logical_bits_3b[3 * b]) << 2)
+            | (int(logical_bits_3b[3 * b + 1]) << 1)
+            | int(logical_bits_3b[3 * b + 2])
+        )
+        m = _hgs_block_matrices(b)[xb]
+        v = [
+            v[0] * m[0][c] + v[1] * m[1][c] + v[2] * m[2][c] + v[3] * m[3][c]
+            for c in range(4)
+        ]
+        if not any(v):
+            return False
+    return (v[0] + v[1] + v[2] + v[3]) != 0
+
+
+def hgs_support_log2_size(n_blocks: int) -> int:
+    return 2 * n_blocks - 2
+
+
+def hgs_pair_ideal_marginals(n_blocks: int = 10) -> List[List[float]]:
+    """Exact 64-outcome 6LQ ideal marginals for disjoint pairs (0,1), (2,3), ..., (B-2,B-1)."""
+    def mat_sq_fixed(b: int, xb: int) -> np.ndarray:
+        m = np.array(_hgs_block_matrices(b)[xb], dtype=np.float64)
+        t = np.zeros((16, 16), dtype=np.float64)
+        for p1 in range(4):
+            for p2 in range(4):
+                r = p1 * 4 + p2
+                t[r] = np.outer(m[p1], m[p2]).reshape(16) / 64.0
+        return t
+
+    def mat_sq_sum(b: int) -> np.ndarray:
+        return sum(mat_sq_fixed(b, xb) for xb in range(8))
+
+    sums = [mat_sq_sum(b) for b in range(n_blocks)]
+    marginals: List[List[float]] = []
+    for p_idx in range(n_blocks // 2):
+        b_l, b_r = 2 * p_idx, 2 * p_idx + 1
+        v_l = np.zeros(16, dtype=np.float64)
+        v_l[0] = 1.0
+        for b in range(b_l):
+            v_l = v_l @ sums[b]
+        v_r = np.ones(16, dtype=np.float64)
+        for b in range(n_blocks - 1, b_r, -1):
+            v_r = sums[b] @ v_r
+        probs = np.zeros(64, dtype=np.float64)
+        for x_l in range(8):
+            v1 = v_l @ mat_sq_fixed(b_l, x_l)
+            for x_r in range(8):
+                v2 = v1 @ mat_sq_fixed(b_r, x_r)
+                probs[(x_l << 3) | x_r] = float(v2 @ v_r)
+        marginals.append(probs.tolist())
+    return marginals
+
+
+def _robbins_log_score(n: int, k: int, p: float) -> float:
+    if p <= 0.0:
+        return 0.0 if k == 0 else -1e9
+    if p >= 1.0:
+        return 0.0 if k == n else -1e9
+    return (
+        math.log(n + 1)
+        + math.lgamma(n + 1)
+        - math.lgamma(k + 1)
+        - math.lgamma(n - k + 1)
+        + k * math.log(p)
+        + (n - k) * math.log(1.0 - p)
+    )
+
+
+def robbins_ci(n: int, k: int, alpha: float = 0.05) -> Tuple[float, float]:
+    """Anytime-valid Robbins confidence interval (Appendix H): R(n,k;p) > alpha."""
+    if n <= 0:
+        return (0.0, 1.0)
+    thr = math.log(alpha)
+    p_hat = k / n
+    if k == 0:
+        lo = 0.0
+    else:
+        a, b = 0.0, p_hat
+        for _ in range(80):
+            m = 0.5 * (a + b)
+            if _robbins_log_score(n, k, m) > thr:
+                b = m
+            else:
+                a = m
+        lo = b
+    if k == n:
+        hi = 1.0
+    else:
+        a, b = p_hat, 1.0
+        for _ in range(80):
+            m = 0.5 * (a + b)
+            if _robbins_log_score(n, k, m) > thr:
+                a = m
+            else:
+                b = m
+        hi = a
+    return (lo, hi)
+
+
+def clopper_pearson_ci(n: int, k: int, alpha: float = 0.05) -> Tuple[float, float]:
+    """Exact Clopper-Pearson binomial CI for comparison with Appendix H footnote."""
+    if n <= 0:
+        return (0.0, 1.0)
+    try:
+        from scipy.stats import beta as beta_dist
+
+        lo = 0.0 if k == 0 else float(beta_dist.ppf(alpha / 2.0, k, n - k + 1))
+        hi = 1.0 if k == n else float(beta_dist.ppf(1.0 - alpha / 2.0, k + 1, n - k))
+        return (lo, hi)
+    except Exception:  # noqa: BLE001
+        return robbins_ci(n, k, alpha=alpha)
+
+
+def nlxeb_uniform(n_acc: int, n_hits: int, n_logical: int, log2_support: int) -> Dict[str, Any]:
+    """Compute NL-XEB and Robbins/Clopper-Pearson 95% CIs for uniform-support distributions."""
+    p_unif = 2.0 ** (log2_support - n_logical)
+    denom = 1.0 - p_unif
+
+    def to_xeb(q: float) -> float:
+        return (q - p_unif) / denom
+
+    if n_acc == 0:
+        return {
+            "accepted": 0,
+            "supported": 0,
+            "nlxeb": 0.0,
+            "robbins_95": [0.0, 1.0],
+            "clopper_pearson_95": [0.0, 1.0],
+        }
+    q_hat = n_hits / n_acc
+    r_lo, r_hi = robbins_ci(n_acc, n_hits)
+    cp_lo, cp_hi = clopper_pearson_ci(n_acc, n_hits)
+    return {
+        "accepted": int(n_acc),
+        "supported": int(n_hits),
+        "support_fraction": q_hat,
+        "nlxeb": to_xeb(q_hat),
+        "robbins_95": [to_xeb(r_lo), to_xeb(r_hi)],
+        "clopper_pearson_95": [to_xeb(cp_lo), to_xeb(cp_hi)],
+    }
+
+
+def analyze_stabilizer_correlations(
+    records: np.ndarray,
+    *,
+    n_bootstrap: int = 400,
+    seed: int = 1234,
+) -> Dict[str, Any]:
+    """Analyze Fig. 4d parity-failure correlations conditioned on all atoms surviving."""
+    n_shots, n_phys = records.shape
+    n_blocks = n_phys // 8
+    blk = records.reshape(n_shots, n_blocks, 8)
+    all_alive = (blk != ERASED).all(axis=(1, 2))
+    n_alive = int(all_alive.sum())
+
+    # Single-block parity pass conditioned on that block's 8 atoms surviving
+    blk_alive = (blk != ERASED).all(axis=2)
+    clean = np.where(blk == ERASED, 0, blk).astype(np.uint8)
+    blk_fail = (clean.sum(axis=2) & 1).astype(np.float64)
+    per_block_pass_cond_blk = [
+        float(1.0 - blk_fail[blk_alive[:, b], b].mean()) if blk_alive[:, b].any() else 0.0
+        for b in range(n_blocks)
+    ]
+
+    if n_alive < 5:
+        return {
+            "n_all_alive": n_alive,
+            "all_alive_fraction": n_alive / n_shots if n_shots else 0.0,
+            "single_block_pass_cond_block": float(np.mean(per_block_pass_cond_blk)),
+            "single_block_pass_all80": 0.0,
+            "joint_pass_all80": 0.0,
+            "indep_joint_product": 0.0,
+            "corr_matrix": np.eye(n_blocks).tolist(),
+            "mean_corr_by_sep": {},
+        }
+
+    fails = blk_fail[all_alive]  # [n_alive, B], 1=fail, 0=pass
+    pass_rates = 1.0 - fails.mean(axis=0)
+    joint_pass = float((fails.sum(axis=1) == 0).mean())
+    indep_prod = float(np.prod(pass_rates))
+
+    std = fails.std(axis=0)
+    if np.all(std > 1e-12):
+        corr = np.corrcoef(fails, rowvar=False)
+    else:
+        corr = np.eye(n_blocks)
+        for i in range(n_blocks):
+            for j in range(n_blocks):
+                if i != j and std[i] > 1e-12 and std[j] > 1e-12:
+                    corr[i, j] = np.corrcoef(fails[:, i], fails[:, j])[0, 1]
+
+    rng = np.random.default_rng(seed)
+    sep_stats: Dict[str, Dict[str, Any]] = {}
+    for sep in range(1, n_blocks):
+        pairs = [(i, i + sep) for i in range(n_blocks - sep)]
+        vals = [float(corr[i, j]) for i, j in pairs]
+        mean_val = float(np.mean(vals))
+        boot_means = []
+        if n_bootstrap > 0 and n_alive >= 20:
+            for _ in range(n_bootstrap):
+                idx = rng.integers(0, n_alive, size=n_alive)
+                fb = fails[idx]
+                sb = fb.std(axis=0)
+                if np.any(sb <= 1e-12):
+                    continue
+                cb = np.corrcoef(fb, rowvar=False)
+                boot_means.append(float(np.mean([cb[i, j] for i, j in pairs])))
+        if boot_means:
+            ci_lo = float(np.percentile(boot_means, 2.5))
+            ci_hi = float(np.percentile(boot_means, 97.5))
+        else:
+            ci_lo, ci_hi = mean_val, mean_val
+        sep_stats[str(sep)] = {"mean": mean_val, "ci_95": [ci_lo, ci_hi]}
+
+    return {
+        "n_all_alive": n_alive,
+        "all_alive_fraction": n_alive / n_shots if n_shots else 0.0,
+        "single_block_pass_cond_block": float(np.mean(per_block_pass_cond_blk)),
+        "single_block_pass_all80": float(np.mean(pass_rates)),
+        "per_block_pass_all80": [float(x) for x in pass_rates],
+        "joint_pass_all80": joint_pass,
+        "indep_joint_product": indep_prod,
+        "joint_to_indep_ratio": (joint_pass / indep_prod) if indep_prod > 0 else None,
+        "corr_matrix": corr.tolist(),
+        "mean_corr_by_sep": sep_stats,
+    }
+
+
+def analyze_hgs_dataset(records: np.ndarray, *, n_bootstrap: int = 300) -> Dict[str, Any]:
+    """Complete Phase 5 analysis for an HGS dataset (r=0..B sweep, 6LQ marginals, correlations)."""
+    n_shots, n_phys = records.shape
+    n_blocks = n_phys // 8
+    n_logical = 3 * n_blocks
+    log2_s = hgs_support_log2_size(n_blocks)
+
+    # Decode once under max recovery r=B, then slice by n_recovered_per_shot <= r!
+    _, logical_all, n_rec_all = decode_832_dataset(records, max_recovered_blocks=n_blocks)
+    in_supp = np.array([hgs_exact_in_support(logical_all[i]) for i in range(len(logical_all))], dtype=bool)
+
+    sweep: List[Dict[str, Any]] = []
+    for r in range(n_blocks + 1):
+        mask_r = n_rec_all <= r
+        n_acc = int(mask_r.sum())
+        n_hits = int(in_supp[mask_r].sum())
+        entry = nlxeb_uniform(n_acc, n_hits, n_logical, log2_s)
+        entry["max_recovered_blocks"] = r
+        entry["yield"] = n_acc / n_shots if n_shots else 0.0
+        sweep.append(entry)
+
+    strict_hits = sweep[0]["supported"]
+    rec_hits = sweep[n_blocks]["supported"]
+    support_gain = (rec_hits / strict_hits) if strict_hits > 0 else None
+
+    # 6-logical-qubit marginals (local postselection per disjoint pair)
+    ideal_marginals = hgs_pair_ideal_marginals(n_blocks)
+    blk = records.reshape(n_shots, n_blocks, 8)
+    pair_metrics: List[Dict[str, Any]] = []
+    strict_xebs = []
+    rec_xebs = []
+    for p_idx in range(n_blocks // 2):
+        b_l, b_r = 2 * p_idx, 2 * p_idx + 1
+        pair_rec = blk[:, [b_l, b_r], :].reshape(n_shots, 16)
+        p_ideal = np.array(ideal_marginals[p_idx], dtype=np.float64)
+        sum_p2 = float(np.sum(p_ideal ** 2))
+        denom = sum_p2 - (1.0 / 64.0)
+
+        p_entry: Dict[str, Any] = {"pair": [b_l + 1, b_r + 1], "ideal": p_ideal.tolist()}
+        for label, max_r in (("strict", 0), ("recovered", 2)):
+            _, log6, _ = decode_832_dataset(pair_rec, max_recovered_blocks=max_r)
+            hist = np.zeros(64, dtype=np.float64)
+            if len(log6) > 0:
+                idx6 = (
+                    (log6[:, 0].astype(np.int64) << 5)
+                    | (log6[:, 1].astype(np.int64) << 4)
+                    | (log6[:, 2].astype(np.int64) << 3)
+                    | (log6[:, 3].astype(np.int64) << 2)
+                    | (log6[:, 4].astype(np.int64) << 1)
+                    | log6[:, 5].astype(np.int64)
+                )
+                hist = np.bincount(idx6, minlength=64).astype(np.float64) / len(log6)
+                avg_p = float(np.mean(p_ideal[idx6]))
+                xeb = (avg_p - 1.0 / 64.0) / denom
+            else:
+                xeb = 0.0
+            p_entry[label] = {"accepted": int(len(log6)), "nlxeb": xeb, "hist": hist.tolist()}
+            if label == "strict":
+                strict_xebs.append(xeb)
+            else:
+                rec_xebs.append(xeb)
+        pair_metrics.append(p_entry)
+
+    corrs = analyze_stabilizer_correlations(records, n_bootstrap=n_bootstrap)
+
+    return {
+        "n_raw": n_shots,
+        "n_blocks": n_blocks,
+        "n_logical": n_logical,
+        "log2_support": log2_s,
+        "sweep": sweep,
+        "strict": sweep[0],
+        "recovered": sweep[n_blocks],
+        "support_hit_gain": support_gain,
+        "pair_marginals": pair_metrics,
+        "pair_avg_nlxeb_strict": float(np.mean(strict_xebs)) if strict_xebs else 0.0,
+        "pair_avg_nlxeb_recovered": float(np.mean(rec_xebs)) if rec_xebs else 0.0,
+        "correlations": corrs,
+    }
+
+
+def analyze_stateprep_dataset(records: np.ndarray) -> Dict[str, Any]:
+    """Analyze State-Prep control under [[8,3,2]] strict postselection and [[16,6,4]] Tesseract."""
+    n_shots, n_phys = records.shape
+    n_blocks = n_phys // 8
+    blk = records.reshape(n_shots, n_blocks, 8)
+    corrs = analyze_stabilizer_correlations(records, n_bootstrap=200)
+
+    # Per-block logical X-basis outcomes conditioned on that block being intact & even parity
+    trip_counts = np.zeros(8, dtype=np.int64)
+    per_block_dist = np.zeros((n_blocks, 8), dtype=np.float64)
+    for b in range(n_blocks):
+        _, log3, _ = decode_832_dataset(blk[:, b, :], max_recovered_blocks=0)
+        if len(log3) > 0:
+            idx3 = (log3[:, 0].astype(np.int64) << 2) | (log3[:, 1].astype(np.int64) << 1) | log3[:, 2].astype(np.int64)
+            cnt = np.bincount(idx3, minlength=8)
+            trip_counts += cnt
+            per_block_dist[b] = cnt / len(log3)
+    tot_trip = int(trip_counts.sum())
+    avg_dist = (trip_counts / tot_trip).tolist() if tot_trip > 0 else [0.0] * 8
+    # Index 0 = +++, Index 4 = -++
+    acc_strict, _, _ = decode_832_dataset(records, max_recovered_blocks=0)
+    tesseract = decode_tesseract_dataset(records) if n_phys % 16 == 0 else None
+    return {
+        "n_raw": n_shots,
+        "n_blocks": n_blocks,
+        "strict_yield": float(acc_strict.mean()),
+        "strict_accepted": int(acc_strict.sum()),
+        "target_ppp": float(avg_dist[0]),
+        "error_mpp": float(avg_dist[4]),
+        "avg_logical_distribution": avg_dist,
+        "per_block_distribution": per_block_dist.tolist(),
+        "correlations": corrs,
+        "tesseract": tesseract,
+    }
+
+
+# ---------------------------------------------------------------------------
+# Mortgage-Pooling exact distribution, LP feasibility, and QUBO energy (Appendix F)
+# ---------------------------------------------------------------------------
+
+
+def _mp_single_block_probs(
+    z_qubits: Sequence[int],
+    cz_pairs: Sequence[Tuple[int, int]],
+    has_ccz: bool,
+) -> Tuple[float, ...]:
+    """Exact 8-outcome probability distribution for one compiled MP block (bit 0 = local q0)."""
+    probs = []
+    for x in range(8):
+        s = 0
+        for z in range(8):
+            zs = (z & 1, (z >> 1) & 1, (z >> 2) & 1)
+            ph = 0
+            for q in z_qubits:
+                ph ^= zs[q]
+            for i, j in cz_pairs:
+                ph ^= zs[i] & zs[j]
+            if has_ccz:
+                ph ^= zs[0] & zs[1] & zs[2]
+            ph ^= ((x & 1) & zs[0]) ^ (((x >> 1) & 1) & zs[1]) ^ (((x >> 2) & 1) & zs[2])
+            s += -1 if ph else 1
+        probs.append((s / 8.0) ** 2)
+    return tuple(probs)
+
+
+_MP_BLOCK_PROBS: Tuple[Tuple[float, ...], ...] = tuple(
+    _mp_single_block_probs(zs, czs, ccz) for zs, czs, ccz in MP_COMPILED_BLOCKS
+)
+MP_SUM_P2: float = math.prod(sum(p * p for p in bp) for bp in _MP_BLOCK_PROBS)
+
+
+def mp_ideal_prob(bits_after_xor: Sequence[int]) -> float:
+    """Exact probability of a 30-bit post-processed mortgage-pooling string under Fig. 6."""
+    # Invert Eqs. (27)-(29): first undo b5' = b5 ^ b3, then undo b1' = b1 ^ b5, and b26' = b26 ^ b28
+    b = [int(v) for v in bits_after_xor]
+    b[5] ^= b[3]
+    b[1] ^= b[5]
+    b[26] ^= b[28]
+    prob = 1.0
+    for blk in range(10):
+        idx = b[3 * blk] | (b[3 * blk + 1] << 1) | (b[3 * blk + 2] << 2)
+        p = _MP_BLOCK_PROBS[blk][idx]
+        if p == 0.0:
+            return 0.0
+        prob *= p
+    return prob
+
+
+def mp_check_feasible_and_payoff(bits: Sequence[int]) -> Tuple[bool, float, Tuple[int, int, int]]:
+    """Exact LP feasibility & payoff check (Eq. 20 & Appendix F)."""
+    w = [0, 0, 0]
+    payoff = 0.0
+    feasible = True
+    for i in range(9):
+        cnt = 0
+        for j in range(3):
+            if bits[3 * i + j]:
+                cnt += 1
+                w[j] += MP_BALANCES[i]
+                payoff += MP_BASE_PAYOFFS[i] + 0.1 * (j + 1)
+        if cnt > 1:
+            feasible = False
+    y = (int(bits[27]), int(bits[28]), int(bits[29]))
+    for j in range(3):
+        if not (MP_MIN_FILLS[j] * y[j] <= w[j] <= MP_CAPACITIES[j] * y[j]):
+            feasible = False
+    for j in range(3):
+        for k in range(j + 1, 3):
+            if y[j] and y[k] and abs(w[j] - w[k]) > MP_DELTA:
+                feasible = False
+    return feasible, round(payoff, 6), (w[0], w[1], w[2])
+
+
+def mp_qubo_energy(
+    bits: Sequence[int],
+    *,
+    s_obj: float = 1.0,
+    s_pool: float = 10000.0,
+    s_cross: float = 10000.0,
+    big_m: float = 600.0,
+    lam_a: float = 20.0,
+    lam_p: float = 2.0,
+    lam_c: float = 0.48,
+) -> float:
+    """Evaluate Eqs. (21)-(26) QUBO energy.
+
+    Note: Appendix F publishes instance data (b_i, pi_i, C_j, F_j, Delta) and Table 2's
+    QUBO energy (-106.85) but omits the exact penalty scalars (S_pool, S_cross, M, lam_*);
+    default scalars reproduce the soft negative-interval penalty scale of Fig. 7.
+    """
+    w = [0.0, 0.0, 0.0]
+    payoff = 0.0
+    h_assign = 0.0
+    for i in range(9):
+        xs = (int(bits[3 * i]), int(bits[3 * i + 1]), int(bits[3 * i + 2]))
+        h_assign += xs[0] * xs[1] + xs[0] * xs[2] + xs[1] * xs[2]
+        for j in range(3):
+            if xs[j]:
+                w[j] += MP_BALANCES[i]
+                payoff += MP_BASE_PAYOFFS[i] + 0.1 * (j + 1)
+    y = (int(bits[27]), int(bits[28]), int(bits[29]))
+    h_obj = -payoff / s_obj
+    h_pool = sum((w[j] - MP_CAPACITIES[j] * y[j]) * (w[j] - MP_MIN_FILLS[j] * y[j]) for j in range(3)) / s_pool
+    h_cross = 0.0
+    for j in range(3):
+        for k in range(j + 1, 3):
+            d_eff = MP_DELTA + big_m * (2 - y[j] - y[k])
+            h_cross += (w[j] - w[k]) ** 2 - d_eff ** 2
+    h_cross /= s_cross
+    return float(h_obj + lam_a * h_assign + lam_p * h_pool + lam_c * h_cross)
+
+
+def mp_ideal_summary() -> Dict[str, Any]:
+    """Enumerate all 2^15 ideal supported mortgage-pooling strings for exact theory reference."""
+    import itertools
+
+    nz = [[(x, p) for x, p in enumerate(bp) if p > 1e-12] for bp in _MP_BLOCK_PROBS]
+    feas_cnt = 0
+    feas_mass = 0.0
+    best_pay = 0.0
+    energies_all = []
+    probs_all = []
+    energies_feas = []
+    probs_feas = []
+    for combo in itertools.product(*nz):
+        bits = [0] * 30
+        prob = 1.0
+        for b, (x, p) in enumerate(combo):
+            bits[3 * b] = x & 1
+            bits[3 * b + 1] = (x >> 1) & 1
+            bits[3 * b + 2] = (x >> 2) & 1
+            prob *= p
+        b1, b3, b5, b26, b28 = bits[1], bits[3], bits[5], bits[26], bits[28]
+        bits[1] = b1 ^ b5
+        bits[5] = b5 ^ b3
+        bits[26] = b26 ^ b28
+        e = mp_qubo_energy(bits)
+        energies_all.append(e)
+        probs_all.append(prob)
+        ok, pay, _ = mp_check_feasible_and_payoff(bits)
+        if ok:
+            feas_cnt += 1
+            feas_mass += prob
+            energies_feas.append(e)
+            probs_feas.append(prob)
+            if pay > best_pay:
+                best_pay = pay
+    return {
+        "support_size": len(energies_all),
+        "feasible_count": feas_cnt,
+        "feasible_mass": feas_mass,
+        "best_payoff_in_support": best_pay,
+        "sum_p2": MP_SUM_P2,
+        "energies_all": energies_all,
+        "probs_all": probs_all,
+        "energies_feas": energies_feas,
+        "probs_feas": probs_feas,
+    }
+
+
+def analyze_qubo_dataset(records: np.ndarray) -> Dict[str, Any]:
+    """Analyze 80-trit Mortgage-Pooling dataset under strict and single-erasure recovery."""
+    n_shots = records.shape[0]
+    d_inv = 2.0 ** -30
+    denom = MP_SUM_P2 - d_inv
+
+    def eval_policy(max_r: int) -> Dict[str, Any]:
+        _, logical, _ = decode_832_dataset(records, max_recovered_blocks=max_r, apply_mp_xors=True)
+        n_acc = len(logical)
+        if n_acc == 0:
+            return {
+                "accepted": 0, "yield": 0.0, "in_support": 0, "in_support_fraction": 0.0,
+                "nlxeb": 0.0, "feasible_count": 0, "feasible_fraction": 0.0,
+                "best_payoff": 0.0, "best_payoff_ratio": 0.0, "best_energy": 0.0,
+                "energies_all": [], "energies_feas": [],
+            }
+        probs = np.array([mp_ideal_prob(logical[i]) for i in range(n_acc)], dtype=np.float64)
+        in_supp = int(np.sum(probs > 0.0))
+        nlxeb = float((np.mean(probs) - d_inv) / denom)
+        r_lo, r_hi = robbins_ci(n_acc, in_supp)
+        # Transform CI via support ratio scale (approx matching uniform bound scale)
+        avg_p_supp = float(np.mean(probs[probs > 0.0])) if in_supp > 0 else MP_SUM_P2
+        ci_lo = float((r_lo * avg_p_supp - d_inv) / denom)
+        ci_hi = float((r_hi * avg_p_supp - d_inv) / denom)
+
+        energies_all = []
+        energies_feas = []
+        best_pay = 0.0
+        best_e = 1e9
+        for i in range(n_acc):
+            bits = logical[i]
+            e = mp_qubo_energy(bits)
+            energies_all.append(e)
+            ok, pay, _ = mp_check_feasible_and_payoff(bits)
+            if ok:
+                energies_feas.append(e)
+                if pay > best_pay:
+                    best_pay = pay
+                if e < best_e:
+                    best_e = e
+        return {
+            "accepted": n_acc,
+            "yield": n_acc / n_shots if n_shots else 0.0,
+            "in_support": in_supp,
+            "in_support_fraction": in_supp / n_acc,
+            "nlxeb": nlxeb,
+            "nlxeb_ci_approx": [ci_lo, ci_hi],
+            "feasible_count": len(energies_feas),
+            "feasible_fraction": len(energies_feas) / n_acc,
+            "best_payoff": best_pay,
+            "best_payoff_ratio": best_pay / MP_OPTIMAL_PAYOFF,
+            "best_energy": best_e if energies_feas else None,
+            "energies_all": energies_all,
+            "energies_feas": energies_feas,
+        }
+
+    strict = eval_policy(0)
+    recovered = eval_policy(10)
+    feas_gain = (
+        (recovered["feasible_count"] - strict["feasible_count"]) / strict["feasible_count"]
+        if strict["feasible_count"] > 0
+        else None
+    )
+    return {
+        "n_raw": n_shots,
+        "strict": strict,
+        "recovered": recovered,
+        "feasible_gain_fraction": feas_gain,
+    }
+
+
+# ---------------------------------------------------------------------------
+# Phase 7: Follow-On Research Extensions
+# ---------------------------------------------------------------------------
+
+
+def run_deconvolution_ablation(
+    *,
+    n_shots: int = 8000,
+    workers: int = 1,
+    is_gpu: bool = False,
+    gpus: Optional[Sequence[int]] = None,
+    seed: int = 701,
+    base_noise: Optional[SqaleNoiseParams] = None,
+) -> Dict[str, Any]:
+    """2x2 ablation: local seam Pauli propagation vs global thermal acceleration/fluctuation."""
+    base = SqaleNoiseParams() if base_noise is None else base_noise
+    configs = [
+        ("neither", False, 1.0, 0.0),
+        ("seam_only", True, 1.0, 0.0),
+        ("thermal_only", False, base.thermal_alpha, base.thermal_shot_sigma),
+        ("both_calibrated", True, base.thermal_alpha, base.thermal_shot_sigma),
+    ]
+    out: Dict[str, Any] = {}
+    for idx, (label, seam_on, alpha, sigma) in enumerate(configs):
+        p = dataclasses.replace(
+            base,
+            seam_pauli_enabled=seam_on,
+            thermal_alpha=alpha,
+            thermal_shot_sigma=sigma,
+        )
+        recs, _, wall = simulate_batch(
+            "hgs", n_shots, n_blocks=10, noise=p, seed=seed + 997 * idx,
+            workers=workers, is_gpu=is_gpu, gpus=gpus,
+        )
+        corrs = analyze_stabilizer_correlations(recs, n_bootstrap=200)
+        d1 = corrs["mean_corr_by_sep"].get("1", {"mean": 0.0, "ci_95": [0.0, 0.0]})
+        d2 = corrs["mean_corr_by_sep"].get("2", {"mean": 0.0, "ci_95": [0.0, 0.0]})
+        out[label] = {
+            "seam_pauli_enabled": seam_on,
+            "thermal_alpha": alpha,
+            "thermal_shot_sigma": sigma,
+            "wall_s": round(wall, 3),
+            "n_all_alive": corrs["n_all_alive"],
+            "single_block_pass_all80": corrs["single_block_pass_all80"],
+            "joint_pass_all80": corrs["joint_pass_all80"],
+            "indep_joint_product": corrs["indep_joint_product"],
+            "joint_to_indep_ratio": corrs["joint_to_indep_ratio"],
+            "rho_d1": d1["mean"],
+            "rho_d1_ci": d1["ci_95"],
+            "rho_d2": d2["mean"],
+        }
+    return out
+
+
+def run_ft_prep_comparison(
+    *,
+    stateprep_shots: int = 3000,
+    hgs_shots: int = 5000,
+    workers: int = 1,
+    is_gpu: bool = False,
+    gpus: Optional[Sequence[int]] = None,
+    seed: int = 702,
+    base_noise: Optional[SqaleNoiseParams] = None,
+) -> Dict[str, Any]:
+    """Compare non-FT Fig. 2 prep against flagged/postselected Xbar_0-ancilla FT prep."""
+    base = SqaleNoiseParams() if base_noise is None else base_noise
+    out: Dict[str, Any] = {}
+    for label, ft in (("non_ft_prep", False), ("ft_ancilla_prep", True)):
+        sp_rec, _, sp_wall = simulate_batch(
+            "stateprep", stateprep_shots, n_blocks=10, noise=base, seed=seed + (10 if ft else 0),
+            workers=workers, is_gpu=is_gpu, gpus=gpus, ft_prep=ft,
+        )
+        sp_res = analyze_stateprep_dataset(sp_rec)
+        hgs_rec, _, hgs_wall = simulate_batch(
+            "hgs", hgs_shots, n_blocks=10, noise=base, seed=seed + 100 + (10 if ft else 0),
+            workers=workers, is_gpu=is_gpu, gpus=gpus, ft_prep=ft,
+        )
+        hgs_res = analyze_hgs_dataset(hgs_rec, n_bootstrap=100)
+        out[label] = {
+            "ft_prep": ft,
+            "stateprep_wall_s": round(sp_wall, 3),
+            "hgs_wall_s": round(hgs_wall, 3),
+            "stateprep_target_ppp": sp_res["target_ppp"],
+            "stateprep_error_mpp": sp_res["error_mpp"],
+            "stateprep_single_block_pass": sp_res["correlations"]["single_block_pass_cond_block"],
+            "hgs_strict": hgs_res["strict"],
+            "hgs_recovered": hgs_res["recovered"],
+            "hgs_pair_avg_nlxeb_strict": hgs_res["pair_avg_nlxeb_strict"],
+            "hgs_pair_avg_nlxeb_recovered": hgs_res["pair_avg_nlxeb_recovered"],
+        }
+    return out
+
+
+def analyze_delayed_erasure(records: np.ndarray, loss_stages: np.ndarray) -> Dict[str, Any]:
+    """Compare naive terminal parity recovery vs loss-timestamp-aware delayed-erasure decoding."""
+    n_shots, n_phys = records.shape
+    n_blocks = n_phys // 8
+    n_logical = 3 * n_blocks
+    log2_s = hgs_support_log2_size(n_blocks)
+
+    blk_r = records.reshape(n_shots, n_blocks, 8)
+    blk_s = loss_stages.reshape(n_shots, n_blocks, 8)
+    erased = blk_r == ERASED
+    n_erased = erased.sum(axis=2)
+
+    # Standard single-erasure recovery (all r <= B accepted)
+    acc_mask, logical_all, n_rec = decode_832_dataset(records, max_recovered_blocks=n_blocks)
+    in_supp = np.array([hgs_exact_in_support(logical_all[i]) for i in range(len(logical_all))], dtype=bool)
+
+    # Stratify recovered shots by earliest erasure stage across the shot
+    # Late loss: only at MCR or interblock (no missed prep CZs); Early loss: lost during prep L0/L1/L2
+    acc_stages = blk_s[acc_mask]
+    earliest_stage = np.where(acc_stages >= 0, acc_stages, 99).min(axis=(1, 2))
+
+    # Strict (no loss), late-only (earliest >= LOSS_MCR), early-only (earliest in {L0, L1, L2})
+    is_strict = n_rec == 0
+    is_late = (~is_strict) & (earliest_stage >= LOSS_MCR)
+    is_early = (~is_strict) & (earliest_stage < LOSS_MCR)
+
+    # Delayed-erasure policy: accept intact blocks + blocks whose single erasure occurred late
+    # (filtering out high-partner-kick early prep losses while keeping late MCR/interblock losses)
+    delayed_keep = is_strict | is_late
+    # Even tighter: exclude interblock partner-kick erasures (keep MCR-only + strict)
+    delayed_no_kick = is_strict | ((~is_strict) & (earliest_stage == LOSS_MCR))
+
+    def summarize(mask: np.ndarray, name: str) -> Dict[str, Any]:
+        e = nlxeb_uniform(int(mask.sum()), int(in_supp[mask].sum()), n_logical, log2_s)
+        e["policy"] = name
+        e["yield"] = float(mask.sum()) / n_shots if n_shots else 0.0
+        return e
+
+    return {
+        "n_raw": n_shots,
+        "strict": summarize(is_strict, "strict_L0"),
+        "naive_recovered_all": summarize(np.ones(len(logical_all), dtype=bool), "naive_recovered_all"),
+        "early_prep_losses_only": summarize(is_early, "early_prep_losses_only"),
+        "late_losses_only": summarize(is_late, "late_losses_only"),
+        "delayed_filter_no_early_prep": summarize(delayed_keep, "delayed_filter_no_early_prep"),
+        "delayed_mcr_only": summarize(delayed_no_kick, "delayed_mcr_only"),
+    }
+
+
+def run_scaling_benchmark(
+    block_counts: Sequence[int] = (10, 20, 40, 60, 100),
+    *,
+    shots_noiseless: int = 16,
+    shots_noisy: int = 64,
+    is_gpu: bool = False,
+    seed: int = 704,
+    base_noise: Optional[SqaleNoiseParams] = None,
+) -> Dict[str, Any]:
+    """Benchmark constant 512 KB sliding window scaling linearly O(B) up to B=100+ (800+ qubits)."""
+    pinfo = precision_info()
+    noise = SqaleNoiseParams() if base_noise is None else base_noise
+    noiseless = SqaleNoiseParams.noiseless()
+    rows = []
+    for b in block_counts:
+        if b % 2 != 0 or b < 4:
+            raise ValueError(f"Block count must be even >= 4, got {b}")
+        rec_id, _, wall_id = simulate_batch(
+            "hgs", shots_noiseless, n_blocks=b, noise=noiseless, seed=seed + b, is_gpu=is_gpu
+        )
+        acc_id, log_id, _ = decode_832_dataset(rec_id, max_recovered_blocks=0)
+        in_supp_id = sum(1 for i in range(len(log_id)) if hgs_exact_in_support(log_id[i]))
+
+        rec_n, _, wall_n = simulate_batch(
+            "hgs", shots_noisy, n_blocks=b, noise=noise, seed=seed + 1000 + b, is_gpu=is_gpu
+        )
+        all_alive = (rec_n != ERASED).all(axis=1)
+        blk_n = rec_n.reshape(shots_noisy, b, 8)
+        one_or_zero = ((blk_n == ERASED).sum(axis=2) <= 1).all(axis=1)
+        rows.append({
+            "blocks": b,
+            "physical_qubits": 8 * b,
+            "logical_qubits": 3 * b,
+            "support_log2": hgs_support_log2_size(b),
+            "statevector_kb": pinfo["window_16q_kb"],
+            "noiseless_shots": shots_noiseless,
+            "noiseless_exact_support_rate": in_supp_id / max(1, int(acc_id.sum())),
+            "noiseless_ms_per_shot": (wall_id / shots_noiseless) * 1000.0,
+            "noisy_shots": shots_noisy,
+            "noisy_ms_per_shot": (wall_n / shots_noisy) * 1000.0,
+            "noisy_ms_per_shot_per_block": ((wall_n / shots_noisy) * 1000.0) / b,
+            "empirical_all_alive_rate": float(all_alive.mean()),
+            "empirical_le1_erasure_rate": float(one_or_zero.mean()),
+            # Exact analytical scaling of survival & single-erasure recoverability
+            "analytical_strict_survival": float(
+                (noise.prep_survival_80 * noise.mcr_survival_80) ** (b / 10.0)
+            ),
+        })
+    return {"precision": pinfo, "rows": rows}
+
+
+# ---------------------------------------------------------------------------
+# Built-in selftest
+# ---------------------------------------------------------------------------
+
+
+def run_selftest(*, is_gpu: bool = False) -> Dict[str, Any]:
+    checks: List[Tuple[str, bool, str]] = []
+
+    def check(name: str, cond: bool, detail: str = "") -> None:
+        checks.append((name, bool(cond), detail))
+        status = "PASS" if cond else "FAIL"
+        print(f"  [{status}] {name}" + (f" -- {detail}" if detail else ""))
+
+    pinfo = precision_info()
+    check("precision_fppow", pinfo["fppow"] >= 4, f"fppow={pinfo['fppow']} ({pinfo['window_16q_kb']:.0f} KB/16q)")
+
+    # 1. Fig. 2 state-prep exactness + |-++>_L single-Z fault mode
+    sim8 = make_simulator(8, is_gpu=is_gpu)
+    slot = list(range(8))
+    alive = [True] * 8
+    ls = [LOSS_ALIVE] * 8
+    z_noise = SqaleNoiseParams.noiseless()
+    rng = random.Random(1)
+    ok_prep = True
+    for _ in range(32):
+        prep_block(sim8, slot, alive, ls, rng, z_noise, z_noise.cz_pauli_cdf())
+        rec = np.zeros(8, dtype=np.uint8)
+        measure_and_reset_slot(sim8, slot, alive, rng, z_noise, rec, 0)
+        if int(rec.sum()) & 1 != 0:
+            ok_prep = False
+        x0 = int(rec[0] ^ rec[1] ^ rec[2] ^ rec[3])
+        x1 = int(rec[0] ^ rec[1] ^ rec[4] ^ rec[5])
+        x2 = int(rec[0] ^ rec[2] ^ rec[4] ^ rec[6])
+        if (x0, x1, x2) != (0, 0, 0):
+            ok_prep = False
+    check("fig2_stateprep_exact_32_shots", ok_prep, "all S_X=+1 and |+++>_L")
+
+    # Reset purity check
+    max_p = max(sim8.prob(q) for q in range(8))
+    check("slot_reset_purity_8q", max_p < 1e-10, f"max prob={max_p:.2e}")
+
+    # 2. Noiseless 80q HGS sliding window -> 100% exact support |S|=2^18
+    rec_hgs, _, dt_hgs = simulate_batch("hgs", 40, n_blocks=10, noise=z_noise, seed=2, is_gpu=is_gpu)
+    acc, log30, _ = decode_832_dataset(rec_hgs, max_recovered_blocks=0)
+    hits = sum(1 for i in range(len(log30)) if hgs_exact_in_support(log30[i]))
+    check(
+        "hgs_80q_noiseless_support",
+        int(acc.sum()) == 40 and hits == 40,
+        f"acc={int(acc.sum())}/40, hits={hits}/40, {dt_hgs*1000/40:.2f} ms/shot",
+    )
+
+    # 3. Noiseless 80q Mortgage-Pooling separable -> 100% exact support |S|=2^15
+    rec_mp, _, dt_mp = simulate_batch("qubo", 40, n_blocks=10, noise=z_noise, seed=3, is_gpu=is_gpu)
+    acc_m, log_m, _ = decode_832_dataset(rec_mp, max_recovered_blocks=0, apply_mp_xors=True)
+    hits_m = sum(1 for i in range(len(log_m)) if mp_ideal_prob(log_m[i]) > 0.0)
+    check(
+        "qubo_80q_noiseless_support",
+        int(acc_m.sum()) == 40 and hits_m == 40,
+        f"acc={int(acc_m.sum())}/40, hits={hits_m}/40, {dt_mp*1000/40:.2f} ms/shot",
+    )
+
+    # 4. Robbins CI exact reproduction of Table 1
+    r1 = nlxeb_uniform(39, 8, 30, 18)
+    r2 = nlxeb_uniform(1408, 96, 30, 18)
+    ok_r1 = abs(r1["nlxeb"] * 100 - 20.49) < 0.05 and abs(r1["robbins_95"][0] * 100 - 5.79) < 0.05 and abs(r1["robbins_95"][1] * 100 - 44.19) < 0.05
+    ok_r2 = abs(r2["nlxeb"] * 100 - 6.80) < 0.05 and abs(r2["robbins_95"][0] * 100 - 4.55) < 0.05 and abs(r2["robbins_95"][1] * 100 - 9.61) < 0.05
+    check(
+        "robbins_ci_table1_exact",
+        ok_r1 and ok_r2,
+        f"strict=[{r1['robbins_95'][0]*100:.2f}%, {r1['robbins_95'][1]*100:.2f}%], rec=[{r2['robbins_95'][0]*100:.2f}%, {r2['robbins_95'][1]*100:.2f}%]",
+    )
+
+    # 5. Tesseract [[16,6,4]] decoder spot check
+    tr = [0] * 16
+    tr[2] = ERASED; tr[5] = ERASED; tr[11] = ERASED
+    rec_t = tesseract_decode_block(tr, "L3Z0")
+    tr2 = [0] * 16
+    tr2[4] = ERASED; tr2[13] = 1
+    rec_t2 = tesseract_decode_block(tr2, "L3Z0+L1Z1")
+    check(
+        "tesseract_decoder_spot",
+        rec_t == (0,) * 16 and rec_t2 == (0,) * 16,
+        "L3Z0 & L1Z1 recovered exact codeword",
+    )
+
+    all_ok = all(ok for _, ok, _ in checks)
+    return {"passed": all_ok, "checks": [{"name": n, "ok": ok, "detail": d} for n, ok, d in checks]}
+
+
+# ---------------------------------------------------------------------------
+# CLI & validation harness
+# ---------------------------------------------------------------------------
+
+
+def _print_validation_table(sp: Dict[str, Any], hgs: Dict[str, Any], qubo: Dict[str, Any]) -> None:
+    tess = sp["tesseract"]["policies"] if sp.get("tesseract") else {}
+    kx_gain = tess.get("L3Z0+L1Z1", {}).get("K_X_gain_vs_strict")
+    print("\n=== Sqale 80-Qubit Digital Twin vs Experimental Targets (arXiv:2612.14493v1) ===")
+    rows = [
+        ("State-Prep 80-atom survival", f"{sp['correlations']['all_alive_fraction']*100:.1f}%", "23.5(7)%"),
+        ("State-Prep |+++>_L / |-++>_L", f"{sp['target_ppp']*100:.1f}% / {sp['error_mpp']*100:.1f}%", "91.8(9)% / 4.0(5)%"),
+        ("State-Prep 1-blk / 10-blk pass", f"{sp['correlations']['single_block_pass_cond_block']*100:.1f}% / {sp['correlations']['joint_pass_all80']*100:.1f}% (indep {sp['correlations']['indep_joint_product']*100:.1f}%)", "78.8(4)% / 11.1(18)% (indep 10.33%)"),
+        ("HGS (Strict r=0) yield / NL-XEB", f"{hgs['strict']['yield']*100:.3f}% / {hgs['strict']['nlxeb']*100:.1f}% [{hgs['strict']['robbins_95'][0]*100:.1f}, {hgs['strict']['robbins_95'][1]*100:.1f}]", "0.04% / 20.5% [5.8, 44.2]"),
+        ("HGS (Rec r=10) gain / NL-XEB", f"{(hgs['support_hit_gain'] or 0):.1f}x / {hgs['recovered']['nlxeb']*100:.1f}% [{hgs['recovered']['robbins_95'][0]*100:.1f}, {hgs['recovered']['robbins_95'][1]*100:.1f}]", "12x / 6.8% [4.6, 9.6]"),
+        ("HGS 6LQ marginal NL-XEB (S/R)", f"{hgs['pair_avg_nlxeb_strict']*100:.1f}% / {hgs['pair_avg_nlxeb_recovered']*100:.1f}%", "69.3(5)% / 53.7(4)%"),
+        ("HGS 1-blk pass (all-80 alive)", f"{hgs['correlations']['single_block_pass_cond_block']*100:.1f}%", "57.8(1)%"),
+        ("HGS 10-blk joint vs indep", f"{hgs['correlations']['joint_pass_all80']*100:.2f}% vs {hgs['correlations']['indep_joint_product']*100:.2f}%", "1.17% vs 0.65%"),
+        ("Mortgage QUBO yield / NL-XEB", f"{qubo['strict']['yield']*100:.2f}% / {qubo['strict']['nlxeb']*100:.1f}%", "1.15% / 64.3%"),
+        ("Mortgage QUBO feas gain / opt%", f"+{(qubo['feasible_gain_fraction'] or 0)*100:.0f}% / {qubo['recovered']['best_payoff_ratio']*100:.1f}%", "+69% / 89.7%"),
+    ]
+    if tess:
+        rows.append((
+            "Tesseract K_X gain / Q_X (S->M)",
+            f"{(kx_gain or 0):.1f}x / {tess['L0Z0']['Q_X']*100:.1f}% -> {tess['L3Z0+L1Z1']['Q_X']*100:.1f}%",
+            "33x / 100% -> 74.4%",
+        ))
+    print(f"{'Metric':34s} | {'PyQrack Digital Twin':38s} | Sqale Target")
+    print("-" * 102)
+    for m, twin, tgt in rows:
+        print(f"{m:34s} | {twin:38s} | {tgt}")
+
+
+def main(argv: Optional[Sequence[str]] = None) -> int:
+    parser = argparse.ArgumentParser(description="Sqale 80-qubit neutral-atom PyQrack digital twin (arXiv:2612.14493v1)")
+    sub = parser.add_subparsers(dest="cmd", required=True)
+
+    p_plan = sub.add_parser("plan", help="Report precision, memory footprint, and compute strategy")
+    p_plan.add_argument("--json", action="store_true")
+
+    p_st = sub.add_parser("selftest", help="Run exactness and decoder verification checks")
+    p_st.add_argument("--gpu", action="store_true")
+    p_st.add_argument("--cpu", action="store_true")
+
+    def add_common_sim(p: argparse.ArgumentParser) -> None:
+        p.add_argument("--workers", type=int, default=1)
+        p.add_argument("--gpu", action="store_true")
+        p.add_argument("--cpu", action="store_true")
+        p.add_argument("--gpus", type=str, default=None, help="Comma-separated OpenCL device IDs")
+        p.add_argument("--seed", type=int, default=20261218)
+        p.add_argument("--out-dir", type=str, default=str(Path(__file__).resolve().parent / "records" / "run"))
+        p.add_argument("--no-npz", action="store_true", help="Do not persist raw 80-trit NPZ datasets")
+        p.add_argument("--noiseless", action="store_true")
+
+    p_val = sub.add_parser("validate", help="Run all Phase 6 validation benchmarks (State-Prep, Tesseract, QUBO, HGS)")
+    add_common_sim(p_val)
+    p_val.add_argument("--stateprep-shots", type=int, default=5223)
+    p_val.add_argument("--qubo-shots", type=int, default=9105)
+    p_val.add_argument("--hgs-shots", type=int, default=10000)
+
+    p_dec = sub.add_parser("deconvolve", help="Phase 7: 2x2 ablation of seam Pauli vs thermal correlations")
+    add_common_sim(p_dec)
+    p_dec.add_argument("--shots", type=int, default=8000)
+
+    p_ft = sub.add_parser("ft-prep", help="Phase 7: Compare non-FT Fig. 2 vs flagged-ancilla FT prep")
+    add_common_sim(p_ft)
+    p_ft.add_argument("--stateprep-shots", type=int, default=3000)
+    p_ft.add_argument("--hgs-shots", type=int, default=5000)
+
+    p_de = sub.add_parser("delayed-erasure", help="Phase 7: Compare naive vs timestamp-aware delayed-erasure decoding")
+    add_common_sim(p_de)
+    p_de.add_argument("--shots", type=int, default=6000)
+
+    p_sc = sub.add_parser("scale", help="Phase 7: Benchmark O(B) sliding window up to B=100+ (800+ physical qubits)")
+    add_common_sim(p_sc)
+    p_sc.add_argument("--blocks", type=int, nargs="+", default=[10, 20, 40, 60, 100])
+    p_sc.add_argument("--noiseless-shots", type=int, default=16)
+    p_sc.add_argument("--noisy-shots", type=int, default=64)
+
+    args = parser.parse_args(argv)
+
+    if args.cmd == "plan":
+        plan = build_hardware_plan()
+        if args.json:
+            print(json.dumps(plan, indent=2))
+        else:
+            p = plan["precision"]
+            print(f"Sqale80 plan | {p['precision']} | 16q={p['window_16q_kb']:.0f} KB | 8q={p['separable_8q_bytes']} B")
+            print(f"Host: {plan['cpu_cores']} vCPUs, {plan['host_ram_gb']} GB RAM, GPUs={plan['opencl_gpus']}")
+            print(f"Recommended: --{plan['recommended_backend']} --workers {plan['recommended_workers']}")
+            if p["warning"]:
+                print(f"WARNING: {p['warning']}")
+        return 0
+
+    if args.cmd == "selftest":
+        res = run_selftest(is_gpu=bool(args.gpu and not args.cpu))
+        return 0 if res["passed"] else 1
+
+    gpu_list = [int(x) for x in args.gpus.split(",") if x.strip()] if args.gpus else None
+    is_gpu = bool(args.gpu and not args.cpu)
+    noise = SqaleNoiseParams.noiseless() if args.noiseless else SqaleNoiseParams()
+    out_dir = Path(args.out_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    if args.cmd == "validate":
+        print(f"Running Sqale 80q validation (workers={args.workers}, gpu={is_gpu}, fppow={get_qrack_fppow()})...")
+        sp_rec, sp_ls, sp_w = simulate_batch(
+            "stateprep", args.stateprep_shots, noise=noise, seed=args.seed, workers=args.workers, is_gpu=is_gpu, gpus=gpu_list
+        )
+        print(f"  State-Prep: {args.stateprep_shots} shots in {sp_w:.2f}s ({args.stateprep_shots/max(sp_w,1e-9):.0f} shots/s)")
+        sp_res = analyze_stateprep_dataset(sp_rec)
+
+        q_rec, q_ls, q_w = simulate_batch(
+            "qubo", args.qubo_shots, noise=noise, seed=args.seed + 1, workers=args.workers, is_gpu=is_gpu, gpus=gpu_list
+        )
+        print(f"  Mortgage QUBO: {args.qubo_shots} shots in {q_w:.2f}s ({args.qubo_shots/max(q_w,1e-9):.0f} shots/s)")
+        q_res = analyze_qubo_dataset(q_rec)
+        q_theory = mp_ideal_summary()
+
+        h_rec, h_ls, h_w = simulate_batch(
+            "hgs", args.hgs_shots, noise=noise, seed=args.seed + 2, workers=args.workers, is_gpu=is_gpu, gpus=gpu_list
+        )
+        print(f"  HGS (16q window): {args.hgs_shots} shots in {h_w:.2f}s ({args.hgs_shots/max(h_w,1e-9):.0f} shots/s)")
+        h_res = analyze_hgs_dataset(h_rec)
+        de_res = analyze_delayed_erasure(h_rec, h_ls)
+
+        if not args.no_npz:
+            save_dataset_npz(out_dir / "stateprep_raw.npz", sp_rec, sp_ls, {"mode": "stateprep", "noise": noise.to_dict()})
+            save_dataset_npz(out_dir / "qubo_raw.npz", q_rec, q_ls, {"mode": "qubo", "noise": noise.to_dict()})
+            save_dataset_npz(out_dir / "hgs_raw.npz", h_rec, h_ls, {"mode": "hgs", "noise": noise.to_dict()})
+
+        summary = {
+            "noise": noise.to_dict(),
+            "precision": precision_info(),
+            "targets": SQALE_TARGETS,
+            "throughput": {
+                "stateprep_shots_per_s": args.stateprep_shots / max(sp_w, 1e-9),
+                "qubo_shots_per_s": args.qubo_shots / max(q_w, 1e-9),
+                "hgs_shots_per_s": args.hgs_shots / max(h_w, 1e-9),
+            },
+            "stateprep": sp_res,
+            "qubo": q_res,
+            "qubo_ideal": {k: v for k, v in q_theory.items() if k not in ("energies_all", "probs_all", "energies_feas", "probs_feas")},
+            "hgs": h_res,
+            "delayed_erasure": de_res,
+        }
+        (out_dir / "validation_summary.json").write_text(json.dumps(summary, indent=2), encoding="utf-8")
+        _print_validation_table(sp_res, h_res, q_res)
+        return 0
+
+    if args.cmd == "deconvolve":
+        res = run_deconvolution_ablation(
+            n_shots=args.shots, workers=args.workers, is_gpu=is_gpu, gpus=gpu_list, seed=args.seed, base_noise=noise
+        )
+        (out_dir / "deconvolve.json").write_text(json.dumps(res, indent=2), encoding="utf-8")
+        print(json.dumps(res, indent=2))
+        return 0
+
+    if args.cmd == "ft-prep":
+        res = run_ft_prep_comparison(
+            stateprep_shots=args.stateprep_shots, hgs_shots=args.hgs_shots,
+            workers=args.workers, is_gpu=is_gpu, gpus=gpu_list, seed=args.seed, base_noise=noise,
+        )
+        (out_dir / "ft_prep.json").write_text(json.dumps(res, indent=2), encoding="utf-8")
+        print(json.dumps(res, indent=2))
+        return 0
+
+    if args.cmd == "delayed-erasure":
+        rec, ls, wall = simulate_batch(
+            "hgs", args.shots, noise=noise, seed=args.seed, workers=args.workers, is_gpu=is_gpu, gpus=gpu_list
+        )
+        res = analyze_delayed_erasure(rec, ls)
+        res["wall_s"] = round(wall, 3)
+        (out_dir / "delayed_erasure.json").write_text(json.dumps(res, indent=2), encoding="utf-8")
+        print(json.dumps(res, indent=2))
+        return 0
+
+    if args.cmd == "scale":
+        res = run_scaling_benchmark(
+            block_counts=args.blocks, shots_noiseless=args.noiseless_shots,
+            shots_noisy=args.noisy_shots, is_gpu=is_gpu, seed=args.seed, base_noise=noise,
+        )
+        (out_dir / "scaling.json").write_text(json.dumps(res, indent=2), encoding="utf-8")
+        print(json.dumps(res, indent=2))
+        return 0
+
+    return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

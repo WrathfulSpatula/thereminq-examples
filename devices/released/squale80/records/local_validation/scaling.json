@@ -1,0 +1,93 @@
+{
+  "precision": {
+    "fppow": 5,
+    "precision": "fp32 (recommended baseline)",
+    "amp_bytes": 8,
+    "window_16q_bytes": 524288,
+    "window_16q_kb": 512.0,
+    "separable_8q_bytes": 2048,
+    "warning": null
+  },
+  "rows": [
+    {
+      "blocks": 10,
+      "physical_qubits": 80,
+      "logical_qubits": 30,
+      "support_log2": 18,
+      "statevector_kb": 512.0,
+      "noiseless_shots": 8,
+      "noiseless_exact_support_rate": 1.0,
+      "noiseless_ms_per_shot": 73.20478537508279,
+      "noisy_shots": 32,
+      "noisy_ms_per_shot": 65.28517009374468,
+      "noisy_ms_per_shot_per_block": 6.528517009374468,
+      "empirical_all_alive_rate": 0.03125,
+      "empirical_le1_erasure_rate": 0.6875,
+      "analytical_strict_survival": 0.08789
+    },
+    {
+      "blocks": 20,
+      "physical_qubits": 160,
+      "logical_qubits": 60,
+      "support_log2": 38,
+      "statevector_kb": 512.0,
+      "noiseless_shots": 8,
+      "noiseless_exact_support_rate": 1.0,
+      "noiseless_ms_per_shot": 146.32386425000732,
+      "noisy_shots": 32,
+      "noisy_ms_per_shot": 138.85789690627348,
+      "noisy_ms_per_shot_per_block": 6.942894845313674,
+      "empirical_all_alive_rate": 0.0,
+      "empirical_le1_erasure_rate": 0.53125,
+      "analytical_strict_survival": 0.007724652099999999
+    },
+    {
+      "blocks": 40,
+      "physical_qubits": 320,
+      "logical_qubits": 120,
+      "support_log2": 78,
+      "statevector_kb": 512.0,
+      "noiseless_shots": 8,
+      "noiseless_exact_support_rate": 1.0,
+      "noiseless_ms_per_shot": 336.6375551249803,
+      "noisy_shots": 32,
+      "noisy_ms_per_shot": 273.11581778124605,
+      "noisy_ms_per_shot_per_block": 6.827895444531151,
+      "empirical_all_alive_rate": 0.0,
+      "empirical_le1_erasure_rate": 0.21875,
+      "analytical_strict_survival": 5.96702500660344e-05
+    },
+    {
+      "blocks": 60,
+      "physical_qubits": 480,
+      "logical_qubits": 180,
+      "support_log2": 118,
+      "statevector_kb": 512.0,
+      "noiseless_shots": 8,
+      "noiseless_exact_support_rate": 1.0,
+      "noiseless_ms_per_shot": 480.85462074993757,
+      "noisy_shots": 32,
+      "noisy_ms_per_shot": 427.8584391875029,
+      "noisy_ms_per_shot_per_block": 7.130973986458382,
+      "empirical_all_alive_rate": 0.0,
+      "empirical_le1_erasure_rate": 0.15625,
+      "analytical_strict_survival": 4.609319224801177e-07
+    },
+    {
+      "blocks": 100,
+      "physical_qubits": 800,
+      "logical_qubits": 300,
+      "support_log2": 198,
+      "statevector_kb": 512.0,
+      "noiseless_shots": 8,
+      "noiseless_exact_support_rate": 1.0,
+      "noiseless_ms_per_shot": 777.8586614999767,
+      "noisy_shots": 32,
+      "noisy_ms_per_shot": 711.6961195000044,
+      "noisy_ms_per_shot_per_block": 7.116961195000044,
+      "empirical_all_alive_rate": 0.0,
+      "empirical_le1_erasure_rate": 0.0625,
+      "analytical_strict_survival": 2.7503923077806607e-11
+    }
+  ]
+}
