@@ -2628,6 +2628,7 @@ def run_compute_benchmark(
     is_gpu: bool = False,
     gpus: Optional[Sequence[int]] = None,
     seed: int = 9001,
+    verbose: bool = False,
 ) -> Dict[str, Any]:
     """Auto-tune CPU vs OpenCL GPU vs hybrid CPU+GPU worker topology on 16q HGS."""
     cpus = max(1, os.cpu_count() or 1)
@@ -2694,6 +2695,14 @@ def run_compute_benchmark(
             )
             steady_rate = float(stats["steady_shots_per_s"])
             wall_rate = float(stats["wall_shots_per_s"])
+            init_s = float(stats["init_s"])
+            if verbose:
+                print(
+                    f"  [bench] {cand['name']} -> {steady_rate:.1f} steady shots/s "
+                    f"(init {init_s:.2f}s, wall {wall:.2f}s, g/c={stats['gpu_shots']}/{stats['cpu_shots']})",
+                    file=sys.stderr,
+                    flush=True,
+                )
             cli_args = ["--gpu-workers", str(wg), "--cpu-workers", str(wc)]
             if wg > 0:
                 cli_args.append("--gpu")
@@ -2710,7 +2719,7 @@ def run_compute_benchmark(
                 "force_gpu": fg,
                 "n_shots": n_shots,
                 "wall_s": round(wall, 3),
-                "init_s": round(float(stats["init_s"]), 3),
+                "init_s": round(init_s, 3),
                 "steady_s": round(float(stats["steady_s"]), 3),
                 "shots_per_s": round(steady_rate, 2),
                 "wall_shots_per_s": round(wall_rate, 2),
@@ -2720,6 +2729,8 @@ def run_compute_benchmark(
                 "error": None,
             })
         except Exception as exc:  # noqa: BLE001
+            if verbose:
+                print(f"  [bench] {cand['name']} -> ERROR: {exc}", file=sys.stderr, flush=True)
             results.append({
                 "name": cand["name"],
                 "gpu_workers": wg,
@@ -2911,6 +2922,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     p_bench.add_argument("--gpus", type=str, default=None, help="Comma-separated OpenCL device IDs")
     p_bench.add_argument("--seed", type=int, default=9001)
     p_bench.add_argument("--json", action="store_true")
+    p_bench.add_argument("--out", type=str, default=None, help="Optional path to write benchmark JSON (immune to C++ OpenCL stdout banners)")
 
     p_val = sub.add_parser("validate", help="Run all Phase 6 validation benchmarks (State-Prep, Tesseract, QUBO, HGS)")
     add_common_sim(p_val)
@@ -2965,19 +2977,26 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     if args.cmd == "bench":
         gpu_list = [int(x) for x in args.gpus.split(",") if x.strip()] if args.gpus else None
         is_gpu = bool(args.gpu and not args.cpu)
-        res = run_compute_benchmark(n_shots=args.shots, is_gpu=is_gpu, gpus=gpu_list, seed=args.seed)
+        res = run_compute_benchmark(
+            n_shots=args.shots, is_gpu=is_gpu, gpus=gpu_list, seed=args.seed, verbose=not args.json
+        )
+        if args.out:
+            out_p = Path(args.out)
+            out_p.parent.mkdir(parents=True, exist_ok=True)
+            out_p.write_text(json.dumps(res, indent=2), encoding="utf-8")
         if args.json:
             print(json.dumps(res, indent=2))
         else:
             print(f"Sqale80 HGS compute benchmark ({args.shots} shots, {res['cpu_cores']} vCPUs, GPUs={res['gpus']})")
-            print(f"{'Config':22s} | {'GPU':>3s} | {'CPU':>3s} | {'Pure':>4s} | {'Init (s)':>8s} | {'Wall (s)':>8s} | {'shots/s':>9s}")
-            print("-" * 75)
+            print(f"{'Config':22s} | {'GPU':>3s} | {'CPU':>3s} | {'Pure':>4s} | {'Init (s)':>8s} | {'Wall (s)':>8s} | {'g/c':>9s} | {'shots/s':>9s}")
+            print("-" * 87)
             for r in res["candidates"]:
                 is_s = f"{r['init_s']:.2f}" if r.get("init_s") is not None else "ERR"
                 ws = f"{r['wall_s']:.2f}" if r["wall_s"] is not None else "ERR"
+                split = f"{r.get('gpu_shots', 0)}/{r.get('cpu_shots', 0)}"
                 print(
                     f"{r['name']:22s} | {r['gpu_workers']:3d} | {r['cpu_workers']:3d} | "
-                    f"{'yes' if r['force_gpu'] else 'no':>4s} | {is_s:>8s} | {ws:>8s} | {r['shots_per_s']:9.1f}"
+                    f"{'yes' if r['force_gpu'] else 'no':>4s} | {is_s:>8s} | {ws:>8s} | {split:>9s} | {r['shots_per_s']:9.1f}"
                 )
                 if r.get("error"):
                     print(f"  ERROR: {r['error']}")

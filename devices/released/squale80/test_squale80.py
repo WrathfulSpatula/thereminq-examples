@@ -468,3 +468,12 @@ def test_compute_benchmark_and_parallel_scale():
     assert rows[10]["noiseless_exact_support_rate"] == 1.0
     assert rows[20]["noiseless_exact_support_rate"] == 1.0
     assert rows[20]["noisy_aggregate_shots_per_s"] > 0.0
+
+
+def test_bench_cli_writes_clean_json_out_file(tmp_path):
+    out_file = tmp_path / "bench_out.json"
+    rc = sq.main(["bench", "--cpu", "--shots", "24", "--out", str(out_file)])
+    assert rc == 0
+    data = json.loads(out_file.read_text(encoding="utf-8"))
+    assert data["best"]["shots_per_s"] > 0.0
+    assert data["best"]["error"] is None
