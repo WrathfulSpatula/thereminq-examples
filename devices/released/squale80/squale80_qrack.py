@@ -37,6 +37,7 @@ import argparse
 import concurrent.futures
 import dataclasses
 import functools
+import importlib.util
 import json
 import math
 import multiprocessing as mp
@@ -48,35 +49,33 @@ import subprocess
 import sys
 import tempfile
 import time
+import traceback
 from collections import Counter
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
 
-# Configure compiled libqrack path & CPU ceilings BEFORE importing pyqrack.
+# Configure compiled libqrack path BEFORE any worker imports pyqrack.
 QRACK_LIB_PATH = os.environ.get("QRACK_LIB_PATH", "/usr/local/lib/qrack/libqrack_pinvoke.so")
 if os.path.exists(QRACK_LIB_PATH):
     os.environ.setdefault("PYQRACK_SHARED_LIB_PATH", QRACK_LIB_PATH)
+_NO_ICD_DIR = os.path.join(tempfile.gettempdir(), "squale80_no_icd")
 if "--cpu" in sys.argv:
     _cpu_qb = "18" if "ft-prep" in sys.argv else "16"
     os.environ.setdefault("QRACK_MAX_CPU_QB", _cpu_qb)
-    _no_icd = os.path.join(tempfile.gettempdir(), "squale80_no_icd")
-    os.makedirs(_no_icd, exist_ok=True)
-    os.environ.setdefault("OCL_ICD_VENDORS", _no_icd)
+    os.makedirs(_NO_ICD_DIR, exist_ok=True)
+    os.environ.setdefault("OCL_ICD_VENDORS", _NO_ICD_DIR)
 
 import numpy as np
 
-try:
-    from pyqrack import Pauli, QrackSimulator
-    from pyqrack.qrack_system import Qrack
-
-    HAVE_QRACK = True
-    _QRACK_ERR: Optional[Exception] = None
-except Exception as exc:  # noqa: BLE001
-    Pauli = None  # type: ignore[assignment]
-    QrackSimulator = None  # type: ignore[assignment]
-    Qrack = None  # type: ignore[assignment]
-    HAVE_QRACK = False
-    _QRACK_ERR = exc
+# Lazy PyQrack globals: importing this module must NOT initialize an OpenCL context in
+# the parent process, so spawned CPU/GPU workers can isolate their own environment.
+Pauli = None  # type: ignore[assignment]
+QrackSimulator = None  # type: ignore[assignment]
+Qrack = None  # type: ignore[assignment]
+HAVE_QRACK = importlib.util.find_spec("pyqrack") is not None
+_QRACK_LOADED = False
+_QRACK_ERR: Optional[Exception] = None
+_CACHED_FPPOW: Optional[int] = None
 
 # ---------------------------------------------------------------------------
 # Constants: Physical encoding, circuit definitions, and Sqale targets
@@ -259,22 +258,69 @@ _TWO_Q_PAULIS: Tuple[Tuple[int, int], ...] = tuple(
 # ---------------------------------------------------------------------------
 
 
-def _need_qrack() -> None:
-    if not HAVE_QRACK:
+def _ensure_qrack() -> None:
+    """Lazily import PyQrack inside the active process after env vars are configured."""
+    global Pauli, QrackSimulator, Qrack, HAVE_QRACK, _QRACK_LOADED, _QRACK_ERR, _CACHED_FPPOW
+    if _QRACK_LOADED:
+        return
+    try:
+        from pyqrack import Pauli as _Pauli, QrackSimulator as _QrackSimulator
+        from pyqrack.qrack_system import Qrack as _Qrack
+
+        Pauli = _Pauli
+        QrackSimulator = _QrackSimulator
+        Qrack = _Qrack
+        HAVE_QRACK = True
+        _QRACK_LOADED = True
+        _QRACK_ERR = None
+        try:
+            _CACHED_FPPOW = int(Qrack.fppow)
+        except Exception:  # noqa: BLE001
+            pass
+    except Exception as exc:  # noqa: BLE001
+        HAVE_QRACK = False
+        _QRACK_ERR = exc
         raise RuntimeError(
             "PyQrack failed to import. Install `pyqrack-cpu` (or OpenCL `pyqrack`) "
-            f"and system BLAS (`libopenblas0`). Original error: {_QRACK_ERR}"
-        )
+            f"and system BLAS (`libopenblas0`). Original error: {exc}"
+        ) from exc
+
+
+def _need_qrack() -> None:
+    _ensure_qrack()
 
 
 def get_qrack_fppow() -> int:
-    """Return active Qrack floating-point power (4=fp16, 5=fp32, 6=fp64)."""
+    """Return active Qrack floating-point power (4=fp16, 5=fp32, 6=fp64) without touching GPU."""
+    global _CACHED_FPPOW
+    if _CACHED_FPPOW is not None:
+        return _CACHED_FPPOW
+    if _QRACK_LOADED and Qrack is not None:
+        try:
+            _CACHED_FPPOW = int(Qrack.fppow)
+            return _CACHED_FPPOW
+        except Exception:  # noqa: BLE001
+            return 5
     if not HAVE_QRACK:
         return 5
+    # Probe in a short isolated subprocess with empty OCL_ICD_VENDORS so `plan --json`
+    # never initializes an OpenCL context in the parent process.
     try:
-        return int(Qrack.fppow)
+        env = os.environ.copy()
+        os.makedirs(_NO_ICD_DIR, exist_ok=True)
+        env["OCL_ICD_VENDORS"] = _NO_ICD_DIR
+        out = subprocess.run(
+            [sys.executable, "-c", "from pyqrack.qrack_system import Qrack; print(int(Qrack.fppow))"],
+            capture_output=True, text=True, timeout=15, env=env,
+        )
+        if out.returncode == 0:
+            lines = [ln.strip() for ln in out.stdout.splitlines() if ln.strip().isdigit()]
+            if lines:
+                _CACHED_FPPOW = int(lines[-1])
+                return _CACHED_FPPOW
     except Exception:  # noqa: BLE001
-        return 5
+        pass
+    return 5
 
 
 def precision_info(fppow: Optional[int] = None) -> Dict[str, Any]:
@@ -306,7 +352,9 @@ def make_simulator(
     is_gpu: bool = False,
     is_stabilizer_hybrid: bool = False,
     is_schmidt_decompose: bool = True,
+    is_cpu_gpu_hybrid: bool = True,
     device_id: Optional[int] = None,
+    concurrency: Optional[int] = None,
 ) -> "QrackSimulator":
     """Construct a PyQrack QrackSimulator with exact tensor-network-free settings.
 
@@ -315,53 +363,103 @@ def make_simulator(
     an 8-qubit product partition (256 amplitudes), fusing to 16 qubits only during the
     4 interblock CZs, then splitting back immediately after Slot A is measured out.
     """
-    _need_qrack()
-    if device_id is not None and is_gpu:
-        dev_str = str(int(device_id))
-        os.environ["QRACK_DEFAULT_DEVICE"] = dev_str
-        os.environ["QRACK_OCL_DEFAULT_DEVICE"] = dev_str
-        os.environ["QRACK_QUNITMULTI_DEVICES"] = dev_str
-        os.environ["QRACK_QPAGER_DEVICES"] = dev_str
-    elif not is_gpu:
-        os.environ.setdefault("QRACK_MAX_CPU_QB", str(max(16, int(n_qubits))))
+    if is_gpu:
+        if os.environ.get("OCL_ICD_VENDORS") == _NO_ICD_DIR:
+            os.environ.pop("OCL_ICD_VENDORS", None)
+        # Do not let a CPU width cap force GPU workers onto CPU or trip fidelity guards.
+        os.environ.pop("QRACK_MAX_CPU_QB", None)
+        if device_id is not None:
+            dev_str = str(int(device_id))
+            os.environ["QRACK_DEFAULT_DEVICE"] = dev_str
+            os.environ["QRACK_OCL_DEFAULT_DEVICE"] = dev_str
+            os.environ["QRACK_QUNITMULTI_DEVICES"] = dev_str
+            os.environ["QRACK_QPAGER_DEVICES"] = dev_str
+    else:
+        os.makedirs(_NO_ICD_DIR, exist_ok=True)
+        os.environ["OCL_ICD_VENDORS"] = _NO_ICD_DIR
+        os.environ["QRACK_MAX_CPU_QB"] = str(max(18, int(n_qubits)))
+
+    _ensure_qrack()
 
     if hasattr(Qrack, "qrack_lib") and hasattr(Qrack.qrack_lib, "init_count_type"):
         sim = QrackSimulator.__new__(QrackSimulator)
         sim.is_pure_stabilizer = False
         sim.sid = Qrack.qrack_lib.init_count_type(
             int(n_qubits),
-            False,                      # is_tensor_network
-            False,                      # is_schmidt_decompose_multi
-            bool(is_schmidt_decompose), # is_schmidt_decompose
-            bool(is_stabilizer_hybrid), # is_stabilizer_hybrid
-            False,                      # is_binary_decision_tree
-            False,                      # is_paged (8q/16q fits in 2 KB / 512 KB L2/L3 cache)
-            False,                      # use internal Qrack noise (we apply explicit channel)
-            True,                       # is_cpu_gpu_hybrid
-            bool(is_gpu),               # is_gpu
-            False,                      # is_host_pointer
-            False,                      # is_sparse
+            False,                                  # is_tensor_network
+            False,                                  # is_schmidt_decompose_multi
+            bool(is_schmidt_decompose),             # is_schmidt_decompose
+            bool(is_stabilizer_hybrid),             # is_stabilizer_hybrid
+            False,                                  # is_binary_decision_tree
+            False,                                  # is_paged (8q/16q fits in 2 KB / 512 KB L2/L3 cache)
+            False,                                  # use internal Qrack noise (we apply explicit channel)
+            bool(is_gpu and is_cpu_gpu_hybrid),     # is_cpu_gpu_hybrid
+            bool(is_gpu),                           # is_gpu
+            False,                                  # is_host_pointer
+            False,                                  # is_sparse
         )
         sim._throw_if_error()
-        return sim
+    else:
+        sim = QrackSimulator(
+            int(n_qubits),
+            is_stabilizer_hybrid=bool(is_stabilizer_hybrid),
+            is_gpu=bool(is_gpu),
+        )
+    if concurrency is not None and hasattr(sim, "set_concurrency"):
+        try:
+            sim.set_concurrency(int(concurrency))
+        except Exception:  # noqa: BLE001
+            pass
+    return sim
 
-    return QrackSimulator(
-        int(n_qubits),
-        is_stabilizer_hybrid=bool(is_stabilizer_hybrid),
-        is_gpu=bool(is_gpu),
-    )
+
+def _gpu_max_workers(vram_gb: float) -> int:
+    """Estimate safe concurrent OpenCL worker processes per GPU (~0.6 GiB context + headroom)."""
+    return max(1, int((float(vram_gb) - 1.5) / 0.60))
 
 
 def detect_opencl_gpus() -> List[Dict[str, Any]]:
-    """Probe available OpenCL GPU devices via clinfo without initializing Qrack."""
+    """Probe GPU devices and VRAM without initializing an OpenCL context."""
     gpus: List[Dict[str, Any]] = []
+    if shutil.which("nvidia-smi"):
+        try:
+            out = subprocess.run(
+                ["nvidia-smi", "--query-gpu=index,name,memory.total", "--format=csv,noheader,nounits"],
+                capture_output=True, text=True, timeout=5,
+            )
+            if out.returncode == 0:
+                for ln in out.stdout.splitlines():
+                    parts = [p.strip() for p in ln.split(",")]
+                    if len(parts) >= 3:
+                        try:
+                            idx = int(parts[0])
+                            vram_gb = round(float(parts[2]) / 1024.0, 2)
+                        except ValueError:
+                            continue
+                        gpus.append({
+                            "index": idx,
+                            "name": parts[1],
+                            "vram_gb": vram_gb,
+                            "max_workers": _gpu_max_workers(vram_gb),
+                        })
+                if gpus:
+                    return gpus
+        except Exception:  # noqa: BLE001
+            pass
+
     if shutil.which("clinfo"):
         try:
-            out = subprocess.run(["clinfo", "-l"], capture_output=True, text=True, timeout=5).stdout
+            out_txt = subprocess.run(["clinfo", "-l"], capture_output=True, text=True, timeout=5).stdout
             idx = 0
-            for ln in out.splitlines():
+            for ln in out_txt.splitlines():
                 if "Device #" in ln and not any(tok in ln.lower() for tok in ("cpu", "pthread", "pocl")):
-                    gpus.append({"index": idx, "name": ln.split(":", 1)[-1].strip()})
+                    vram_gb = 8.0
+                    gpus.append({
+                        "index": idx,
+                        "name": ln.split(":", 1)[-1].strip(),
+                        "vram_gb": vram_gb,
+                        "max_workers": _gpu_max_workers(vram_gb),
+                    })
                     idx += 1
         except Exception:  # noqa: BLE001
             pass
@@ -370,7 +468,7 @@ def detect_opencl_gpus() -> List[Dict[str, Any]]:
 
 def build_hardware_plan() -> Dict[str, Any]:
     pinfo = precision_info()
-    cpus = os.cpu_count() or 1
+    cpus = max(1, os.cpu_count() or 1)
     gpus = detect_opencl_gpus()
     mem_gb = None
     try:
@@ -381,7 +479,27 @@ def build_hardware_plan() -> Dict[str, Any]:
                     break
     except OSError:
         pass
-    rec_workers = max(1, len(gpus)) if gpus else max(1, cpus)
+
+    if gpus:
+        total_vram_cap = sum(int(g.get("max_workers", _gpu_max_workers(g.get("vram_gb", 8.0)))) for g in gpus)
+        if cpus <= 4:
+            rec_gpu_w = min(max(cpus, 4 * len(gpus)), total_vram_cap)
+        else:
+            rec_gpu_w = min(cpus, total_vram_cap)
+        rec_workers = max(1, rec_gpu_w)
+        hyb_gpu = min(max(2, cpus // 2), total_vram_cap)
+        hyb_cpu = max(0, cpus - hyb_gpu)
+        oversub_gpu = min(max(cpus + 4, int(round(1.5 * cpus))), total_vram_cap)
+        hybrid_split = {"gpu_workers": hyb_gpu, "cpu_workers": hyb_cpu}
+        backend = "opencl"
+    else:
+        total_vram_cap = 0
+        rec_gpu_w = 0
+        rec_workers = cpus
+        oversub_gpu = 0
+        hybrid_split = {"gpu_workers": 0, "cpu_workers": cpus}
+        backend = "cpu"
+
     return {
         "device": "squale80",
         "reference": "arXiv:2612.14493v1",
@@ -392,8 +510,13 @@ def build_hardware_plan() -> Dict[str, Any]:
         "cpu_cores": cpus,
         "host_ram_gb": mem_gb,
         "opencl_gpus": gpus,
-        "recommended_backend": "opencl" if gpus else "cpu",
+        "total_gpu_vram_worker_cap": total_vram_cap,
+        "recommended_backend": backend,
         "recommended_workers": rec_workers,
+        "recommended_gpu_workers": rec_gpu_w,
+        "recommended_cpu_workers": cpus,
+        "recommended_oversub_gpu_workers": oversub_gpu,
+        "recommended_hybrid_split": hybrid_split,
         "hgs_target_shots": [100_000, 1_000_000],
         "expected_hgs_strict_hits_at_100k": round(100_000 * SQALE_TARGETS["hgs_strict_yield"]),
         "expected_hgs_supported_at_100k": round(100_000 * (8 / 88218)),
@@ -980,33 +1103,81 @@ def run_separable_shot(
 # ---------------------------------------------------------------------------
 
 
-def _worker_simulate_chunk(
-    args: Tuple[str, int, int, int, Dict[str, Any], bool, bool, Optional[int], bool]
-) -> Tuple[np.ndarray, np.ndarray, float]:
-    mode, n_shots, n_blocks, seed, noise_dict, is_gpu, is_stab, device_id, ft_prep = args
-    noise = SqaleNoiseParams(**noise_dict)
-    cz_cdf = noise.cz_pauli_cdf()
-    rng = random.Random(seed)
+def _format_eta(seconds: float) -> str:
+    sec = max(0, int(round(seconds)))
+    if sec >= 3600:
+        return f"{sec // 3600}h{(sec % 3600) // 60:02d}m"
+    if sec >= 60:
+        return f"{sec // 60}m{sec % 60:02d}s"
+    return f"{sec}s"
 
-    if mode == "hgs":
-        n_q = 17 if ft_prep else 16
-        ft_anc = 16 if ft_prep else None
-    else:
-        n_q = 9 if ft_prep else 8
-        ft_anc = 8 if ft_prep else None
 
-    sim = make_simulator(
-        n_q,
-        is_gpu=is_gpu,
-        is_stabilizer_hybrid=is_stab,
-        is_schmidt_decompose=True,
-        device_id=device_id,
-    )
+def resolve_worker_topology(
+    mode: str,
+    *,
+    workers: int = 0,
+    is_gpu: bool = False,
+    gpus: Optional[Sequence[int]] = None,
+    gpu_workers: Optional[int] = None,
+    cpu_workers: Optional[int] = None,
+    force_gpu: bool = False,
+) -> Tuple[int, int, List[int]]:
+    """Resolve ``(n_gpu_workers, n_cpu_workers, gpu_ids)`` for a simulation mode.
 
+    Explicit ``gpu_workers`` / ``cpu_workers`` always take precedence.
+    For 8-qubit separable circuits (``stateprep``, ``qubo``), 256-amplitude blocks run
+    fastest in CPU L1 cache with zero OpenCL init overhead, so they default to pure CPU
+    workers unless ``gpu_workers`` or ``force_gpu`` is explicitly requested.
+    """
+    cpus = max(1, os.cpu_count() or 1)
+    gpu_ids = [int(x) for x in gpus] if gpus else []
+    if is_gpu and not gpu_ids:
+        probed = detect_opencl_gpus()
+        gpu_ids = [int(g["index"]) for g in probed] if probed else [0]
+
+    if gpu_workers is not None or cpu_workers is not None:
+        w_gpu = max(0, int(gpu_workers or 0))
+        w_cpu = max(0, int(cpu_workers or 0))
+        if w_gpu > 0 and not gpu_ids:
+            probed = detect_opencl_gpus()
+            gpu_ids = [int(g["index"]) for g in probed] if probed else [0]
+        if w_gpu == 0 and w_cpu == 0:
+            w_cpu = cpus
+        return w_gpu, w_cpu, gpu_ids
+
+    # 8-qubit separable fast path: prefer CPU workers unless explicitly forced to GPU.
+    if mode in ("stateprep", "qubo") and not force_gpu:
+        n_cpu = max(1, int(workers) if workers > 0 else cpus)
+        return 0, n_cpu, []
+
+    if is_gpu:
+        if workers > 0:
+            w_gpu = max(1, int(workers))
+        else:
+            probed = detect_opencl_gpus()
+            if probed:
+                cap = sum(int(g["max_workers"]) for g in probed)
+                w_gpu = min(max(cpus, 4 * len(probed)), cap) if cpus <= 4 else min(cpus, cap)
+            else:
+                w_gpu = max(1, cpus)
+        return w_gpu, 0, gpu_ids
+
+    n_cpu = max(1, int(workers) if workers > 0 else cpus)
+    return 0, n_cpu, []
+
+
+def _run_shots_with_sim(
+    sim: "QrackSimulator",
+    mode: str,
+    n_shots: int,
+    n_blocks: int,
+    rng: random.Random,
+    noise: SqaleNoiseParams,
+    cz_cdf: Tuple[float, ...],
+    ft_anc: Optional[int],
+) -> Tuple[np.ndarray, np.ndarray]:
     records = np.empty((n_shots, 8 * n_blocks), dtype=np.uint8)
     loss_stages = np.full((n_shots, 8 * n_blocks), LOSS_ALIVE, dtype=np.int8)
-
-    t0 = time.perf_counter()
     if mode == "hgs":
         for i in range(n_shots):
             run_hgs_shot(sim, n_blocks, rng, noise, cz_cdf, records[i], loss_stages[i], ft_ancilla=ft_anc)
@@ -1025,6 +1196,85 @@ def _worker_simulate_chunk(
             )
     else:
         raise ValueError(f"Unknown simulation mode: {mode}")
+    return records, loss_stages
+
+
+def _persistent_worker_loop(
+    task_queue: Any,
+    result_queue: Any,
+    mode: str,
+    n_blocks: int,
+    noise_dict: Dict[str, Any],
+    is_gpu: bool,
+    is_cpu_gpu_hybrid: bool,
+    is_stab: bool,
+    device_id: Optional[int],
+    ft_prep: bool,
+) -> None:
+    """Long-lived worker process pulling micro-chunks from ``task_queue`` until ``None``."""
+    worker_kind = "gpu" if is_gpu else "cpu"
+    try:
+        # Prevent BLAS/OpenMP oversubscription across concurrent worker processes.
+        os.environ["OMP_NUM_THREADS"] = "1"
+        os.environ["OPENBLAS_NUM_THREADS"] = "1"
+        os.environ["MKL_NUM_THREADS"] = "1"
+
+        noise = SqaleNoiseParams(**noise_dict)
+        cz_cdf = noise.cz_pauli_cdf()
+        if mode == "hgs":
+            n_q = 17 if ft_prep else 16
+            ft_anc = 16 if ft_prep else None
+        else:
+            n_q = 9 if ft_prep else 8
+            ft_anc = 8 if ft_prep else None
+
+        sim = make_simulator(
+            n_q,
+            is_gpu=is_gpu,
+            is_stabilizer_hybrid=is_stab,
+            is_schmidt_decompose=True,
+            is_cpu_gpu_hybrid=is_cpu_gpu_hybrid,
+            device_id=device_id,
+            concurrency=1,
+        )
+
+        while True:
+            item = task_queue.get()
+            if item is None:
+                break
+            chunk_idx, chunk_shots, chunk_seed = item
+            rng = random.Random(chunk_seed)
+            rec, ls = _run_shots_with_sim(sim, mode, chunk_shots, n_blocks, rng, noise, cz_cdf, ft_anc)
+            result_queue.put((chunk_idx, rec, ls, worker_kind))
+    except Exception:  # noqa: BLE001
+        result_queue.put((-1, traceback.format_exc(), None, worker_kind))
+
+
+def _worker_simulate_chunk(
+    args: Tuple[str, int, int, int, Dict[str, Any], bool, bool, Optional[int], bool]
+) -> Tuple[np.ndarray, np.ndarray, float]:
+    """Single-chunk helper kept for direct compatibility and inline 1-worker runs."""
+    mode, n_shots, n_blocks, seed, noise_dict, is_gpu, is_stab, device_id, ft_prep = args
+    noise = SqaleNoiseParams(**noise_dict)
+    cz_cdf = noise.cz_pauli_cdf()
+    rng = random.Random(seed)
+    if mode == "hgs":
+        n_q = 17 if ft_prep else 16
+        ft_anc = 16 if ft_prep else None
+    else:
+        n_q = 9 if ft_prep else 8
+        ft_anc = 8 if ft_prep else None
+
+    sim = make_simulator(
+        n_q,
+        is_gpu=is_gpu,
+        is_stabilizer_hybrid=is_stab,
+        is_schmidt_decompose=True,
+        device_id=device_id,
+        concurrency=1,
+    )
+    t0 = time.perf_counter()
+    records, loss_stages = _run_shots_with_sim(sim, mode, n_shots, n_blocks, rng, noise, cz_cdf, ft_anc)
     dt = time.perf_counter() - t0
     return records, loss_stages, dt
 
@@ -1036,39 +1286,144 @@ def simulate_batch(
     n_blocks: int = 10,
     noise: Optional[SqaleNoiseParams] = None,
     seed: int = 20261218,
-    workers: int = 1,
+    workers: int = 0,
     is_gpu: bool = False,
     gpus: Optional[Sequence[int]] = None,
+    gpu_workers: Optional[int] = None,
+    cpu_workers: Optional[int] = None,
+    force_gpu: bool = False,
     is_stabilizer_hybrid: bool = False,
     ft_prep: bool = False,
+    progress: bool = False,
+    chunk_size: Optional[int] = None,
 ) -> Tuple[np.ndarray, np.ndarray, float]:
-    """Run ``n_shots`` Monte Carlo trajectories across CPU cores or OpenCL GPUs."""
+    """Run ``n_shots`` trajectories across a heterogeneous CPU+GPU dynamic-chunk worker pool."""
     params = SqaleNoiseParams() if noise is None else noise
     noise_dict = params.to_dict()
-    n_workers = max(1, min(int(workers), int(n_shots)))
 
-    if n_workers == 1:
-        dev = gpus[0] if (is_gpu and gpus) else None
+    w_gpu, w_cpu, gpu_ids = resolve_worker_topology(
+        mode,
+        workers=workers,
+        is_gpu=is_gpu,
+        gpus=gpus,
+        gpu_workers=gpu_workers,
+        cpu_workers=cpu_workers,
+        force_gpu=force_gpu,
+    )
+    total_workers = max(1, min(w_gpu + w_cpu, max(1, int(n_shots))))
+    if total_workers < w_gpu + w_cpu:
+        # Shrink excess workers when n_shots is tiny (e.g. unit tests)
+        w_gpu = min(w_gpu, total_workers)
+        w_cpu = total_workers - w_gpu
+
+    if total_workers == 1:
+        use_gpu = w_gpu > 0
+        dev = gpu_ids[0] if (use_gpu and gpu_ids) else None
+        if use_gpu and force_gpu:
+            # Inline single pure-GPU run
+            noise_obj = SqaleNoiseParams(**noise_dict)
+            n_q = (17 if ft_prep else 16) if mode == "hgs" else (9 if ft_prep else 8)
+            ft_anc = (16 if ft_prep else None) if mode == "hgs" else (8 if ft_prep else None)
+            sim = make_simulator(
+                n_q, is_gpu=True, is_stabilizer_hybrid=is_stabilizer_hybrid,
+                is_schmidt_decompose=True, is_cpu_gpu_hybrid=False, device_id=dev, concurrency=1,
+            )
+            t0 = time.perf_counter()
+            rec, ls = _run_shots_with_sim(
+                sim, mode, n_shots, n_blocks, random.Random(seed), noise_obj, noise_obj.cz_pauli_cdf(), ft_anc
+            )
+            return rec, ls, time.perf_counter() - t0
         return _worker_simulate_chunk(
-            (mode, n_shots, n_blocks, seed, noise_dict, is_gpu, is_stabilizer_hybrid, dev, ft_prep)
+            (mode, n_shots, n_blocks, seed, noise_dict, use_gpu, is_stabilizer_hybrid, dev, ft_prep)
         )
 
-    base, rem = divmod(n_shots, n_workers)
-    tasks = []
-    for w in range(n_workers):
-        chunk = base + (1 if w < rem else 0)
-        dev = gpus[w % len(gpus)] if (is_gpu and gpus) else None
-        tasks.append(
-            (mode, chunk, n_blocks, seed + 100003 * w, noise_dict, is_gpu, is_stabilizer_hybrid, dev, ft_prep)
+    # Dynamic micro-chunking for load balancing across heterogeneous GPU & CPU workers.
+    if chunk_size is not None and chunk_size > 0:
+        csize = int(chunk_size)
+    else:
+        target_chunks = max(total_workers * 6, min(256, max(1, n_shots // 64)))
+        csize = max(8, min(500, (n_shots + target_chunks - 1) // target_chunks))
+
+    chunks: List[Tuple[int, int, int]] = []
+    offset = 0
+    c_idx = 0
+    while offset < n_shots:
+        cnt = min(csize, n_shots - offset)
+        chunks.append((c_idx, cnt, seed + 100003 * c_idx))
+        offset += cnt
+        c_idx += 1
+
+    ctx = mp.get_context("spawn")
+    task_q: Any = ctx.Queue()
+    result_q: Any = ctx.Queue()
+
+    procs: List[Any] = []
+    for i in range(w_gpu):
+        dev = gpu_ids[i % len(gpu_ids)] if gpu_ids else 0
+        p = ctx.Process(
+            target=_persistent_worker_loop,
+            args=(task_q, result_q, mode, n_blocks, noise_dict, True, not force_gpu, is_stabilizer_hybrid, dev, ft_prep),
+            daemon=True,
         )
+        procs.append(p)
+    for _ in range(w_cpu):
+        p = ctx.Process(
+            target=_persistent_worker_loop,
+            args=(task_q, result_q, mode, n_blocks, noise_dict, False, False, is_stabilizer_hybrid, None, ft_prep),
+            daemon=True,
+        )
+        procs.append(p)
 
     t0 = time.perf_counter()
-    ctx = mp.get_context("spawn")
-    with concurrent.futures.ProcessPoolExecutor(max_workers=n_workers, mp_context=ctx) as ex:
-        results = list(ex.map(_worker_simulate_chunk, tasks))
+    for p in procs:
+        p.start()
+
+    for item in chunks:
+        task_q.put(item)
+    for _ in procs:
+        task_q.put(None)
+
+    done_chunks: List[Tuple[int, np.ndarray, np.ndarray]] = []
+    shots_done = 0
+    last_print = t0
+    gpu_shots = 0
+    cpu_shots = 0
+
+    try:
+        while len(done_chunks) < len(chunks):
+            c_idx_r, rec_r, ls_r, kind_r = result_q.get()
+            if c_idx_r == -1:
+                raise RuntimeError(f"Worker ({kind_r}) failed:\n{rec_r}")
+            done_chunks.append((c_idx_r, rec_r, ls_r))
+            n_r = int(rec_r.shape[0])
+            shots_done += n_r
+            if kind_r == "gpu":
+                gpu_shots += n_r
+            else:
+                cpu_shots += n_r
+            now = time.perf_counter()
+            if progress and (now - last_print >= 3.0 or shots_done == n_shots):
+                elapsed = max(1e-6, now - t0)
+                rate = shots_done / elapsed
+                eta = (n_shots - shots_done) / max(rate, 1e-9)
+                pct = 100.0 * shots_done / max(1, n_shots)
+                print(
+                    f"  [{mode}] {shots_done:,}/{n_shots:,} shots ({pct:.1f}%) | "
+                    f"{rate:.1f} shots/s (GPU: {w_gpu}w/{gpu_shots:,}s, CPU: {w_cpu}w/{cpu_shots:,}s) | "
+                    f"ETA {_format_eta(eta)}",
+                    flush=True,
+                )
+                last_print = now
+    finally:
+        for p in procs:
+            p.join(timeout=10.0)
+            if p.is_alive():
+                p.terminate()
+
     wall = time.perf_counter() - t0
-    records = np.concatenate([r[0] for r in results], axis=0)
-    loss_stages = np.concatenate([r[1] for r in results], axis=0)
+    done_chunks.sort(key=lambda t: t[0])
+    records = np.concatenate([t[1] for t in done_chunks], axis=0)
+    loss_stages = np.concatenate([t[2] for t in done_chunks], axis=0)
     return records, loss_stages, wall
 
 
@@ -1916,9 +2271,13 @@ def analyze_qubo_dataset(records: np.ndarray) -> Dict[str, Any]:
 def run_deconvolution_ablation(
     *,
     n_shots: int = 8000,
-    workers: int = 1,
+    workers: int = 0,
     is_gpu: bool = False,
     gpus: Optional[Sequence[int]] = None,
+    gpu_workers: Optional[int] = None,
+    cpu_workers: Optional[int] = None,
+    force_gpu: bool = False,
+    progress: bool = False,
     seed: int = 701,
     base_noise: Optional[SqaleNoiseParams] = None,
 ) -> Dict[str, Any]:
@@ -1941,6 +2300,7 @@ def run_deconvolution_ablation(
         recs, _, wall = simulate_batch(
             "hgs", n_shots, n_blocks=10, noise=p, seed=seed + 997 * idx,
             workers=workers, is_gpu=is_gpu, gpus=gpus,
+            gpu_workers=gpu_workers, cpu_workers=cpu_workers, force_gpu=force_gpu, progress=progress,
         )
         corrs = analyze_stabilizer_correlations(recs, n_bootstrap=200)
         d1 = corrs["mean_corr_by_sep"].get("1", {"mean": 0.0, "ci_95": [0.0, 0.0]})
@@ -1966,9 +2326,13 @@ def run_ft_prep_comparison(
     *,
     stateprep_shots: int = 3000,
     hgs_shots: int = 5000,
-    workers: int = 1,
+    workers: int = 0,
     is_gpu: bool = False,
     gpus: Optional[Sequence[int]] = None,
+    gpu_workers: Optional[int] = None,
+    cpu_workers: Optional[int] = None,
+    force_gpu: bool = False,
+    progress: bool = False,
     seed: int = 702,
     base_noise: Optional[SqaleNoiseParams] = None,
 ) -> Dict[str, Any]:
@@ -1978,12 +2342,14 @@ def run_ft_prep_comparison(
     for label, ft in (("non_ft_prep", False), ("ft_ancilla_prep", True)):
         sp_rec, _, sp_wall = simulate_batch(
             "stateprep", stateprep_shots, n_blocks=10, noise=base, seed=seed + (10 if ft else 0),
-            workers=workers, is_gpu=is_gpu, gpus=gpus, ft_prep=ft,
+            workers=workers, is_gpu=is_gpu, gpus=gpus,
+            gpu_workers=gpu_workers, cpu_workers=cpu_workers, force_gpu=force_gpu, progress=progress, ft_prep=ft,
         )
         sp_res = analyze_stateprep_dataset(sp_rec)
         hgs_rec, _, hgs_wall = simulate_batch(
             "hgs", hgs_shots, n_blocks=10, noise=base, seed=seed + 100 + (10 if ft else 0),
-            workers=workers, is_gpu=is_gpu, gpus=gpus, ft_prep=ft,
+            workers=workers, is_gpu=is_gpu, gpus=gpus,
+            gpu_workers=gpu_workers, cpu_workers=cpu_workers, force_gpu=force_gpu, progress=progress, ft_prep=ft,
         )
         hgs_res = analyze_hgs_dataset(hgs_rec, n_bootstrap=100)
         out[label] = {
@@ -2055,7 +2421,12 @@ def run_scaling_benchmark(
     *,
     shots_noiseless: int = 16,
     shots_noisy: int = 64,
+    workers: int = 0,
     is_gpu: bool = False,
+    gpus: Optional[Sequence[int]] = None,
+    gpu_workers: Optional[int] = None,
+    cpu_workers: Optional[int] = None,
+    force_gpu: bool = False,
     seed: int = 704,
     base_noise: Optional[SqaleNoiseParams] = None,
 ) -> Dict[str, Any]:
@@ -2063,18 +2434,29 @@ def run_scaling_benchmark(
     pinfo = precision_info()
     noise = SqaleNoiseParams() if base_noise is None else base_noise
     noiseless = SqaleNoiseParams.noiseless()
+    w_gpu, w_cpu, _ = resolve_worker_topology(
+        "hgs", workers=workers, is_gpu=is_gpu, gpus=gpus,
+        gpu_workers=gpu_workers, cpu_workers=cpu_workers, force_gpu=force_gpu,
+    )
+    eff_workers_max = max(1, w_gpu + w_cpu)
     rows = []
     for b in block_counts:
         if b % 2 != 0 or b < 4:
             raise ValueError(f"Block count must be even >= 4, got {b}")
+        eff_id = min(eff_workers_max, max(1, shots_noiseless))
         rec_id, _, wall_id = simulate_batch(
-            "hgs", shots_noiseless, n_blocks=b, noise=noiseless, seed=seed + b, is_gpu=is_gpu
+            "hgs", shots_noiseless, n_blocks=b, noise=noiseless, seed=seed + b,
+            workers=workers, is_gpu=is_gpu, gpus=gpus,
+            gpu_workers=gpu_workers, cpu_workers=cpu_workers, force_gpu=force_gpu,
         )
         acc_id, log_id, _ = decode_832_dataset(rec_id, max_recovered_blocks=0)
         in_supp_id = sum(1 for i in range(len(log_id)) if hgs_exact_in_support(log_id[i]))
 
+        eff_n = min(eff_workers_max, max(1, shots_noisy))
         rec_n, _, wall_n = simulate_batch(
-            "hgs", shots_noisy, n_blocks=b, noise=noise, seed=seed + 1000 + b, is_gpu=is_gpu
+            "hgs", shots_noisy, n_blocks=b, noise=noise, seed=seed + 1000 + b,
+            workers=workers, is_gpu=is_gpu, gpus=gpus,
+            gpu_workers=gpu_workers, cpu_workers=cpu_workers, force_gpu=force_gpu,
         )
         all_alive = (rec_n != ERASED).all(axis=1)
         blk_n = rec_n.reshape(shots_noisy, b, 8)
@@ -2085,12 +2467,16 @@ def run_scaling_benchmark(
             "logical_qubits": 3 * b,
             "support_log2": hgs_support_log2_size(b),
             "statevector_kb": pinfo["window_16q_kb"],
+            "workers_gpu": w_gpu,
+            "workers_cpu": w_cpu,
             "noiseless_shots": shots_noiseless,
             "noiseless_exact_support_rate": in_supp_id / max(1, int(acc_id.sum())),
-            "noiseless_ms_per_shot": (wall_id / shots_noiseless) * 1000.0,
+            "noiseless_ms_per_shot": (wall_id * eff_id / shots_noiseless) * 1000.0,
+            "noiseless_aggregate_shots_per_s": shots_noiseless / max(wall_id, 1e-9),
             "noisy_shots": shots_noisy,
-            "noisy_ms_per_shot": (wall_n / shots_noisy) * 1000.0,
-            "noisy_ms_per_shot_per_block": ((wall_n / shots_noisy) * 1000.0) / b,
+            "noisy_ms_per_shot": (wall_n * eff_n / shots_noisy) * 1000.0,
+            "noisy_ms_per_shot_per_block": ((wall_n * eff_n / shots_noisy) * 1000.0) / b,
+            "noisy_aggregate_shots_per_s": shots_noisy / max(wall_n, 1e-9),
             "empirical_all_alive_rate": float(all_alive.mean()),
             "empirical_le1_erasure_rate": float(one_or_zero.mean()),
             # Exact analytical scaling of survival & single-erasure recoverability
@@ -2099,6 +2485,105 @@ def run_scaling_benchmark(
             ),
         })
     return {"precision": pinfo, "rows": rows}
+
+
+def run_compute_benchmark(
+    *,
+    n_shots: int = 400,
+    is_gpu: bool = False,
+    gpus: Optional[Sequence[int]] = None,
+    seed: int = 9001,
+) -> Dict[str, Any]:
+    """Auto-tune CPU vs OpenCL GPU vs hybrid CPU+GPU worker topology on 16q HGS."""
+    cpus = max(1, os.cpu_count() or 1)
+    gpu_ids = [int(x) for x in gpus] if gpus else []
+    probed = detect_opencl_gpus() if is_gpu else []
+    if is_gpu and not gpu_ids:
+        gpu_ids = [int(g["index"]) for g in probed] if probed else [0]
+    vram_cap = sum(int(g["max_workers"]) for g in probed) if probed else (cpus if is_gpu else 0)
+
+    candidates: List[Dict[str, Any]] = []
+    if not is_gpu:
+        candidates.append({"name": "single_core", "gpu_workers": 0, "cpu_workers": 1, "force_gpu": False})
+        if cpus > 1:
+            candidates.append({"name": f"all_cpu_{cpus}w", "gpu_workers": 0, "cpu_workers": cpus, "force_gpu": False})
+    else:
+        n_gpu_base = max(1, min(cpus, vram_cap))
+        hyb_gpu = max(1, min(max(2, cpus // 2), vram_cap))
+        hyb_cpu = max(1, cpus - hyb_gpu)
+        candidates.append({"name": f"all_cpu_{cpus}w", "gpu_workers": 0, "cpu_workers": cpus, "force_gpu": False})
+        candidates.append({"name": f"all_gpu_hybrid_{n_gpu_base}w", "gpu_workers": n_gpu_base, "cpu_workers": 0, "force_gpu": False})
+        candidates.append({"name": f"all_gpu_pure_{n_gpu_base}w", "gpu_workers": n_gpu_base, "cpu_workers": 0, "force_gpu": True})
+        if cpus >= 2:
+            candidates.append({"name": f"hybrid_{hyb_gpu}g_{hyb_cpu}c", "gpu_workers": hyb_gpu, "cpu_workers": hyb_cpu, "force_gpu": True})
+        oversub = min(max(cpus + 4, int(round(1.5 * cpus))), vram_cap)
+        if oversub > n_gpu_base:
+            candidates.append({"name": f"oversub_gpu_{oversub}w", "gpu_workers": oversub, "cpu_workers": 0, "force_gpu": True})
+
+    noise = SqaleNoiseParams()
+    results: List[Dict[str, Any]] = []
+    for idx, cand in enumerate(candidates):
+        wg = int(cand["gpu_workers"])
+        wc = int(cand["cpu_workers"])
+        fg = bool(cand["force_gpu"])
+        try:
+            _, _, wall = simulate_batch(
+                "hgs",
+                n_shots,
+                n_blocks=10,
+                noise=noise,
+                seed=seed + 37 * idx,
+                is_gpu=(wg > 0),
+                gpus=gpu_ids if wg > 0 else None,
+                gpu_workers=wg,
+                cpu_workers=wc,
+                force_gpu=fg,
+                progress=False,
+            )
+            rate = n_shots / max(wall, 1e-9)
+            cli_args = ["--gpu-workers", str(wg), "--cpu-workers", str(wc)]
+            if wg > 0:
+                cli_args.append("--gpu")
+                if gpu_ids:
+                    cli_args += ["--gpus", ",".join(str(x) for x in gpu_ids)]
+                if fg:
+                    cli_args.append("--force-gpu")
+            else:
+                cli_args.append("--cpu")
+            results.append({
+                "name": cand["name"],
+                "gpu_workers": wg,
+                "cpu_workers": wc,
+                "force_gpu": fg,
+                "n_shots": n_shots,
+                "wall_s": round(wall, 3),
+                "shots_per_s": round(rate, 2),
+                "cli_args": cli_args,
+                "error": None,
+            })
+        except Exception as exc:  # noqa: BLE001
+            results.append({
+                "name": cand["name"],
+                "gpu_workers": wg,
+                "cpu_workers": wc,
+                "force_gpu": fg,
+                "n_shots": n_shots,
+                "wall_s": None,
+                "shots_per_s": 0.0,
+                "cli_args": [],
+                "error": str(exc),
+            })
+
+    ok = [r for r in results if r["error"] is None and r["shots_per_s"] > 0]
+    best = max(ok, key=lambda r: r["shots_per_s"]) if ok else results[0]
+    return {
+        "cpu_cores": cpus,
+        "gpus": probed,
+        "vram_worker_cap": vram_cap,
+        "n_shots": n_shots,
+        "candidates": results,
+        "best": best,
+    }
 
 
 # ---------------------------------------------------------------------------
@@ -2235,7 +2720,11 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     p_st.add_argument("--cpu", action="store_true")
 
     def add_common_sim(p: argparse.ArgumentParser) -> None:
-        p.add_argument("--workers", type=int, default=1)
+        p.add_argument("--workers", type=int, default=0, help="Total workers (0 = auto-use all available compute)")
+        p.add_argument("--gpu-workers", type=int, default=None, help="Explicit OpenCL GPU worker processes")
+        p.add_argument("--cpu-workers", type=int, default=None, help="Explicit CPU worker processes")
+        p.add_argument("--force-gpu", action="store_true", help="Disable CPU/GPU hybrid fallback on GPU workers")
+        p.add_argument("--no-progress", action="store_true", help="Disable live shot progress updates")
         p.add_argument("--gpu", action="store_true")
         p.add_argument("--cpu", action="store_true")
         p.add_argument("--gpus", type=str, default=None, help="Comma-separated OpenCL device IDs")
@@ -2243,6 +2732,14 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         p.add_argument("--out-dir", type=str, default=str(Path(__file__).resolve().parent / "records" / "run"))
         p.add_argument("--no-npz", action="store_true", help="Do not persist raw 80-trit NPZ datasets")
         p.add_argument("--noiseless", action="store_true")
+
+    p_bench = sub.add_parser("bench", help="Auto-tune CPU vs OpenCL GPU vs hybrid worker topology on 16q HGS")
+    p_bench.add_argument("--shots", type=int, default=400)
+    p_bench.add_argument("--gpu", action="store_true")
+    p_bench.add_argument("--cpu", action="store_true")
+    p_bench.add_argument("--gpus", type=str, default=None, help="Comma-separated OpenCL device IDs")
+    p_bench.add_argument("--seed", type=int, default=9001)
+    p_bench.add_argument("--json", action="store_true")
 
     p_val = sub.add_parser("validate", help="Run all Phase 6 validation benchmarks (State-Prep, Tesseract, QUBO, HGS)")
     add_common_sim(p_val)
@@ -2279,7 +2776,11 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             p = plan["precision"]
             print(f"Sqale80 plan | {p['precision']} | 16q={p['window_16q_kb']:.0f} KB | 8q={p['separable_8q_bytes']} B")
             print(f"Host: {plan['cpu_cores']} vCPUs, {plan['host_ram_gb']} GB RAM, GPUs={plan['opencl_gpus']}")
-            print(f"Recommended: --{plan['recommended_backend']} --workers {plan['recommended_workers']}")
+            print(
+                f"Recommended: --{plan['recommended_backend']} --workers {plan['recommended_workers']} "
+                f"(GPU={plan['recommended_gpu_workers']}w, CPU={plan['recommended_cpu_workers']}w, "
+                f"hybrid={plan['recommended_hybrid_split']}, oversub={plan['recommended_oversub_gpu_workers']}w)"
+            )
             if p["warning"]:
                 print(f"WARNING: {p['warning']}")
         return 0
@@ -2288,31 +2789,62 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         res = run_selftest(is_gpu=bool(args.gpu and not args.cpu))
         return 0 if res["passed"] else 1
 
+    if args.cmd == "bench":
+        gpu_list = [int(x) for x in args.gpus.split(",") if x.strip()] if args.gpus else None
+        is_gpu = bool(args.gpu and not args.cpu)
+        res = run_compute_benchmark(n_shots=args.shots, is_gpu=is_gpu, gpus=gpu_list, seed=args.seed)
+        if args.json:
+            print(json.dumps(res, indent=2))
+        else:
+            print(f"Sqale80 HGS compute benchmark ({args.shots} shots, {res['cpu_cores']} vCPUs, GPUs={res['gpus']})")
+            print(f"{'Config':22s} | {'GPU':>3s} | {'CPU':>3s} | {'Pure':>4s} | {'Wall (s)':>8s} | {'shots/s':>9s}")
+            print("-" * 64)
+            for r in res["candidates"]:
+                ws = f"{r['wall_s']:.2f}" if r["wall_s"] is not None else "ERR"
+                print(
+                    f"{r['name']:22s} | {r['gpu_workers']:3d} | {r['cpu_workers']:3d} | "
+                    f"{'yes' if r['force_gpu'] else 'no':>4s} | {ws:>8s} | {r['shots_per_s']:9.1f}"
+                )
+            b = res["best"]
+            print(f"\nBest: {b['name']} ({b['shots_per_s']:.1f} shots/s) -> {' '.join(b['cli_args'])}")
+        return 0
+
     gpu_list = [int(x) for x in args.gpus.split(",") if x.strip()] if args.gpus else None
     is_gpu = bool(args.gpu and not args.cpu)
+    show_progress = not bool(args.no_progress)
     noise = SqaleNoiseParams.noiseless() if args.noiseless else SqaleNoiseParams()
     out_dir = Path(args.out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
+    common_kw = {
+        "workers": args.workers,
+        "is_gpu": is_gpu,
+        "gpus": gpu_list,
+        "gpu_workers": args.gpu_workers,
+        "cpu_workers": args.cpu_workers,
+        "force_gpu": bool(args.force_gpu),
+        "progress": show_progress,
+    }
 
     if args.cmd == "validate":
-        print(f"Running Sqale 80q validation (workers={args.workers}, gpu={is_gpu}, fppow={get_qrack_fppow()})...")
-        sp_rec, sp_ls, sp_w = simulate_batch(
-            "stateprep", args.stateprep_shots, noise=noise, seed=args.seed, workers=args.workers, is_gpu=is_gpu, gpus=gpu_list
+        sp_top = resolve_worker_topology("stateprep", workers=args.workers, is_gpu=is_gpu, gpus=gpu_list, gpu_workers=args.gpu_workers, cpu_workers=args.cpu_workers, force_gpu=bool(args.force_gpu))
+        h_top = resolve_worker_topology("hgs", workers=args.workers, is_gpu=is_gpu, gpus=gpu_list, gpu_workers=args.gpu_workers, cpu_workers=args.cpu_workers, force_gpu=bool(args.force_gpu))
+        print(
+            f"Running Sqale 80q validation (fppow={get_qrack_fppow()} | "
+            f"separable: {sp_top[0]} GPU + {sp_top[1]} CPU | HGS: {h_top[0]} GPU + {h_top[1]} CPU | "
+            f"force_gpu={bool(args.force_gpu)})...",
+            flush=True,
         )
-        print(f"  State-Prep: {args.stateprep_shots} shots in {sp_w:.2f}s ({args.stateprep_shots/max(sp_w,1e-9):.0f} shots/s)")
+        sp_rec, sp_ls, sp_w = simulate_batch("stateprep", args.stateprep_shots, noise=noise, seed=args.seed, **common_kw)
+        print(f"  State-Prep: {args.stateprep_shots:,} shots in {sp_w:.2f}s ({args.stateprep_shots/max(sp_w,1e-9):.1f} shots/s)", flush=True)
         sp_res = analyze_stateprep_dataset(sp_rec)
 
-        q_rec, q_ls, q_w = simulate_batch(
-            "qubo", args.qubo_shots, noise=noise, seed=args.seed + 1, workers=args.workers, is_gpu=is_gpu, gpus=gpu_list
-        )
-        print(f"  Mortgage QUBO: {args.qubo_shots} shots in {q_w:.2f}s ({args.qubo_shots/max(q_w,1e-9):.0f} shots/s)")
+        q_rec, q_ls, q_w = simulate_batch("qubo", args.qubo_shots, noise=noise, seed=args.seed + 1, **common_kw)
+        print(f"  Mortgage QUBO: {args.qubo_shots:,} shots in {q_w:.2f}s ({args.qubo_shots/max(q_w,1e-9):.1f} shots/s)", flush=True)
         q_res = analyze_qubo_dataset(q_rec)
         q_theory = mp_ideal_summary()
 
-        h_rec, h_ls, h_w = simulate_batch(
-            "hgs", args.hgs_shots, noise=noise, seed=args.seed + 2, workers=args.workers, is_gpu=is_gpu, gpus=gpu_list
-        )
-        print(f"  HGS (16q window): {args.hgs_shots} shots in {h_w:.2f}s ({args.hgs_shots/max(h_w,1e-9):.0f} shots/s)")
+        h_rec, h_ls, h_w = simulate_batch("hgs", args.hgs_shots, noise=noise, seed=args.seed + 2, **common_kw)
+        print(f"  HGS (16q window): {args.hgs_shots:,} shots in {h_w:.2f}s ({args.hgs_shots/max(h_w,1e-9):.1f} shots/s)", flush=True)
         h_res = analyze_hgs_dataset(h_rec)
         de_res = analyze_delayed_erasure(h_rec, h_ls)
 
@@ -2325,6 +2857,11 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             "noise": noise.to_dict(),
             "precision": precision_info(),
             "targets": SQALE_TARGETS,
+            "workers": {
+                "separable": {"gpu": sp_top[0], "cpu": sp_top[1]},
+                "hgs": {"gpu": h_top[0], "cpu": h_top[1]},
+                "force_gpu": bool(args.force_gpu),
+            },
             "throughput": {
                 "stateprep_shots_per_s": args.stateprep_shots / max(sp_w, 1e-9),
                 "qubo_shots_per_s": args.qubo_shots / max(q_w, 1e-9),
@@ -2342,7 +2879,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
     if args.cmd == "deconvolve":
         res = run_deconvolution_ablation(
-            n_shots=args.shots, workers=args.workers, is_gpu=is_gpu, gpus=gpu_list, seed=args.seed, base_noise=noise
+            n_shots=args.shots, seed=args.seed, base_noise=noise, **common_kw
         )
         (out_dir / "deconvolve.json").write_text(json.dumps(res, indent=2), encoding="utf-8")
         print(json.dumps(res, indent=2))
@@ -2351,16 +2888,14 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     if args.cmd == "ft-prep":
         res = run_ft_prep_comparison(
             stateprep_shots=args.stateprep_shots, hgs_shots=args.hgs_shots,
-            workers=args.workers, is_gpu=is_gpu, gpus=gpu_list, seed=args.seed, base_noise=noise,
+            seed=args.seed, base_noise=noise, **common_kw,
         )
         (out_dir / "ft_prep.json").write_text(json.dumps(res, indent=2), encoding="utf-8")
         print(json.dumps(res, indent=2))
         return 0
 
     if args.cmd == "delayed-erasure":
-        rec, ls, wall = simulate_batch(
-            "hgs", args.shots, noise=noise, seed=args.seed, workers=args.workers, is_gpu=is_gpu, gpus=gpu_list
-        )
+        rec, ls, wall = simulate_batch("hgs", args.shots, noise=noise, seed=args.seed, **common_kw)
         res = analyze_delayed_erasure(rec, ls)
         res["wall_s"] = round(wall, 3)
         (out_dir / "delayed_erasure.json").write_text(json.dumps(res, indent=2), encoding="utf-8")
@@ -2370,7 +2905,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     if args.cmd == "scale":
         res = run_scaling_benchmark(
             block_counts=args.blocks, shots_noiseless=args.noiseless_shots,
-            shots_noisy=args.noisy_shots, is_gpu=is_gpu, seed=args.seed, base_noise=noise,
+            shots_noisy=args.noisy_shots, workers=args.workers, is_gpu=is_gpu, gpus=gpu_list,
+            gpu_workers=args.gpu_workers, cpu_workers=args.cpu_workers, force_gpu=bool(args.force_gpu),
+            seed=args.seed, base_noise=noise,
         )
         (out_dir / "scaling.json").write_text(json.dumps(res, indent=2), encoding="utf-8")
         print(json.dumps(res, indent=2))

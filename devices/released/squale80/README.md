@@ -101,6 +101,17 @@ Tesseract per-policy breakdown on the same `5,223` State-Prep shots: `L0Z0` (`N_
 
 ---
 
+## Multi-Worker Scaling (Full CPU & GPU Compute)
+
+Single-process OpenCL runs only use ~1 CPU core and ~12% of an A100-class GPU on the 512 KB 16-qubit window. `squale80_qrack.py` now scales automatically across all available cores and GPU SMs:
+
+- **Lazy PyQrack initialization**: Importing `squale80_qrack.py` or running `plan --json` never initializes an OpenCL context in the parent process, so spawned CPU and GPU workers isolate cleanly (`OMP_NUM_THREADS=1`, `OPENBLAS_NUM_THREADS=1`, `set_concurrency(1)`).
+- **Dynamic micro-chunk pool**: Long-lived worker processes pull micro-chunks from a shared queue for load balancing across heterogeneous GPU + CPU workers (`--gpu-workers`, `--cpu-workers`, `--force-gpu`), printing live throughput and ETA.
+- **Smart defaults**: On a 12-vCPU + A100-40GB host, `plan` recommends **12 GPU workers** (or hybrid `6 GPU + 6 CPU`, or oversubscribed `18 GPU`) for 16-qubit HGS while keeping the 8-qubit separable circuits (`stateprep`, `qubo`) on **all 12 CPU workers** (256-amplitude blocks run fastest in L1 cache without OpenCL launch overhead; pass `--force-gpu` to override).
+- **Live auto-tuner (`bench`) & NVIDIA MPS**: `squale80_colab.ipynb` starts NVIDIA MPS (`nvidia-cuda-mps-control -d`) on GPU runtimes so concurrent OpenCL workers share SMs concurrently, benchmarks `all_cpu`, `all_gpu_hybrid`, `all_gpu_pure`, `hybrid`, and `oversub_gpu`, and passes the winning topology to `validate` and all Phase 7 extensions.
+
+---
+
 ## CLI Usage
 
 ```bash
@@ -110,16 +121,25 @@ python3 squale80_qrack.py plan --json
 python3 squale80_qrack.py selftest --cpu
 python3 -m pytest test_squale80.py -v
 
-# Full validation campaign (add --gpu --gpus 0,1 on OpenCL GPU hosts)
-python3 squale80_qrack.py validate --cpu --workers 4 \
+# Auto-tune CPU vs OpenCL GPU vs hybrid worker topology on 16q HGS
+python3 squale80_qrack.py bench --gpu --shots 400      # GPU host
+python3 squale80_qrack.py bench --cpu --shots 200      # CPU-only host
+
+# Full validation campaign (--workers 0 auto-uses all available compute)
+python3 squale80_qrack.py validate --workers 0 \
     --stateprep-shots 5223 --qubo-shots 9105 --hgs-shots 10000 \
     --out-dir records/local_validation
 
+# Explicit heterogeneous hybrid split (e.g., 12-vCPU + A100-40GB Colab)
+python3 squale80_qrack.py validate --gpu --gpus 0 --gpu-workers 6 --cpu-workers 6 --force-gpu \
+    --stateprep-shots 10000 --qubo-shots 10000 --hgs-shots 100000 \
+    --out-dir records/colab_validation
+
 # Phase 7 extensions
-python3 squale80_qrack.py deconvolve --cpu --workers 4 --shots 2000 --out-dir records/local_validation
-python3 squale80_qrack.py ft-prep --cpu --workers 4 --stateprep-shots 2000 --hgs-shots 2000 --out-dir records/local_validation
-python3 squale80_qrack.py delayed-erasure --cpu --workers 4 --shots 6000 --out-dir records/local_validation
-python3 squale80_qrack.py scale --cpu --blocks 10 20 40 60 100 --out-dir records/local_validation
+python3 squale80_qrack.py deconvolve --workers 0 --shots 2000 --out-dir records/local_validation
+python3 squale80_qrack.py ft-prep --workers 0 --stateprep-shots 2000 --hgs-shots 2000 --out-dir records/local_validation
+python3 squale80_qrack.py delayed-erasure --workers 0 --shots 6000 --out-dir records/local_validation
+python3 squale80_qrack.py scale --workers 0 --blocks 10 20 40 60 100 --out-dir records/local_validation
 
 # Render all figures and poster
 python3 squale80_graph.py --in-dir records/local_validation

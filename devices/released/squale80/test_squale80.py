@@ -366,3 +366,68 @@ def test_colab_notebook_valid_json_and_python_syntax():
     for i, cell in enumerate(code_cells):
         src = "".join(cell["source"])
         compile(src, f"squale80_colab_cell_{i}.py", "exec")
+
+
+# ---------------------------------------------------------------------------
+# Multi-worker CPU/GPU scaling & planner tests
+# ---------------------------------------------------------------------------
+
+
+def test_build_hardware_plan_uses_all_compute_on_a100_host(monkeypatch):
+    monkeypatch.setattr(sq.os, "cpu_count", lambda: 12)
+    monkeypatch.setattr(
+        sq,
+        "detect_opencl_gpus",
+        lambda: [{"index": 0, "name": "NVIDIA A100-SXM4-40GB", "vram_gb": 40.0, "max_workers": 64}],
+    )
+    plan = sq.build_hardware_plan()
+    assert plan["recommended_backend"] == "opencl"
+    assert plan["recommended_workers"] == 12
+    assert plan["recommended_gpu_workers"] == 12
+    assert plan["recommended_cpu_workers"] == 12
+    assert plan["recommended_hybrid_split"] == {"gpu_workers": 6, "cpu_workers": 6}
+    assert plan["recommended_oversub_gpu_workers"] == 18
+
+
+def test_resolve_worker_topology_defaults_and_overrides(monkeypatch):
+    monkeypatch.setattr(sq.os, "cpu_count", lambda: 12)
+    monkeypatch.setattr(
+        sq,
+        "detect_opencl_gpus",
+        lambda: [{"index": 0, "name": "NVIDIA A100-SXM4-40GB", "vram_gb": 40.0, "max_workers": 64}],
+    )
+    # Separable 8q circuits stay on all CPU workers unless explicitly forced to GPU
+    assert sq.resolve_worker_topology("stateprep", is_gpu=True) == (0, 12, [])
+    assert sq.resolve_worker_topology("qubo", is_gpu=True) == (0, 12, [])
+    assert sq.resolve_worker_topology("qubo", is_gpu=True, force_gpu=True) == (12, 0, [0])
+    # 16q HGS uses all GPU workers by default on a 12-vCPU A100 host
+    assert sq.resolve_worker_topology("hgs", is_gpu=True) == (12, 0, [0])
+    # Explicit hybrid override honored verbatim
+    assert sq.resolve_worker_topology("hgs", is_gpu=True, gpu_workers=6, cpu_workers=6) == (6, 6, [0])
+
+
+def test_dynamic_multiworker_pool_noiseless_hgs():
+    z_noise = sq.SqaleNoiseParams.noiseless()
+    recs, ls, wall = sq.simulate_batch(
+        "hgs", 64, n_blocks=10, noise=z_noise, seed=808,
+        is_gpu=False, gpu_workers=0, cpu_workers=4, chunk_size=12,
+    )
+    assert recs.shape == (64, 80)
+    assert ls.shape == (64, 80)
+    assert wall > 0.0
+    acc, log30, _ = sq.decode_832_dataset(recs, max_recovered_blocks=0)
+    assert int(acc.sum()) == 64
+    assert all(sq.hgs_exact_in_support(log30[i]) for i in range(64))
+
+
+def test_compute_benchmark_and_parallel_scale():
+    bench = sq.run_compute_benchmark(n_shots=40, is_gpu=False, seed=909)
+    assert bench["best"]["shots_per_s"] > 0.0
+    assert bench["best"]["error"] is None
+    assert "--cpu" in bench["best"]["cli_args"]
+
+    sc = sq.run_scaling_benchmark(block_counts=(10, 20), shots_noiseless=4, shots_noisy=16, workers=2, is_gpu=False)
+    rows = {r["blocks"]: r for r in sc["rows"]}
+    assert rows[10]["noiseless_exact_support_rate"] == 1.0
+    assert rows[20]["noiseless_exact_support_rate"] == 1.0
+    assert rows[20]["noisy_aggregate_shots_per_s"] > 0.0
