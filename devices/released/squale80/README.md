@@ -23,8 +23,8 @@ A monolithic 80-qubit statevector is infeasible once non-Clifford physical `T` /
 | [`squale80_qrack.py`](./squale80_qrack.py) | Core engine covering Phases 1–7 (`plan`, `selftest`, `validate`, `deconvolve`, `ft-prep`, `delayed-erasure`, `scale`) |
 | [`squale80_graph.py`](./squale80_graph.py) | Plotting suite rendering Figs. 4, 7, 9, Phase 7 extensions, and `squale80_poster.png` |
 | [`squale80_colab.ipynb`](./squale80_colab.ipynb) | Google Colab CPU / OpenCL GPU runner (`10^5–10^6` HGS shots & Phase 7 campaigns) |
-| [`test_squale80.py`](./test_squale80.py) | 16-test `pytest` suite verifying code identities, double-CZs, exact supports, Tesseract decoding, Robbins CIs, calibration, and 800q scaling |
-| [`squale80_poster.png`](./squale80_poster.png) | One-page validation scorecard and overview poster |
+| [`test_squale80.py`](./test_squale80.py) | 23-test `pytest` suite verifying code identities, double-CZs, exact supports, Tesseract decoding, Robbins CIs, calibration, worker crash handling, `bench --out`, and 800q scaling |
+| [`squale80_poster.png`](./squale80_poster.png) | One-page validation scorecard and overview poster rendered from the full-scale 100,000-shot Colab campaign (`squale80_colab.ipynb`, commit `fdebc5e`) |
 | [`records/local_validation/`](./records/local_validation/) | Compact JSON records and rendered PNG figures from the verified local 4-vCPU validation run |
 | [`Sqale_80-Qubit_Digital_Twin_Engineering_Plan_(PyQrack).pdf`](./Sqale_80-Qubit_Digital_Twin_Engineering_Plan_(PyQrack).pdf) | Attached architecture & simulation blueprint |
 
@@ -62,53 +62,69 @@ A single frozen parameter set is shared across **all** circuits with no per-circ
 
 ---
 
-## Validation Results (`records/local_validation/`)
+## Validation Results (Full-Scale Colab Run, `100,000` HGS Shots)
 
-Measured on 4-vCPU Linux VM (`pyqrack-cpu`, `FPPOW=5` fp32): **365 shots/s** (State-Prep), **353 shots/s** (Mortgage QUBO), **42 shots/s** (16q HGS sliding window). Run [`squale80_colab.ipynb`](./squale80_colab.ipynb) for `10^5–10^6`-shot HGS statistics to narrow Robbins 95% CIs.
+Executed via [`squale80_colab.ipynb`](./squale80_colab.ipynb) (commit `fdebc5e`) on **12 vCPUs + NVIDIA A100-SXM4-80GB** (`FPPOW=5` fp32, auto-selected `all_cpu_12w` — see benchmark table below): **`545.9 shots/s`** (`18.32 s`, State-Prep), **`515.2 shots/s`** (`19.41 s`, Mortgage QUBO), and **`114.8 shots/s`** sustained (`870.75 s` / `14.5 min`, 16q HGS sliding window). Compact local regression records (`5,223 / 9,105 / 10,000` shots on a 4-vCPU VM) remain archived in [`records/local_validation/`](./records/local_validation/).
 
-### Phase 6 Benchmarks (`5,223` State-Prep, `9,105` QUBO, `10,000` HGS raw shots)
+### Phase 6 Benchmarks (`10,000` State-Prep, `10,000` QUBO, `100,000` HGS raw shots)
 
 | Experiment / Metric | PyQrack Digital Twin | Sqale Experimental Target |
 | :--- | :--- | :--- |
-| State-Prep 80-atom survival | `23.8%` | `23.5(7)%` |
-| State-Prep `\|+++⟩_L` / `\|-++⟩_L` | `91.1%` / `4.9%` | `91.8(9)%` / `4.0(5)%` |
-| State-Prep 1-block / 10-block parity pass | `79.7%` / `9.0%` (indep `9.8%`) | `78.8(4)%` / `11.1(18)%` (indep `10.33%`) |
-| HGS (Strict `r=0`) yield / NL-XEB | `0.050%` / `40.0% [3.0, 89.9]` | `0.04%` / `20.5% [5.8, 44.2]` |
-| HGS (Recovered `r=10`) hit gain / NL-XEB | `3.5×` / `4.8% [0.9, 13.6]` | `12×` / `6.8% [4.6, 9.6]` |
-| HGS 6LQ marginals (Strict / Recovered) | `72.7%` / `58.5%` | `69.3(5)%` / `53.7(4)%` |
-| HGS 1-block pass (all-80 alive) | `58.8%` | `57.8(1)%` |
-| HGS 10-block joint pass vs independent | `1.07%` vs `0.90%` | `1.17%` vs `0.65%` |
-| Mortgage QUBO strict yield / NL-XEB | `1.97%` / `47.8%` (`66.5%` in support) | `1.15%` / `64.3% [29.7, 104.2]` (`58%`) |
-| Mortgage QUBO feasible gain / best payoff | `+150%` (`8→20`) / `101.48` (`92.2%`) | `+69%` / `98.73` (`89.7%`) |
-| Tesseract `[[16,6,4]]` `K_X` gain / `Q_X` | `47.0×` (`40→1,879`) / `100.0% → 71.1%` | `33×` / `100% → 74.4%` |
+| State-Prep 80-atom survival | `23.2%` | `23.5(7)%` |
+| State-Prep `\|+++⟩_L` / `\|-++⟩_L` | `91.2%` / `4.6%` | `91.8(9)%` / `4.0(5)%` |
+| State-Prep 1-block / 10-block parity pass | `79.0%` / `9.1%` (indep `9.5%`) | `78.8(4)%` / `11.1(18)%` (indep `10.33%`) |
+| HGS (Strict `r=0`) yield / NL-XEB | `0.042%` / `9.5% [1.1, 30.0]` | `0.04%` / `20.5% [5.8, 44.2]` |
+| HGS (Recovered `r=10`) hit gain / NL-XEB | `26.8×` / `6.6% [4.5, 9.2]` | `12×` / `6.8% [4.6, 9.6]` |
+| HGS 6LQ marginals (Strict / Recovered) | `72.7%` / `58.0%` | `69.3(5)%` / `53.7(4)%` |
+| HGS 1-block pass (all-80 alive) | `58.5%` | `57.8(1)%` |
+| HGS 10-block joint pass vs independent | `0.90%` vs `0.81%` | `1.17%` vs `0.65%` |
+| Mortgage QUBO strict yield / NL-XEB | `1.74%` / `59.2%` | `1.15%` / `64.3% [29.7, 104.2]` |
+| Mortgage QUBO feasible gain / best payoff | `+318%` / `92.4%` | `+69%` / `89.7%` |
+| Tesseract `[[16,6,4]]` `K_X` gain / `Q_X` (`S→M`) | `38.1×` / `100.0% → 70.9%` | `33×` / `100% → 74.4%` |
 
-Tesseract per-policy breakdown on the same `5,223` State-Prep shots: `L0Z0` (`N_acc=40, Q_X=100.0%`), `L3Z0` (`153, 92.8%`), `L0Z1` (`556, 83.6%`), `L3Z0+L1Z1` (`2,644, 71.1%`).
+*(For reference, the earlier `5,223`-shot local State-Prep breakdown in [`records/local_validation/`](./records/local_validation/) gives `L0Z0` `N_acc=40, Q_X=100.0%`, `L3Z0` `153, 92.8%`, `L0Z1` `556, 83.6%`, `L3Z0+L1Z1` `2,644, 71.1%`.)*
 
-### Phase 7 Research Extensions
+### Phase 7 Research Extensions (`10,000` HGS shots each on Colab 12-vCPU)
 
-- **Correlation Deconvolution (`deconvolve`, 2,000 HGS shots × 4 configs)**: Joint-to-independent 10-block pass ratio progresses from **`0.00×`** (`neither`) → **`1.36×`** (`seam_only`) → **`1.76×`** (`thermal_only`, `⟨ρ(d=1)⟩ = +4.6%`) → **`2.17×`** (`both_calibrated`), matching Sqale's `1.17% / 0.65% = 1.80×`.
-- **Fault-Tolerant State Prep (`ft-prep`, flagged `X̄_0` ancilla)**: Suppresses the `|-++⟩_L` failure mode **12.8×** (`4.72% → 0.37%`), lifts `|+++⟩_L` from `91.5% → 96.1%`, lifts single-block parity pass from `79.7% → 82.1%`, and lifts HGS 6LQ marginal NL-XEB from `71.1% → 76.0%` (strict) and `57.0% → 61.6%` (recovered). Note: on CPU, `ft-prep` sets `QRACK_MAX_CPU_QB=18` for the 17-qubit ancilla register.
-- **Delayed-Erasure Decoding (`delayed-erasure`, stratified on `validation_summary.json`)**: Shots with only early prep erasures suffer `NL-XEB = 1.7%` (`116` accepted, `2` supported) due to partner kicks, whereas late MCR/interblock erasures retain **`12.5%`** (`24` accepted, `3` supported). Filtering out early prep losses yields **`17.2%` NL-XEB** (`29` accepted, `5` supported) vs `4.8%` naive recovery.
-- **Linear Scaling Beyond Hardware Limits (`scale`, constant 512 KB fp32 statevector)**:
+- **Correlation Deconvolution (`deconvolve`, `10,000` HGS shots × 4 configs)**: Joint-to-independent 10-block pass ratio progresses from **`0.95×`** (`neither`, `1.27% vs 1.33%`) → **`0.97×`** (`seam_only`, `⟨ρ(d=1)⟩ = +2.8%`, 95% CI `[+0.2%, +5.1%]`) → **`1.02×`** (`thermal_only`, `⟨ρ(d=1)⟩ = +4.0%`, 95% CI `[+1.4%, +6.8%]`) → **`1.74×`** (`both_calibrated`, `1.39% vs 0.80%`), matching Sqale's `1.17% / 0.65% = 1.80×`.
+- **Fault-Tolerant State Prep (`ft-prep`, `5,000` State-Prep + `10,000` HGS shots, flagged `X̄_0` ancilla)**: Suppresses the `|-++⟩_L` failure mode **13.0×** (`4.62% → 0.36%`), lifts `|+++⟩_L` from `91.3% → 96.1%`, lifts single-block parity pass from `78.9% → 82.3%`, lifts HGS 6LQ marginal NL-XEB from `72.3% → 76.0%` (strict) and `58.0% → 61.5%` (recovered), and lifts full-30LQ recovered NL-XEB from `8.1% → 10.1%` (`160 → 178` accepted, `13 → 18` supported). Note: on CPU, `ft-prep` sets `QRACK_MAX_CPU_QB=18` for the 17-qubit ancilla register.
+- **Delayed-Erasure Decoding (`delayed-erasure`, `10,000` HGS shots)**: Shots with only early prep erasures suffer **`5.0%` NL-XEB** (`139` accepted, `7` supported) due to partner kicks, whereas late MCR/interblock erasures retain **`12.1%`** (`33` accepted, `4` supported). Filtering out early prep losses yields **`17.9%` NL-XEB** (`39` accepted, `7` supported; **`20.6%`** MCR-only, `34` accepted, `7` supported) vs **`7.8%`** naive recovery (`178` accepted, `14` supported).
+- **Linear Scaling Beyond Hardware Limits (`scale`, `B = 10..100`, constant `512 KB` fp32 statevector)**:
 
-| Blocks `B` | Physical / Logical Qubits | Support `log2 \|S\|` | Statevector | Noiseless Support Rate | Noisy `ms / shot` | `ms / shot / block` |
+| Blocks `B` | Physical / Logical Qubits | Support `log2 \|S\|` | Statevector | Noiseless Support Rate | Colab 12w Noisy `shots/s` | Local `ms / shot / block` |
 | ---: | :---: | :---: | :---: | :---: | :---: | :---: |
-| `10` | `80 / 30` | `18` | `512 KB` | `100%` | `65.3` | `6.53` |
-| `20` | `160 / 60` | `38` | `512 KB` | `100%` | `138.9` | `6.94` |
-| `40` | `320 / 120` | `78` | `512 KB` | `100%` | `273.1` | `6.83` |
-| `60` | `480 / 180` | `118` | `512 KB` | `100%` | `427.9` | `7.13` |
-| `100` | `800 / 300` | `198` | `512 KB` | `100%` | `711.7` | `7.12` |
+| `10` | `80 / 30` | `18` | `512 KB` | `100%` | `13.6` | `6.53` |
+| `20` | `160 / 60` | `38` | `512 KB` | `100%` | `12.1` | `6.94` |
+| `40` | `320 / 120` | `78` | `512 KB` | `100%` | `9.5` | `6.83` |
+| `60` | `480 / 180` | `118` | `512 KB` | `100%` | `8.0` | `7.13` |
+| `100` | `800 / 300` | `198` | `512 KB` | `100%` | `5.8` | `7.12` |
+
+*(Colab `scale` column shows aggregate 12-worker throughput over 64 noisy shots including ~3 s spawn overhead; local column shows steady per-block linear scaling from `records/local_validation/scaling.json`.)*
 
 ---
 
 ## Multi-Worker Scaling (Full CPU & GPU Compute)
 
-Single-process OpenCL runs only use ~1 CPU core and ~12% of an A100-class GPU on the 512 KB 16-qubit window. `squale80_qrack.py` now scales automatically across all available cores and GPU SMs:
+Single-process runs only use ~1 CPU core and a fraction of host compute on the 512 KB 16-qubit window. `squale80_qrack.py` scales across all available cores and GPU SMs with automatic live benchmarking:
 
 - **Lazy PyQrack initialization**: Importing `squale80_qrack.py` or running `plan --json` never initializes an OpenCL context in the parent process, so spawned CPU and GPU workers isolate cleanly (`OMP_NUM_THREADS=1`, `OPENBLAS_NUM_THREADS=1`, `set_concurrency(1)`).
 - **Dynamic micro-chunk pool**: Long-lived worker processes pull micro-chunks from a shared queue for load balancing across heterogeneous GPU + CPU workers (`--gpu-workers`, `--cpu-workers`, `--force-gpu`), printing live throughput and ETA.
-- **Smart defaults**: On a 12-vCPU + A100-40GB host, `plan` recommends **12 GPU workers** (or hybrid `6 GPU + 6 CPU`, or oversubscribed `18 GPU`) for 16-qubit HGS while keeping the 8-qubit separable circuits (`stateprep`, `qubo`) on **all 12 CPU workers** (256-amplitude blocks run fastest in L1 cache without OpenCL launch overhead; pass `--force-gpu` to override).
-- **Live auto-tuner (`bench`) & OpenCL safety**: `squale80_colab.ipynb` disables/stops NVIDIA CUDA MPS (which is CUDA-only and can abort OpenCL clients with `SIGABRT`), runs a 2-process concurrent OpenCL smoke check, streams live `selftest` and simulation output, and benchmarks `all_cpu`, `hybrid_2g`, `hybrid_4g`, `hybrid`, `all_gpu_hybrid`, `all_gpu_pure`, and `oversub_gpu` using **steady-state throughput** (excluding OpenCL JIT startup). Pass `--ocl-sync` with `--gpu` if an OpenCL driver requires synchronous queue dispatch (`QRACK_OCL_SYNC=1`). Spawned workers report non-zero signal exit codes cleanly instead of hanging.
+- **Smart defaults**: On a 12-vCPU + A100 host, `plan` exposes GPU, hybrid, and CPU worker presets while keeping the 8-qubit separable circuits (`stateprep`, `qubo`) on **all 12 CPU workers** (256-amplitude blocks run fastest in L1 cache without OpenCL launch overhead; pass `--force-gpu` to override).
+- **Live auto-tuner (`bench`) & OpenCL safety**: `squale80_colab.ipynb` disables/stops NVIDIA CUDA MPS (which is CUDA-only and can abort OpenCL clients with `SIGABRT`), runs a 2-process concurrent OpenCL smoke check, streams live `selftest` and simulation output, writes benchmark JSON via `--out` (immune to C++ OpenCL stdout banners), and benchmarks CPU, hybrid, and pure-GPU topologies using **steady-state throughput** (excluding OpenCL JIT startup). Pass `--ocl-sync` with `--gpu` if an OpenCL driver requires synchronous queue dispatch (`QRACK_OCL_SYNC=1`). Spawned workers report non-zero signal exit codes cleanly instead of hanging.
+
+### Measured Colab Auto-Benchmark (`12` vCPUs + `NVIDIA A100-SXM4-80GB`, `400` HGS shots)
+
+| Config | GPU / CPU | Pure GPU | Init (s) | Wall (s) | `g/c` shots | Steady `shots/s` |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: |
+| **`all_cpu_12w` (Winner)** | `0 / 12` | no | `3.28` | `8.03` | `0 / 400` | **`84.2`** (`114.8` sustained over 100k) |
+| `hybrid_2g_10c` | `2 / 10` | yes | `3.62` | `8.38` | `16 / 384` | `84.0` |
+| `hybrid_4g_8c` | `4 / 8` | yes | `4.39` | `13.39` | `32 / 368` | `44.4` |
+| `hybrid_6g_6c` | `6 / 6` | yes | `5.02` | `18.70` | `48 / 352` | `29.2` |
+| `all_gpu_hybrid_12w` | `12 / 0` | no | `6.66` | `30.34` | `400 / 0` | `16.9` |
+| `all_gpu_pure_12w` | `12 / 0` | yes | `6.68` | `112.39` | `400 / 0` | `3.8` |
+| `oversub_gpu_18w` | `18 / 0` | yes | `11.40` | `116.20` | `400 / 0` | `3.8` |
+
+Because the 16-qubit sliding window is only **512 KB** (`2 KB` in 8-qubit product partitions) with 80 mid-circuit measurements per shot, all-core CPU stays entirely inside L2/L3 cache with zero OpenCL dispatch or host-sync overhead — **`~30×` faster** than pure OpenCL GPU on this workload.
 
 ---
 
