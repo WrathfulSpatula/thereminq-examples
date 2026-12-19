@@ -5,8 +5,10 @@ from __future__ import annotations
 import itertools
 import json
 import math
+import os
 import random
 import sys
+import time
 from pathlib import Path
 
 import numpy as np
@@ -420,11 +422,46 @@ def test_dynamic_multiworker_pool_noiseless_hgs():
     assert all(sq.hgs_exact_in_support(log30[i]) for i in range(64))
 
 
+def _crash_worker_sigabrt(*_args):
+    """Top-level spawn-picklable worker simulating an abrupt SIGABRT crash."""
+    os._exit(134)
+
+
+def test_simulate_batch_detects_aborted_worker_without_hanging(monkeypatch):
+    monkeypatch.setattr(sq, "_persistent_worker_loop", _crash_worker_sigabrt)
+    t0 = time.perf_counter()
+    with pytest.raises(RuntimeError, match="exitcode"):
+        sq.simulate_batch(
+            "hgs", 16, n_blocks=10, noise=sq.SqaleNoiseParams.noiseless(),
+            seed=999, is_gpu=False, gpu_workers=0, cpu_workers=2, chunk_size=8,
+        )
+    assert (time.perf_counter() - t0) < 5.0
+
+
+def test_run_selftest_uses_inline_single_worker(monkeypatch):
+    calls = []
+    real_sim = sq.simulate_batch
+
+    def spy_sim(mode, n_shots, **kwargs):
+        calls.append((mode, n_shots, kwargs))
+        return real_sim(mode, n_shots, **kwargs)
+
+    monkeypatch.setattr(sq, "simulate_batch", spy_sim)
+    res = sq.run_selftest(is_gpu=False)
+    assert res["passed"] is True
+    assert [c[0] for c in calls] == ["hgs", "qubo"]
+    assert all(c[2].get("workers") == 1 for c in calls)
+
+
 def test_compute_benchmark_and_parallel_scale():
     bench = sq.run_compute_benchmark(n_shots=40, is_gpu=False, seed=909)
-    assert bench["best"]["shots_per_s"] > 0.0
-    assert bench["best"]["error"] is None
-    assert "--cpu" in bench["best"]["cli_args"]
+    best = bench["best"]
+    assert best["shots_per_s"] > 0.0
+    assert best["wall_shots_per_s"] > 0.0
+    assert best["init_s"] is not None and best["init_s"] >= 0.0
+    assert best["steady_s"] is not None and best["steady_s"] > 0.0
+    assert best["error"] is None
+    assert "--cpu" in best["cli_args"]
 
     sc = sq.run_scaling_benchmark(block_counts=(10, 20), shots_noiseless=4, shots_noisy=16, workers=2, is_gpu=False)
     rows = {r["blocks"]: r for r in sc["rows"]}
