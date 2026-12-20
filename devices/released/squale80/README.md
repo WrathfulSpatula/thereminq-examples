@@ -12,7 +12,11 @@ Exact physical-level **PyQrack** digital twin of Infleqtion's **Sqale** 80-physi
 
 A monolithic 80-qubit statevector is infeasible once non-Clifford physical `T` / `T†` gates and continuous Gaussian `R_Z(δφ)` mid-circuit reconfiguration (MCR) dephasing push Qrack out of `QStabilizerHybrid` mode. Because interblock entanglement in the 10-block hypergraph state (HGS) circuit acts only between adjacent `[[8,3,2]]` blocks along an open 1D chain `(1,2), (2,3), …, (9,10)`:
 
-- **16-qubit sliding-window ("measure-and-recycle") engine (`run_hgs_shot`)**: Allocates a single reusable `QrackSimulator(16)` with `is_schmidt_decompose=True`, `is_stabilizer_hybrid=False`, `is_paged=False`, `is_tensor_network=False` at **`FPPOW=5` (fp32 = 512 KB per worker)**. Each block prepares and undergoes MCR inside an 8-qubit product partition (256 amplitudes), fuses to 16 qubits (65,536 amplitudes) only across the 4 interblock physical CZs, measures and resets `Slot A` to `|0⟩^{⊗8}`, and swaps slot pointers.
+- **Configurable 8–32 qubit sliding-window ("measure-and-recycle") engine (`run_hgs_shot`, `--window-qubits`, default `16`)**: Allocates a single reusable `QrackSimulator(W)` with `is_schmidt_decompose=True`, `is_stabilizer_hybrid=False`, `is_tensor_network=False` (`is_paged=False` for `W ≤ 20`; automatic `QPager` `is_paged=True` for `21 ≤ W ≤ 32`) and memory-safe RAM/VRAM worker capping:
+  - **`12–15q` (compressed exact HGS)**: recycles non-seam qubits `{0,3,4,7}` early (`12q = 32 KB` fp32 in L1 cache, keeping only the `4` live seam qubits + `8` incoming block qubits).
+  - **`16q` (default exact HGS)**: classic 2-block sliding window (`512 KB` fp32 per worker), fusing across each 4-CZ interblock seam then recycling the completed block.
+  - **`17–32q` (multi-block exact HGS)**: keeps up to `W` entangled qubits live (`20q = 8 MB`, `24q = 128 MB`, `28q = 2 GB`, `32q = 32 GB` fp32).
+  - **`8–11q` (separable only)**: valid for `plan`, `stateprep`, `qubo`, and `selftest` (skips HGS, which requires `≥ 12` qubits).
 - **8-qubit separable fast path (`run_separable_shot`)**: After pushing transversal CNOTs left into `|+++⟩_L` and pushing terminal targeted CNOTs past the final Hadamards (Eqs. 27–29), the compiled Mortgage-Pooling QUBO circuit has zero post-prep physical two-qubit gates and zero MCR, reducing to ten independent `QrackSimulator(8)` runs (256 amplitudes = 2 KB each).
 - **Exact partial trace on atom loss**: When an atom is lost, it is immediately collapsed and reset (`if sim.m(q): sim.x(q)`) with its classical outcome discarded and its `loss_stage` recorded; subsequent CZ gates involving that missing atom skip `mcz()` and apply an unblocked single-qubit Rydberg partner kick to the surviving atom.
 
@@ -23,7 +27,7 @@ A monolithic 80-qubit statevector is infeasible once non-Clifford physical `T` /
 | [`squale80_qrack.py`](./squale80_qrack.py) | Core engine covering Phases 1–7 (`plan`, `selftest`, `validate`, `deconvolve`, `ft-prep`, `delayed-erasure`, `scale`) |
 | [`squale80_graph.py`](./squale80_graph.py) | Plotting suite rendering Figs. 4, 7, 9, Phase 7 extensions, and `squale80_poster.png` |
 | [`squale80_colab.ipynb`](./squale80_colab.ipynb) | Google Colab CPU / OpenCL GPU runner (`10^5–10^6` HGS shots & Phase 7 campaigns) |
-| [`test_squale80.py`](./test_squale80.py) | 23-test `pytest` suite verifying code identities, double-CZs, exact supports, Tesseract decoding, Robbins CIs, calibration, worker crash handling, `bench --out`, and 800q scaling |
+| [`test_squale80.py`](./test_squale80.py) | 28-test `pytest` suite verifying code identities, double-CZs, exact supports, Tesseract decoding, Robbins CIs, calibration, configurable `8–32q` windows, worker crash handling, `bench --out`, and 800q scaling |
 | [`squale80_poster.png`](./squale80_poster.png) | One-page validation scorecard and overview poster rendered from the full-scale 100,000-shot Colab campaign (`squale80_colab.ipynb`, commit `fdebc5e`) |
 | [`records/local_validation/`](./records/local_validation/) | Compact JSON records and rendered PNG figures from the verified local 4-vCPU validation run |
 | [`Sqale_80-Qubit_Digital_Twin_Engineering_Plan_(PyQrack).pdf`](./Sqale_80-Qubit_Digital_Twin_Engineering_Plan_(PyQrack).pdf) | Attached architecture & simulation blueprint |
@@ -149,8 +153,11 @@ Because the 16-qubit sliding window is only **512 KB** (`2 KB` in 8-qubit produc
 cd devices/released/squale80
 
 python3 squale80_qrack.py plan --json
-python3 squale80_qrack.py selftest --cpu
-python3 squale80_qrack.py selftest --gpu --ocl-sync   # if async OpenCL diverges
+python3 squale80_qrack.py plan --window-qubits 12 --json   # 32 KB compressed exact HGS
+python3 squale80_qrack.py plan --window-qubits 32 --json   # 32 GB (auto QPager + worker cap)
+python3 squale80_qrack.py selftest --cpu --window-qubits 16
+python3 squale80_qrack.py selftest --cpu --window-qubits 12
+python3 squale80_qrack.py selftest --gpu --ocl-sync        # if async OpenCL diverges
 python3 -m pytest test_squale80.py -v
 
 # Auto-tune CPU vs OpenCL GPU vs hybrid worker topology on 16q HGS

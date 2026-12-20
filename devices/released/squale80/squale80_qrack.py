@@ -52,7 +52,7 @@ import sys
 import tempfile
 import time
 import traceback
-from collections import Counter
+from collections import Counter, deque
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
 
@@ -62,7 +62,19 @@ if os.path.exists(QRACK_LIB_PATH):
     os.environ.setdefault("PYQRACK_SHARED_LIB_PATH", QRACK_LIB_PATH)
 _NO_ICD_DIR = os.path.join(tempfile.gettempdir(), "squale80_no_icd")
 if "--cpu" in sys.argv:
-    _cpu_qb = "18" if "ft-prep" in sys.argv else "16"
+    _parsed_w = 16
+    for _i, _tok in enumerate(sys.argv):
+        if _tok == "--window-qubits" and _i + 1 < len(sys.argv):
+            try:
+                _parsed_w = int(sys.argv[_i + 1])
+            except ValueError:
+                pass
+        elif _tok.startswith("--window-qubits="):
+            try:
+                _parsed_w = int(_tok.split("=", 1)[1])
+            except ValueError:
+                pass
+    _cpu_qb = str(max(18, _parsed_w + (1 if "ft-prep" in sys.argv else 0)))
     os.environ.setdefault("QRACK_MAX_CPU_QB", _cpu_qb)
     os.makedirs(_NO_ICD_DIR, exist_ok=True)
     os.environ.setdefault("OCL_ICD_VENDORS", _NO_ICD_DIR)
@@ -82,6 +94,12 @@ _CACHED_FPPOW: Optional[int] = None
 # ---------------------------------------------------------------------------
 # Constants: Physical encoding, circuit definitions, and Sqale targets
 # ---------------------------------------------------------------------------
+
+MIN_WINDOW_QUBITS = 8
+MIN_HGS_WINDOW_QUBITS = 12
+DEFAULT_WINDOW_QUBITS = 16
+MAX_WINDOW_QUBITS = 32
+_HGS_NON_SEAM_INDICES: Tuple[int, ...] = (0, 3, 4, 7)
 
 ERASED = 2  # Trit encoding: 0, 1, ERASED=2
 LOSS_ALIVE = -1
@@ -325,7 +343,28 @@ def get_qrack_fppow() -> int:
     return 5
 
 
-def precision_info(fppow: Optional[int] = None) -> Dict[str, Any]:
+def validate_window_qubits(window_qubits: int, *, mode: Optional[str] = None) -> int:
+    """Validate sliding-window register width (8..32 qubits; exact HGS requires >= 12)."""
+    w = int(window_qubits)
+    if w < MIN_WINDOW_QUBITS or w > MAX_WINDOW_QUBITS:
+        raise ValueError(
+            f"window_qubits must be between {MIN_WINDOW_QUBITS} and {MAX_WINDOW_QUBITS} (got {w})."
+        )
+    if mode == "hgs" and w < MIN_HGS_WINDOW_QUBITS:
+        raise ValueError(
+            f"Exact physical HGS interblock streaming requires window_qubits >= {MIN_HGS_WINDOW_QUBITS} "
+            f"(4 live seam qubits + 8 incoming block qubits), got {w}. "
+            f"Window sizes {MIN_WINDOW_QUBITS}..{MIN_HGS_WINDOW_QUBITS - 1} apply to 8-qubit separable circuits."
+        )
+    return w
+
+
+def precision_info(
+    fppow: Optional[int] = None,
+    *,
+    window_qubits: int = DEFAULT_WINDOW_QUBITS,
+) -> Dict[str, Any]:
+    w = validate_window_qubits(window_qubits)
     fp = get_qrack_fppow() if fppow is None else int(fppow)
     amp_bytes = 2 ** (fp - 2)  # complex pair: fp16=4B, fp32=8B, fp64=16B
     label = {4: "fp16 (NOT recommended)", 5: "fp32 (recommended baseline)", 6: "fp64 (reference)"}.get(
@@ -337,10 +376,16 @@ def precision_info(fppow: Optional[int] = None) -> Dict[str, Any]:
             "FPPOW=4 (fp16) coarsely quantizes small MCR dephasing angles and suffers "
             "subnormal underflow below 2^-14 (~6.1e-5). Rebuild with FPPOW=5."
         )
+    w_bytes = (1 << w) * amp_bytes
     return {
         "fppow": fp,
         "precision": label,
         "amp_bytes": amp_bytes,
+        "window_qubits": w,
+        "window_bytes": w_bytes,
+        "window_kb": w_bytes / 1024.0,
+        "window_mb": w_bytes / float(1024 * 1024),
+        "hgs_min_window_qubits": MIN_HGS_WINDOW_QUBITS,
         "window_16q_bytes": (1 << 16) * amp_bytes,
         "window_16q_kb": ((1 << 16) * amp_bytes) / 1024.0,
         "separable_8q_bytes": (1 << 8) * amp_bytes,
@@ -361,9 +406,11 @@ def make_simulator(
     """Construct a PyQrack QrackSimulator with exact tensor-network-free settings.
 
     Keeping ``is_schmidt_decompose=True`` with ``is_stabilizer_hybrid=False`` allows the
-    16-qubit sliding-window register to execute each block's state prep and MCR gates in
-    an 8-qubit product partition (256 amplitudes), fusing to 16 qubits only during the
-    4 interblock CZs, then splitting back immediately after Slot A is measured out.
+    sliding-window register (8..32 qubits, default 16) to execute each block's state prep
+    and MCR gates in an 8-qubit product partition (256 amplitudes), fusing only across
+    interblock CZ seams, then splitting back as qubits are measured out and recycled.
+    For ``n_qubits > 20``, ``is_paged=True`` is enabled automatically so OpenCL buffers
+    remain within device allocation limits.
     """
     if is_gpu:
         if os.environ.get("OCL_ICD_VENDORS") == _NO_ICD_DIR:
@@ -383,6 +430,7 @@ def make_simulator(
         os.environ["QRACK_MAX_CPU_QB"] = str(max(18, int(n_qubits)))
 
     _ensure_qrack()
+    use_paged = bool(int(n_qubits) > 20)
 
     if hasattr(Qrack, "qrack_lib") and hasattr(Qrack.qrack_lib, "init_count_type"):
         sim = QrackSimulator.__new__(QrackSimulator)
@@ -395,7 +443,7 @@ def make_simulator(
             bool(is_schmidt_decompose),             # is_schmidt_decompose
             bool(is_stabilizer_hybrid),             # is_stabilizer_hybrid
             False,                                  # is_binary_decision_tree
-            False,                                  # is_paged (8q/16q fits in 2 KB / 512 KB L2/L3 cache)
+            use_paged,                              # is_paged (off for <=20q L1/L2/L3 speed; on for 21..32q)
             False,                                  # use internal Qrack noise (we apply explicit channel)
             bool(is_gpu and is_cpu_gpu_hybrid),     # is_cpu_gpu_hybrid
             bool(is_gpu),                           # is_gpu
@@ -417,9 +465,44 @@ def make_simulator(
     return sim
 
 
-def _gpu_max_workers(vram_gb: float) -> int:
-    """Estimate safe concurrent OpenCL worker processes per GPU (~0.6 GiB context + headroom)."""
-    return max(1, int((float(vram_gb) - 1.5) / 0.60))
+def _gpu_max_workers(
+    vram_gb: float,
+    *,
+    window_qubits: int = DEFAULT_WINDOW_QUBITS,
+    amp_bytes: int = 8,
+) -> int:
+    """Estimate safe concurrent OpenCL worker processes per GPU for ``window_qubits``."""
+    sv_gb = ((1 << int(window_qubits)) * int(amp_bytes)) / float(1 << 30)
+    if 1.15 * sv_gb + 1.0 > float(vram_gb):
+        return 0
+    per_worker_gb = max(0.60, 1.25 * sv_gb + 0.60)
+    return max(1, int((float(vram_gb) - 1.5) / per_worker_gb))
+
+
+def _host_ram_gb() -> Optional[float]:
+    try:
+        with open("/proc/meminfo", "r", encoding="utf-8") as fh:
+            for line in fh:
+                if line.startswith("MemTotal:"):
+                    return round(int(line.split()[1]) / (1024 * 1024), 2)
+    except OSError:
+        pass
+    return None
+
+
+def _cpu_max_workers_for_ram(
+    host_ram_gb: Optional[float],
+    *,
+    window_qubits: int = DEFAULT_WINDOW_QUBITS,
+    amp_bytes: int = 8,
+) -> Optional[int]:
+    """Estimate safe concurrent CPU worker processes given host RAM and window statevector size."""
+    if host_ram_gb is None:
+        return None
+    sv_gb = ((1 << int(window_qubits)) * int(amp_bytes)) / float(1 << 30)
+    per_worker_gb = max(0.25, 1.25 * sv_gb + 0.25)
+    avail = max(0.5, float(host_ram_gb) - 2.0)
+    return max(1, int(avail / per_worker_gb))
 
 
 def detect_opencl_gpus() -> List[Dict[str, Any]]:
@@ -470,39 +553,73 @@ def detect_opencl_gpus() -> List[Dict[str, Any]]:
     return gpus
 
 
-def build_hardware_plan() -> Dict[str, Any]:
-    pinfo = precision_info()
+def build_hardware_plan(*, window_qubits: int = DEFAULT_WINDOW_QUBITS) -> Dict[str, Any]:
+    w = validate_window_qubits(window_qubits)
+    pinfo = precision_info(window_qubits=w)
+    amp_bytes = int(pinfo["amp_bytes"])
     cpus = max(1, os.cpu_count() or 1)
-    gpus = detect_opencl_gpus()
-    mem_gb = None
-    try:
-        with open("/proc/meminfo", "r", encoding="utf-8") as fh:
-            for line in fh:
-                if line.startswith("MemTotal:"):
-                    mem_gb = round(int(line.split()[1]) / (1024 * 1024), 2)
-                    break
-    except OSError:
-        pass
+    gpus_raw = detect_opencl_gpus()
+    mem_gb = _host_ram_gb()
+    ram_cap = _cpu_max_workers_for_ram(mem_gb, window_qubits=w, amp_bytes=amp_bytes)
+    rec_cpu_w = min(cpus, ram_cap) if ram_cap is not None else cpus
+
+    gpus: List[Dict[str, Any]] = []
+    for g in gpus_raw:
+        g_copy = dict(g)
+        vram = float(g_copy.get("vram_gb", 8.0))
+        w_cap = _gpu_max_workers(vram, window_qubits=w, amp_bytes=amp_bytes)
+        if w == DEFAULT_WINDOW_QUBITS and "max_workers" in g_copy:
+            w_cap = min(w_cap, int(g_copy["max_workers"]))
+        g_copy["max_workers"] = w_cap
+        gpus.append(g_copy)
 
     if gpus:
-        total_vram_cap = sum(int(g.get("max_workers", _gpu_max_workers(g.get("vram_gb", 8.0)))) for g in gpus)
-        if cpus <= 4:
-            rec_gpu_w = min(max(cpus, 4 * len(gpus)), total_vram_cap)
+        total_vram_cap = sum(int(g["max_workers"]) for g in gpus)
+        if total_vram_cap == 0:
+            rec_gpu_w = 0
+            rec_workers = rec_cpu_w
+            oversub_gpu = 0
+            hybrid_split = {"gpu_workers": 0, "cpu_workers": rec_cpu_w}
+            backend = "cpu"
         else:
-            rec_gpu_w = min(cpus, total_vram_cap)
-        rec_workers = max(1, rec_gpu_w)
-        hyb_gpu = min(max(2, cpus // 2), total_vram_cap)
-        hyb_cpu = max(0, cpus - hyb_gpu)
-        oversub_gpu = min(max(cpus + 4, int(round(1.5 * cpus))), total_vram_cap)
-        hybrid_split = {"gpu_workers": hyb_gpu, "cpu_workers": hyb_cpu}
-        backend = "opencl"
+            if cpus <= 4:
+                rec_gpu_w = min(max(cpus, 4 * len(gpus)), total_vram_cap)
+            else:
+                rec_gpu_w = min(cpus, total_vram_cap)
+            rec_workers = max(1, rec_gpu_w)
+            hyb_gpu = min(max(2, cpus // 2), total_vram_cap)
+            hyb_cpu = min(max(0, cpus - hyb_gpu), rec_cpu_w)
+            oversub_gpu = min(max(cpus + 4, int(round(1.5 * cpus))), total_vram_cap)
+            hybrid_split = {"gpu_workers": hyb_gpu, "cpu_workers": hyb_cpu}
+            backend = "opencl"
     else:
         total_vram_cap = 0
         rec_gpu_w = 0
-        rec_workers = cpus
+        rec_workers = rec_cpu_w
         oversub_gpu = 0
-        hybrid_split = {"gpu_workers": 0, "cpu_workers": cpus}
+        hybrid_split = {"gpu_workers": 0, "cpu_workers": rec_cpu_w}
         backend = "cpu"
+
+    window_note: Optional[str] = None
+    sv_gb = pinfo["window_bytes"] / float(1 << 30)
+    if w < MIN_HGS_WINDOW_QUBITS:
+        window_note = (
+            f"Window {w}q applies to 8-qubit separable circuits (stateprep/qubo) only; "
+            f"exact physical HGS streaming requires >= {MIN_HGS_WINDOW_QUBITS} qubits."
+        )
+    elif gpus and total_vram_cap == 0:
+        window_note = f"Window {w}q ({sv_gb:.2f} GiB/worker) exceeds single-GPU VRAM; falling back to CPU ({rec_cpu_w}w)."
+    elif mem_gb is not None and 1.15 * sv_gb + 1.0 > mem_gb:
+        window_note = f"WARNING: Window {w}q ({sv_gb:.2f} GiB/worker) exceeds host RAM ({mem_gb:.2f} GiB)."
+    elif w > 20:
+        window_note = f"Window {w}q uses is_paged=True (QPager) with memory-capped worker counts."
+
+    sv_label = (
+        f"{pinfo['window_mb']:.1f} MB"
+        if pinfo["window_mb"] >= 1.0
+        else f"{pinfo['window_kb']:.0f} KB"
+    )
+    prec_short = "fp32" if pinfo["fppow"] == 5 else ("fp64" if pinfo["fppow"] == 6 else f"fppow={pinfo['fppow']}")
 
     return {
         "device": "squale80",
@@ -510,6 +627,8 @@ def build_hardware_plan() -> Dict[str, Any]:
         "platform": platform.platform(),
         "python": sys.version.split()[0],
         "qrack_available": HAVE_QRACK,
+        "window_qubits": w,
+        "window_note": window_note,
         "precision": pinfo,
         "cpu_cores": cpus,
         "host_ram_gb": mem_gb,
@@ -518,13 +637,13 @@ def build_hardware_plan() -> Dict[str, Any]:
         "recommended_backend": backend,
         "recommended_workers": rec_workers,
         "recommended_gpu_workers": rec_gpu_w,
-        "recommended_cpu_workers": cpus,
+        "recommended_cpu_workers": rec_cpu_w,
         "recommended_oversub_gpu_workers": oversub_gpu,
         "recommended_hybrid_split": hybrid_split,
         "hgs_target_shots": [100_000, 1_000_000],
         "expected_hgs_strict_hits_at_100k": round(100_000 * SQALE_TARGETS["hgs_strict_yield"]),
         "expected_hgs_supported_at_100k": round(100_000 * (8 / 88218)),
-        "scaling_law": "Constant 512 KB (fp32) statevector, O(B) runtime per shot",
+        "scaling_law": f"Constant {sv_label} ({prec_short}, {w}q window) statevector, O(B) runtime per shot",
     }
 
 
@@ -1010,71 +1129,120 @@ def run_hgs_shot(
     out_loss_stage: np.ndarray,
     *,
     ft_ancilla: Optional[int] = None,
+    window_qubits: int = DEFAULT_WINDOW_QUBITS,
 ) -> None:
-    """Execute one exact 8*n_blocks-physical-qubit HGS shot on a 16-qubit sliding window."""
+    """Execute one exact 8*n_blocks-physical-qubit HGS shot on a ``window_qubits`` sliding window.
+
+    Supports ``12 <= window_qubits <= 32`` (default ``16``):
+      * ``12..15``: compressed exact window recycling non-seam qubits ``{0,3,4,7}`` early.
+      * ``16``: classic 2-block (``512 KB`` fp32) sliding window.
+      * ``17..32``: multi-block exact window keeping up to ``window_qubits`` entangled qubits live.
+    """
+    w = validate_window_qubits(window_qubits, mode="hgs")
     if n_blocks < 2:
         raise ValueError("HGS sliding window requires n_blocks >= 2")
-    slot_a = list(range(8))
-    slot_b = list(range(8, 16))
-    alive_a = [True] * 8
-    alive_b = [True] * 8
-    loss_a = [LOSS_ALIVE] * 8
-    loss_b = [LOSS_ALIVE] * 8
 
     alpha_eff = _sample_shot_thermal_alpha(rng, noise)
+    p_rz = noise.single_qubit_rz_error
+    p_ro = noise.readout_flip_prob
+    free_qubits: List[int] = list(range(w))
+    active: Any = deque()
 
-    # 1. Initialize Slot A as Block 0
-    prep_block(sim, slot_a, alive_a, loss_a, rng, noise, cz_cdf, ft_ancilla=ft_ancilla)
-    apply_mcr_noise(sim, slot_a, alive_a, loss_a, rng, noise)
+    def _measure_entry_indices(entry: Dict[str, Any], indices: Iterable[int]) -> None:
+        b_idx = int(entry["block_idx"])
+        phases = hgs_block_phases(b_idx)
+        slot = entry["slot"]
+        alive = entry["alive"]
+        loss = entry["loss"]
+        measured = entry["measured"]
+        off = 8 * b_idx
+        for j in indices:
+            if measured[j]:
+                continue
+            q = slot[j]
+            if alive[j]:
+                applied = _apply_rz_eighth_turns(sim, q, phases[j])
+                if applied and p_rz > 0.0 and rng.random() < p_rz:
+                    sim.z(q)
+                if p_ro > 0.0 and rng.random() < p_ro:
+                    sim.z(q)
+                sim.h(q)
+                bit = int(sim.m(q))
+                if bit:
+                    sim.x(q)
+                out_record[off + j] = bit
+            else:
+                out_record[off + j] = ERASED
+            out_loss_stage[off + j] = loss[j]
+            measured[j] = True
+            free_qubits.append(q)
 
-    # 2. Slide across seams k = 0 .. n_blocks - 2
-    for k in range(n_blocks - 1):
-        # 2a. Initialize Slot B (already pure |0>^8 after previous measure-and-reset)
+    for b in range(n_blocks):
+        while len(free_qubits) < 8:
+            if (
+                len(free_qubits) >= 4
+                and active
+                and any(not active[0]["measured"][j] for j in _HGS_NON_SEAM_INDICES)
+            ):
+                _measure_entry_indices(active[0], _HGS_NON_SEAM_INDICES)
+            elif active and active[0]["right_seam_done"]:
+                oldest = active.popleft()
+                _measure_entry_indices(oldest, range(8))
+            else:
+                reclaimed = False
+                for entry in active:
+                    if any(not entry["measured"][j] for j in _HGS_NON_SEAM_INDICES):
+                        _measure_entry_indices(entry, _HGS_NON_SEAM_INDICES)
+                        reclaimed = True
+                        break
+                if not reclaimed:
+                    raise RuntimeError(f"Sliding window ({w}q) deadlocked allocating block {b}.")
+
+        slot_b = [free_qubits.pop(0) for _ in range(8)]
+        alive_b = [True] * 8
+        loss_b = [LOSS_ALIVE] * 8
         prep_block(sim, slot_b, alive_b, loss_b, rng, noise, cz_cdf, ft_ancilla=ft_ancilla)
         apply_mcr_noise(sim, slot_b, alive_b, loss_b, rng, noise)
 
-        # 2b. Apply 4-CZ interblock double-CZ primitive across seam (k, k+1)
-        for j in DOUBLE_CZ_HGS_SEAM:
-            if noise.seam_pauli_enabled:
-                _apply_physical_cz(
-                    sim, slot_a, alive_a, loss_a, j, slot_b, alive_b, loss_b, j,
-                    rng, noise, cz_cdf, stage=LOSS_INTERBLOCK,
-                    alpha_eff=alpha_eff, allow_post_loss=True, apply_pauli=True,
-                )
-            else:
-                # Deconvolution mode: keep ideal entanglement & loss, replace correlated 2q Pauli
-                # with independent per-qubit Z/depolarizing flips of matching marginal rate.
-                _apply_physical_cz(
-                    sim, slot_a, alive_a, loss_a, j, slot_b, alive_b, loss_b, j,
-                    rng, noise, cz_cdf, stage=LOSS_INTERBLOCK,
-                    alpha_eff=alpha_eff, allow_post_loss=True, apply_pauli=False,
-                )
-                p_marg = min(0.5, 0.5 * noise.cz_infidelity * alpha_eff)
-                if p_marg > 0.0:
-                    if alive_a[j] and rng.random() < p_marg:
-                        _apply_single_pauli(sim, slot_a[j], rng.choice((1, 2, 3)))
-                    if alive_b[j] and rng.random() < p_marg:
-                        _apply_single_pauli(sim, slot_b[j], rng.choice((1, 2, 3)))
+        curr: Dict[str, Any] = {
+            "block_idx": b,
+            "slot": slot_b,
+            "alive": alive_b,
+            "loss": loss_b,
+            "measured": [False] * 8,
+            "right_seam_done": False,
+        }
 
-        # 2c. Apply Block k intrablock logical gates on Slot A
-        apply_compiled_phases(sim, slot_a, alive_a, hgs_block_phases(k), rng, noise)
+        if active:
+            prev = active[-1]
+            slot_a, alive_a, loss_a = prev["slot"], prev["alive"], prev["loss"]
+            for j in DOUBLE_CZ_HGS_SEAM:
+                if noise.seam_pauli_enabled:
+                    _apply_physical_cz(
+                        sim, slot_a, alive_a, loss_a, j, slot_b, alive_b, loss_b, j,
+                        rng, noise, cz_cdf, stage=LOSS_INTERBLOCK,
+                        alpha_eff=alpha_eff, allow_post_loss=True, apply_pauli=True,
+                    )
+                else:
+                    # Deconvolution mode: keep ideal entanglement & loss, replace correlated 2q Pauli
+                    # with independent per-qubit Z/depolarizing flips of matching marginal rate.
+                    _apply_physical_cz(
+                        sim, slot_a, alive_a, loss_a, j, slot_b, alive_b, loss_b, j,
+                        rng, noise, cz_cdf, stage=LOSS_INTERBLOCK,
+                        alpha_eff=alpha_eff, allow_post_loss=True, apply_pauli=False,
+                    )
+                    p_marg = min(0.5, 0.5 * noise.cz_infidelity * alpha_eff)
+                    if p_marg > 0.0:
+                        if alive_a[j] and rng.random() < p_marg:
+                            _apply_single_pauli(sim, slot_a[j], rng.choice((1, 2, 3)))
+                        if alive_b[j] and rng.random() < p_marg:
+                            _apply_single_pauli(sim, slot_b[j], rng.choice((1, 2, 3)))
+            prev["right_seam_done"] = True
 
-        # 2d. Measure Slot A in X-basis and reset to |0>^8
-        off = 8 * k
-        measure_and_reset_slot(sim, slot_a, alive_a, rng, noise, out_record, off)
-        out_loss_stage[off:off + 8] = loss_a
+        active.append(curr)
 
-        # 2e. Swap logical pointers
-        slot_a, slot_b = slot_b, slot_a
-        alive_a, alive_b = alive_b, alive_a
-        loss_a, loss_b = loss_b, loss_a
-
-    # 3. Apply final Block (n_blocks - 1) intrablock gates and measure/reset
-    k_last = n_blocks - 1
-    apply_compiled_phases(sim, slot_a, alive_a, hgs_block_phases(k_last), rng, noise)
-    off_last = 8 * k_last
-    measure_and_reset_slot(sim, slot_a, alive_a, rng, noise, out_record, off_last)
-    out_loss_stage[off_last:off_last + 8] = loss_a
+    while active:
+        _measure_entry_indices(active.popleft(), range(8))
 
 
 def run_separable_shot(
@@ -1125,6 +1293,7 @@ def resolve_worker_topology(
     gpu_workers: Optional[int] = None,
     cpu_workers: Optional[int] = None,
     force_gpu: bool = False,
+    window_qubits: int = DEFAULT_WINDOW_QUBITS,
 ) -> Tuple[int, int, List[int]]:
     """Resolve ``(n_gpu_workers, n_cpu_workers, gpu_ids)`` for a simulation mode.
 
@@ -1132,7 +1301,9 @@ def resolve_worker_topology(
     For 8-qubit separable circuits (``stateprep``, ``qubo``), 256-amplitude blocks run
     fastest in CPU L1 cache with zero OpenCL init overhead, so they default to pure CPU
     workers unless ``gpu_workers`` or ``force_gpu`` is explicitly requested.
+    For HGS, auto-selected worker counts are capped by host RAM and GPU VRAM for ``window_qubits``.
     """
+    w = validate_window_qubits(window_qubits, mode=mode)
     cpus = max(1, os.cpu_count() or 1)
     gpu_ids = [int(x) for x in gpus] if gpus else []
     if is_gpu and not gpu_ids:
@@ -1154,19 +1325,32 @@ def resolve_worker_topology(
         n_cpu = max(1, int(workers) if workers > 0 else cpus)
         return 0, n_cpu, []
 
+    amp_bytes = int(precision_info(window_qubits=w)["amp_bytes"]) if mode == "hgs" else 8
+    ram_cap = _cpu_max_workers_for_ram(_host_ram_gb(), window_qubits=w, amp_bytes=amp_bytes) if mode == "hgs" else None
+    cpu_cap = min(cpus, ram_cap) if ram_cap is not None else cpus
+
     if is_gpu:
         if workers > 0:
             w_gpu = max(1, int(workers))
         else:
             probed = detect_opencl_gpus()
             if probed:
-                cap = sum(int(g["max_workers"]) for g in probed)
+                cap = sum(
+                    _gpu_max_workers(float(g.get("vram_gb", 8.0)), window_qubits=w, amp_bytes=amp_bytes)
+                    if mode == "hgs" else int(g["max_workers"])
+                    for g in probed
+                )
+                if mode == "hgs" and w == DEFAULT_WINDOW_QUBITS:
+                    cap = min(cap, sum(int(g["max_workers"]) for g in probed))
+                if cap == 0:
+                    n_cpu = max(1, min(cpu_cap, cpus))
+                    return 0, n_cpu, []
                 w_gpu = min(max(cpus, 4 * len(probed)), cap) if cpus <= 4 else min(cpus, cap)
             else:
                 w_gpu = max(1, cpus)
         return w_gpu, 0, gpu_ids
 
-    n_cpu = max(1, int(workers) if workers > 0 else cpus)
+    n_cpu = max(1, int(workers) if workers > 0 else cpu_cap)
     return 0, n_cpu, []
 
 
@@ -1179,12 +1363,16 @@ def _run_shots_with_sim(
     noise: SqaleNoiseParams,
     cz_cdf: Tuple[float, ...],
     ft_anc: Optional[int],
+    window_qubits: int = DEFAULT_WINDOW_QUBITS,
 ) -> Tuple[np.ndarray, np.ndarray]:
     records = np.empty((n_shots, 8 * n_blocks), dtype=np.uint8)
     loss_stages = np.full((n_shots, 8 * n_blocks), LOSS_ALIVE, dtype=np.int8)
     if mode == "hgs":
         for i in range(n_shots):
-            run_hgs_shot(sim, n_blocks, rng, noise, cz_cdf, records[i], loss_stages[i], ft_ancilla=ft_anc)
+            run_hgs_shot(
+                sim, n_blocks, rng, noise, cz_cdf, records[i], loss_stages[i],
+                ft_ancilla=ft_anc, window_qubits=window_qubits,
+            )
     elif mode == "stateprep":
         zero_phases = ((0,) * 8,) * n_blocks
         for i in range(n_shots):
@@ -1214,6 +1402,7 @@ def _persistent_worker_loop(
     is_stab: bool,
     device_id: Optional[int],
     ft_prep: bool,
+    window_qubits: int = DEFAULT_WINDOW_QUBITS,
 ) -> None:
     """Long-lived worker process pulling micro-chunks from ``task_queue`` until ``None``."""
     worker_kind = "gpu" if is_gpu else "cpu"
@@ -1223,11 +1412,12 @@ def _persistent_worker_loop(
         os.environ["OPENBLAS_NUM_THREADS"] = "1"
         os.environ["MKL_NUM_THREADS"] = "1"
 
+        w = validate_window_qubits(window_qubits, mode=mode)
         noise = SqaleNoiseParams(**noise_dict)
         cz_cdf = noise.cz_pauli_cdf()
         if mode == "hgs":
-            n_q = 17 if ft_prep else 16
-            ft_anc = 16 if ft_prep else None
+            n_q = w + (1 if ft_prep else 0)
+            ft_anc = w if ft_prep else None
         else:
             n_q = 9 if ft_prep else 8
             ft_anc = 8 if ft_prep else None
@@ -1250,23 +1440,30 @@ def _persistent_worker_loop(
                 break
             chunk_idx, chunk_shots, chunk_seed = item
             rng = random.Random(chunk_seed)
-            rec, ls = _run_shots_with_sim(sim, mode, chunk_shots, n_blocks, rng, noise, cz_cdf, ft_anc)
+            rec, ls = _run_shots_with_sim(
+                sim, mode, chunk_shots, n_blocks, rng, noise, cz_cdf, ft_anc, window_qubits=w
+            )
             result_queue.put((chunk_idx, rec, ls, worker_kind))
     except Exception:  # noqa: BLE001
         result_queue.put((-1, traceback.format_exc(), None, worker_kind))
 
 
 def _worker_simulate_chunk(
-    args: Tuple[str, int, int, int, Dict[str, Any], bool, bool, Optional[int], bool]
+    args: Tuple[Any, ...]
 ) -> Tuple[np.ndarray, np.ndarray, float]:
     """Single-chunk helper kept for direct compatibility and inline 1-worker runs."""
-    mode, n_shots, n_blocks, seed, noise_dict, is_gpu, is_stab, device_id, ft_prep = args
+    if len(args) == 9:
+        mode, n_shots, n_blocks, seed, noise_dict, is_gpu, is_stab, device_id, ft_prep = args
+        window_qubits = DEFAULT_WINDOW_QUBITS
+    else:
+        mode, n_shots, n_blocks, seed, noise_dict, is_gpu, is_stab, device_id, ft_prep, window_qubits = args
+    w = validate_window_qubits(window_qubits, mode=mode)
     noise = SqaleNoiseParams(**noise_dict)
     cz_cdf = noise.cz_pauli_cdf()
     rng = random.Random(seed)
     if mode == "hgs":
-        n_q = 17 if ft_prep else 16
-        ft_anc = 16 if ft_prep else None
+        n_q = w + (1 if ft_prep else 0)
+        ft_anc = w if ft_prep else None
     else:
         n_q = 9 if ft_prep else 8
         ft_anc = 8 if ft_prep else None
@@ -1280,7 +1477,9 @@ def _worker_simulate_chunk(
         concurrency=1,
     )
     t0 = time.perf_counter()
-    records, loss_stages = _run_shots_with_sim(sim, mode, n_shots, n_blocks, rng, noise, cz_cdf, ft_anc)
+    records, loss_stages = _run_shots_with_sim(
+        sim, mode, n_shots, n_blocks, rng, noise, cz_cdf, ft_anc, window_qubits=w
+    )
     dt = time.perf_counter() - t0
     return records, loss_stages, dt
 
@@ -1313,8 +1512,10 @@ def _simulate_batch_with_stats(
     ft_prep: bool = False,
     progress: bool = False,
     chunk_size: Optional[int] = None,
+    window_qubits: int = DEFAULT_WINDOW_QUBITS,
 ) -> Tuple[np.ndarray, np.ndarray, float, Dict[str, Any]]:
     """Run ``n_shots`` trajectories and return ``(records, loss_stages, wall, stats)``."""
+    w = validate_window_qubits(window_qubits, mode=mode)
     params = SqaleNoiseParams() if noise is None else noise
     noise_dict = params.to_dict()
 
@@ -1326,6 +1527,7 @@ def _simulate_batch_with_stats(
         gpu_workers=gpu_workers,
         cpu_workers=cpu_workers,
         force_gpu=force_gpu,
+        window_qubits=w,
     )
     total_workers = max(1, min(w_gpu + w_cpu, max(1, int(n_shots))))
     if total_workers < w_gpu + w_cpu:
@@ -1339,20 +1541,21 @@ def _simulate_batch_with_stats(
         if use_gpu and force_gpu:
             # Inline single pure-GPU run
             noise_obj = SqaleNoiseParams(**noise_dict)
-            n_q = (17 if ft_prep else 16) if mode == "hgs" else (9 if ft_prep else 8)
-            ft_anc = (16 if ft_prep else None) if mode == "hgs" else (8 if ft_prep else None)
+            n_q = (w + (1 if ft_prep else 0)) if mode == "hgs" else (9 if ft_prep else 8)
+            ft_anc = (w if ft_prep else None) if mode == "hgs" else (8 if ft_prep else None)
             sim = make_simulator(
                 n_q, is_gpu=True, is_stabilizer_hybrid=is_stabilizer_hybrid,
                 is_schmidt_decompose=True, is_cpu_gpu_hybrid=False, device_id=dev, concurrency=1,
             )
             t0 = time.perf_counter()
             rec, ls = _run_shots_with_sim(
-                sim, mode, n_shots, n_blocks, random.Random(seed), noise_obj, noise_obj.cz_pauli_cdf(), ft_anc
+                sim, mode, n_shots, n_blocks, random.Random(seed), noise_obj, noise_obj.cz_pauli_cdf(),
+                ft_anc, window_qubits=w,
             )
             wall = time.perf_counter() - t0
         else:
             rec, ls, wall = _worker_simulate_chunk(
-                (mode, n_shots, n_blocks, seed, noise_dict, use_gpu, is_stabilizer_hybrid, dev, ft_prep)
+                (mode, n_shots, n_blocks, seed, noise_dict, use_gpu, is_stabilizer_hybrid, dev, ft_prep, w)
             )
         stats = {
             "wall_s": wall,
@@ -1392,14 +1595,14 @@ def _simulate_batch_with_stats(
         dev = gpu_ids[i % len(gpu_ids)] if gpu_ids else 0
         p = ctx.Process(
             target=_persistent_worker_loop,
-            args=(task_q, result_q, mode, n_blocks, noise_dict, True, not force_gpu, is_stabilizer_hybrid, dev, ft_prep),
+            args=(task_q, result_q, mode, n_blocks, noise_dict, True, not force_gpu, is_stabilizer_hybrid, dev, ft_prep, w),
             daemon=True,
         )
         proc_info.append((p, "gpu"))
     for _ in range(w_cpu):
         p = ctx.Process(
             target=_persistent_worker_loop,
-            args=(task_q, result_q, mode, n_blocks, noise_dict, False, False, is_stabilizer_hybrid, None, ft_prep),
+            args=(task_q, result_q, mode, n_blocks, noise_dict, False, False, is_stabilizer_hybrid, None, ft_prep, w),
             daemon=True,
         )
         proc_info.append((p, "cpu"))
@@ -1540,6 +1743,7 @@ def simulate_batch(
     ft_prep: bool = False,
     progress: bool = False,
     chunk_size: Optional[int] = None,
+    window_qubits: int = DEFAULT_WINDOW_QUBITS,
 ) -> Tuple[np.ndarray, np.ndarray, float]:
     """Run ``n_shots`` trajectories across a heterogeneous CPU+GPU dynamic-chunk worker pool."""
     records, loss_stages, wall, _ = _simulate_batch_with_stats(
@@ -1558,6 +1762,7 @@ def simulate_batch(
         ft_prep=ft_prep,
         progress=progress,
         chunk_size=chunk_size,
+        window_qubits=window_qubits,
     )
     return records, loss_stages, wall
 
@@ -2415,8 +2620,10 @@ def run_deconvolution_ablation(
     progress: bool = False,
     seed: int = 701,
     base_noise: Optional[SqaleNoiseParams] = None,
+    window_qubits: int = DEFAULT_WINDOW_QUBITS,
 ) -> Dict[str, Any]:
     """2x2 ablation: local seam Pauli propagation vs global thermal acceleration/fluctuation."""
+    w = validate_window_qubits(window_qubits, mode="hgs")
     base = SqaleNoiseParams() if base_noise is None else base_noise
     configs = [
         ("neither", False, 1.0, 0.0),
@@ -2436,6 +2643,7 @@ def run_deconvolution_ablation(
             "hgs", n_shots, n_blocks=10, noise=p, seed=seed + 997 * idx,
             workers=workers, is_gpu=is_gpu, gpus=gpus,
             gpu_workers=gpu_workers, cpu_workers=cpu_workers, force_gpu=force_gpu, progress=progress,
+            window_qubits=w,
         )
         corrs = analyze_stabilizer_correlations(recs, n_bootstrap=200)
         d1 = corrs["mean_corr_by_sep"].get("1", {"mean": 0.0, "ci_95": [0.0, 0.0]})
@@ -2444,6 +2652,7 @@ def run_deconvolution_ablation(
             "seam_pauli_enabled": seam_on,
             "thermal_alpha": alpha,
             "thermal_shot_sigma": sigma,
+            "window_qubits": w,
             "wall_s": round(wall, 3),
             "n_all_alive": corrs["n_all_alive"],
             "single_block_pass_all80": corrs["single_block_pass_all80"],
@@ -2470,8 +2679,10 @@ def run_ft_prep_comparison(
     progress: bool = False,
     seed: int = 702,
     base_noise: Optional[SqaleNoiseParams] = None,
+    window_qubits: int = DEFAULT_WINDOW_QUBITS,
 ) -> Dict[str, Any]:
     """Compare non-FT Fig. 2 prep against flagged/postselected Xbar_0-ancilla FT prep."""
+    w = validate_window_qubits(window_qubits, mode="hgs")
     base = SqaleNoiseParams() if base_noise is None else base_noise
     out: Dict[str, Any] = {}
     for label, ft in (("non_ft_prep", False), ("ft_ancilla_prep", True)):
@@ -2479,16 +2690,19 @@ def run_ft_prep_comparison(
             "stateprep", stateprep_shots, n_blocks=10, noise=base, seed=seed + (10 if ft else 0),
             workers=workers, is_gpu=is_gpu, gpus=gpus,
             gpu_workers=gpu_workers, cpu_workers=cpu_workers, force_gpu=force_gpu, progress=progress, ft_prep=ft,
+            window_qubits=w,
         )
         sp_res = analyze_stateprep_dataset(sp_rec)
         hgs_rec, _, hgs_wall = simulate_batch(
             "hgs", hgs_shots, n_blocks=10, noise=base, seed=seed + 100 + (10 if ft else 0),
             workers=workers, is_gpu=is_gpu, gpus=gpus,
             gpu_workers=gpu_workers, cpu_workers=cpu_workers, force_gpu=force_gpu, progress=progress, ft_prep=ft,
+            window_qubits=w,
         )
         hgs_res = analyze_hgs_dataset(hgs_rec, n_bootstrap=100)
         out[label] = {
             "ft_prep": ft,
+            "window_qubits": w,
             "stateprep_wall_s": round(sp_wall, 3),
             "hgs_wall_s": round(hgs_wall, 3),
             "stateprep_target_ppp": sp_res["target_ppp"],
@@ -2564,14 +2778,17 @@ def run_scaling_benchmark(
     force_gpu: bool = False,
     seed: int = 704,
     base_noise: Optional[SqaleNoiseParams] = None,
+    window_qubits: int = DEFAULT_WINDOW_QUBITS,
 ) -> Dict[str, Any]:
-    """Benchmark constant 512 KB sliding window scaling linearly O(B) up to B=100+ (800+ qubits)."""
-    pinfo = precision_info()
+    """Benchmark constant-memory sliding window scaling linearly O(B) up to B=100+ (800+ qubits)."""
+    w = validate_window_qubits(window_qubits, mode="hgs")
+    pinfo = precision_info(window_qubits=w)
     noise = SqaleNoiseParams() if base_noise is None else base_noise
     noiseless = SqaleNoiseParams.noiseless()
     w_gpu, w_cpu, _ = resolve_worker_topology(
         "hgs", workers=workers, is_gpu=is_gpu, gpus=gpus,
         gpu_workers=gpu_workers, cpu_workers=cpu_workers, force_gpu=force_gpu,
+        window_qubits=w,
     )
     eff_workers_max = max(1, w_gpu + w_cpu)
     rows = []
@@ -2583,6 +2800,7 @@ def run_scaling_benchmark(
             "hgs", shots_noiseless, n_blocks=b, noise=noiseless, seed=seed + b,
             workers=workers, is_gpu=is_gpu, gpus=gpus,
             gpu_workers=gpu_workers, cpu_workers=cpu_workers, force_gpu=force_gpu,
+            window_qubits=w,
         )
         acc_id, log_id, _ = decode_832_dataset(rec_id, max_recovered_blocks=0)
         in_supp_id = sum(1 for i in range(len(log_id)) if hgs_exact_in_support(log_id[i]))
@@ -2592,6 +2810,7 @@ def run_scaling_benchmark(
             "hgs", shots_noisy, n_blocks=b, noise=noise, seed=seed + 1000 + b,
             workers=workers, is_gpu=is_gpu, gpus=gpus,
             gpu_workers=gpu_workers, cpu_workers=cpu_workers, force_gpu=force_gpu,
+            window_qubits=w,
         )
         all_alive = (rec_n != ERASED).all(axis=1)
         blk_n = rec_n.reshape(shots_noisy, b, 8)
@@ -2601,7 +2820,8 @@ def run_scaling_benchmark(
             "physical_qubits": 8 * b,
             "logical_qubits": 3 * b,
             "support_log2": hgs_support_log2_size(b),
-            "statevector_kb": pinfo["window_16q_kb"],
+            "window_qubits": w,
+            "statevector_kb": pinfo["window_kb"],
             "workers_gpu": w_gpu,
             "workers_cpu": w_cpu,
             "noiseless_shots": shots_noiseless,
@@ -2619,7 +2839,7 @@ def run_scaling_benchmark(
                 (noise.prep_survival_80 * noise.mcr_survival_80) ** (b / 10.0)
             ),
         })
-    return {"precision": pinfo, "rows": rows}
+    return {"precision": pinfo, "window_qubits": w, "rows": rows}
 
 
 def run_compute_benchmark(
@@ -2629,14 +2849,27 @@ def run_compute_benchmark(
     gpus: Optional[Sequence[int]] = None,
     seed: int = 9001,
     verbose: bool = False,
+    window_qubits: int = DEFAULT_WINDOW_QUBITS,
 ) -> Dict[str, Any]:
-    """Auto-tune CPU vs OpenCL GPU vs hybrid CPU+GPU worker topology on 16q HGS."""
+    """Auto-tune CPU vs OpenCL GPU vs hybrid CPU+GPU worker topology on ``window_qubits`` HGS."""
+    w = validate_window_qubits(window_qubits, mode="hgs")
+    amp_bytes = int(precision_info(window_qubits=w)["amp_bytes"])
     cpus = max(1, os.cpu_count() or 1)
+    ram_cap = _cpu_max_workers_for_ram(_host_ram_gb(), window_qubits=w, amp_bytes=amp_bytes)
+    cpu_cap = min(cpus, ram_cap) if ram_cap is not None else cpus
     gpu_ids = [int(x) for x in gpus] if gpus else []
     probed = detect_opencl_gpus() if is_gpu else []
     if is_gpu and not gpu_ids:
         gpu_ids = [int(g["index"]) for g in probed] if probed else [0]
-    vram_cap = sum(int(g["max_workers"]) for g in probed) if probed else (cpus if is_gpu else 0)
+    if probed:
+        vram_cap = sum(
+            _gpu_max_workers(float(g.get("vram_gb", 8.0)), window_qubits=w, amp_bytes=amp_bytes)
+            for g in probed
+        )
+        if w == DEFAULT_WINDOW_QUBITS:
+            vram_cap = min(vram_cap, sum(int(g["max_workers"]) for g in probed))
+    else:
+        vram_cap = cpu_cap if is_gpu else 0
 
     candidates: List[Dict[str, Any]] = []
     seen_cfgs = set()
@@ -2648,24 +2881,26 @@ def run_compute_benchmark(
         seen_cfgs.add(key)
         candidates.append({"name": name, "gpu_workers": int(wg), "cpu_workers": int(wc), "force_gpu": bool(fg)})
 
-    if not is_gpu:
+    if not is_gpu or vram_cap == 0:
         _add_cand("single_core", 0, 1, False)
-        if cpus > 1:
-            _add_cand(f"all_cpu_{cpus}w", 0, cpus, False)
+        if cpu_cap > 1:
+            _add_cand(f"all_cpu_{cpu_cap}w", 0, cpu_cap, False)
     else:
         n_gpu_base = max(1, min(cpus, vram_cap))
         hyb_gpu = max(1, min(max(2, cpus // 2), vram_cap))
-        hyb_cpu = max(1, cpus - hyb_gpu)
-        _add_cand(f"all_cpu_{cpus}w", 0, cpus, False)
-        if cpus >= 4:
+        hyb_cpu = min(max(1, cpus - hyb_gpu), cpu_cap)
+        _add_cand(f"all_cpu_{cpu_cap}w", 0, cpu_cap, False)
+        if cpus >= 4 and cpu_cap >= 2:
             g2 = min(2, vram_cap)
-            if cpus - g2 > 0:
-                _add_cand(f"hybrid_{g2}g_{cpus - g2}c", g2, cpus - g2, True)
-        if cpus >= 6:
+            c2 = min(cpus - g2, cpu_cap)
+            if c2 > 0:
+                _add_cand(f"hybrid_{g2}g_{c2}c", g2, c2, True)
+        if cpus >= 6 and cpu_cap >= 2:
             g4 = min(4, vram_cap)
-            if cpus - g4 > 0:
-                _add_cand(f"hybrid_{g4}g_{cpus - g4}c", g4, cpus - g4, True)
-        if cpus >= 2:
+            c4 = min(cpus - g4, cpu_cap)
+            if c4 > 0:
+                _add_cand(f"hybrid_{g4}g_{c4}c", g4, c4, True)
+        if cpus >= 2 and hyb_cpu > 0:
             _add_cand(f"hybrid_{hyb_gpu}g_{hyb_cpu}c", hyb_gpu, hyb_cpu, True)
         _add_cand(f"all_gpu_hybrid_{n_gpu_base}w", n_gpu_base, 0, False)
         _add_cand(f"all_gpu_pure_{n_gpu_base}w", n_gpu_base, 0, True)
@@ -2692,6 +2927,7 @@ def run_compute_benchmark(
                 cpu_workers=wc,
                 force_gpu=fg,
                 progress=False,
+                window_qubits=w,
             )
             steady_rate = float(stats["steady_shots_per_s"])
             wall_rate = float(stats["wall_shots_per_s"])
@@ -2712,11 +2948,14 @@ def run_compute_benchmark(
                     cli_args.append("--force-gpu")
             else:
                 cli_args.append("--cpu")
+            if w != DEFAULT_WINDOW_QUBITS:
+                cli_args += ["--window-qubits", str(w)]
             results.append({
                 "name": cand["name"],
                 "gpu_workers": wg,
                 "cpu_workers": wc,
                 "force_gpu": fg,
+                "window_qubits": w,
                 "n_shots": n_shots,
                 "wall_s": round(wall, 3),
                 "init_s": round(init_s, 3),
@@ -2736,6 +2975,7 @@ def run_compute_benchmark(
                 "gpu_workers": wg,
                 "cpu_workers": wc,
                 "force_gpu": fg,
+                "window_qubits": w,
                 "n_shots": n_shots,
                 "wall_s": None,
                 "init_s": None,
@@ -2752,8 +2992,10 @@ def run_compute_benchmark(
     best = max(ok, key=lambda r: r["shots_per_s"]) if ok else results[0]
     return {
         "cpu_cores": cpus,
+        "cpu_worker_cap": cpu_cap,
         "gpus": probed,
         "vram_worker_cap": vram_cap,
+        "window_qubits": w,
         "n_shots": n_shots,
         "candidates": results,
         "best": best,
@@ -2765,7 +3007,12 @@ def run_compute_benchmark(
 # ---------------------------------------------------------------------------
 
 
-def run_selftest(*, is_gpu: bool = False) -> Dict[str, Any]:
+def run_selftest(
+    *,
+    is_gpu: bool = False,
+    window_qubits: int = DEFAULT_WINDOW_QUBITS,
+) -> Dict[str, Any]:
+    w = validate_window_qubits(window_qubits)
     checks: List[Tuple[str, bool, str]] = []
 
     def check(name: str, cond: bool, detail: str = "") -> None:
@@ -2773,8 +3020,9 @@ def run_selftest(*, is_gpu: bool = False) -> Dict[str, Any]:
         status = "PASS" if cond else "FAIL"
         print(f"  [{status}] {name}" + (f" -- {detail}" if detail else ""), flush=True)
 
-    pinfo = precision_info()
-    check("precision_fppow", pinfo["fppow"] >= 4, f"fppow={pinfo['fppow']} ({pinfo['window_16q_kb']:.0f} KB/16q)")
+    pinfo = precision_info(window_qubits=w)
+    sv_str = f"{pinfo['window_mb']:.1f} MB" if pinfo["window_mb"] >= 1.0 else f"{pinfo['window_kb']:.0f} KB"
+    check("precision_fppow", pinfo["fppow"] >= 4, f"fppow={pinfo['fppow']} ({sv_str}/{w}q)")
 
     # 1. Fig. 2 state-prep exactness + |-++>_L single-Z fault mode
     sim8 = make_simulator(8, is_gpu=is_gpu)
@@ -2803,20 +3051,32 @@ def run_selftest(*, is_gpu: bool = False) -> Dict[str, Any]:
     del sim8
 
     # 2. Noiseless 80q HGS sliding window -> 100% exact support |S|=2^18 (inline single worker)
-    rec_hgs, _, dt_hgs = simulate_batch(
-        "hgs", 40, n_blocks=10, noise=z_noise, seed=2, is_gpu=is_gpu, workers=1
-    )
-    acc, log30, _ = decode_832_dataset(rec_hgs, max_recovered_blocks=0)
-    hits = sum(1 for i in range(len(log30)) if hgs_exact_in_support(log30[i]))
-    hgs_ok = int(acc.sum()) == 40 and hits == 40
-    hgs_detail = f"acc={int(acc.sum())}/40, hits={hits}/40, {dt_hgs*1000/40:.2f} ms/shot"
-    if is_gpu and not hgs_ok:
-        hgs_detail += " (try --ocl-sync if async OpenCL diverged)"
-    check("hgs_80q_noiseless_support", hgs_ok, hgs_detail)
+    if w >= MIN_HGS_WINDOW_QUBITS:
+        hgs_shots_st = 8 if w >= 24 else 40
+        rec_hgs, _, dt_hgs = simulate_batch(
+            "hgs", hgs_shots_st, n_blocks=10, noise=z_noise, seed=2,
+            is_gpu=is_gpu, workers=1, window_qubits=w,
+        )
+        acc, log30, _ = decode_832_dataset(rec_hgs, max_recovered_blocks=0)
+        hits = sum(1 for i in range(len(log30)) if hgs_exact_in_support(log30[i]))
+        hgs_ok = int(acc.sum()) == hgs_shots_st and hits == hgs_shots_st
+        hgs_detail = (
+            f"w={w}q, acc={int(acc.sum())}/{hgs_shots_st}, "
+            f"hits={hits}/{hgs_shots_st}, {dt_hgs*1000/hgs_shots_st:.2f} ms/shot"
+        )
+        if is_gpu and not hgs_ok:
+            hgs_detail += " (try --ocl-sync if async OpenCL diverged)"
+        check("hgs_80q_noiseless_support", hgs_ok, hgs_detail)
+    else:
+        print(
+            f"  [SKIP] hgs_80q_noiseless_support -- exact HGS requires window_qubits >= {MIN_HGS_WINDOW_QUBITS} "
+            f"(requested {w}); separable checks verified",
+            flush=True,
+        )
 
     # 3. Noiseless 80q Mortgage-Pooling separable -> 100% exact support |S|=2^15 (inline CPU worker)
     rec_mp, _, dt_mp = simulate_batch(
-        "qubo", 40, n_blocks=10, noise=z_noise, seed=3, is_gpu=False, workers=1
+        "qubo", 40, n_blocks=10, noise=z_noise, seed=3, is_gpu=False, workers=1, window_qubits=w,
     )
     acc_m, log_m, _ = decode_832_dataset(rec_mp, max_recovered_blocks=0, apply_mp_xors=True)
     hits_m = sum(1 for i in range(len(log_m)) if mp_ideal_prob(log_m[i]) > 0.0)
@@ -2851,7 +3111,7 @@ def run_selftest(*, is_gpu: bool = False) -> Dict[str, Any]:
     )
 
     all_ok = all(ok for _, ok, _ in checks)
-    return {"passed": all_ok, "checks": [{"name": n, "ok": ok, "detail": d} for n, ok, d in checks]}
+    return {"passed": all_ok, "window_qubits": w, "checks": [{"name": n, "ok": ok, "detail": d} for n, ok, d in checks]}
 
 
 # ---------------------------------------------------------------------------
@@ -2891,15 +3151,23 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     parser = argparse.ArgumentParser(description="Sqale 80-qubit neutral-atom PyQrack digital twin (arXiv:2612.14493v1)")
     sub = parser.add_subparsers(dest="cmd", required=True)
 
+    window_help = (
+        f"Sliding-window register width in qubits ({MIN_WINDOW_QUBITS}..{MAX_WINDOW_QUBITS}, "
+        f"default {DEFAULT_WINDOW_QUBITS}; exact HGS requires >= {MIN_HGS_WINDOW_QUBITS})"
+    )
+
     p_plan = sub.add_parser("plan", help="Report precision, memory footprint, and compute strategy")
     p_plan.add_argument("--json", action="store_true")
+    p_plan.add_argument("--window-qubits", type=int, default=DEFAULT_WINDOW_QUBITS, help=window_help)
 
     p_st = sub.add_parser("selftest", help="Run exactness and decoder verification checks")
     p_st.add_argument("--gpu", action="store_true")
     p_st.add_argument("--cpu", action="store_true")
     p_st.add_argument("--ocl-sync", action="store_true", help="With --gpu: set QRACK_OCL_SYNC=1 to synchronize OpenCL queue after every dispatch")
+    p_st.add_argument("--window-qubits", type=int, default=DEFAULT_WINDOW_QUBITS, help=window_help)
 
     def add_common_sim(p: argparse.ArgumentParser) -> None:
+        p.add_argument("--window-qubits", type=int, default=DEFAULT_WINDOW_QUBITS, help=window_help)
         p.add_argument("--workers", type=int, default=0, help="Total workers (0 = auto-use all available compute)")
         p.add_argument("--gpu-workers", type=int, default=None, help="Explicit OpenCL GPU worker processes")
         p.add_argument("--cpu-workers", type=int, default=None, help="Explicit CPU worker processes")
@@ -2914,7 +3182,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         p.add_argument("--no-npz", action="store_true", help="Do not persist raw 80-trit NPZ datasets")
         p.add_argument("--noiseless", action="store_true")
 
-    p_bench = sub.add_parser("bench", help="Auto-tune CPU vs OpenCL GPU vs hybrid worker topology on 16q HGS")
+    p_bench = sub.add_parser("bench", help="Auto-tune CPU vs OpenCL GPU vs hybrid worker topology on HGS")
+    p_bench.add_argument("--window-qubits", type=int, default=DEFAULT_WINDOW_QUBITS, help=window_help)
     p_bench.add_argument("--shots", type=int, default=400)
     p_bench.add_argument("--gpu", action="store_true")
     p_bench.add_argument("--cpu", action="store_true")
@@ -2954,31 +3223,36 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         os.environ["QRACK_OCL_SYNC"] = "1"
 
     if args.cmd == "plan":
-        plan = build_hardware_plan()
+        w = validate_window_qubits(args.window_qubits)
+        plan = build_hardware_plan(window_qubits=w)
         if args.json:
             print(json.dumps(plan, indent=2))
         else:
             p = plan["precision"]
-            print(f"Sqale80 plan | {p['precision']} | 16q={p['window_16q_kb']:.0f} KB | 8q={p['separable_8q_bytes']} B")
+            sv_str = f"{p['window_mb']:.1f} MB" if p["window_mb"] >= 1.0 else f"{p['window_kb']:.0f} KB"
+            print(f"Sqale80 plan | {p['precision']} | {w}q={sv_str} | 8q={p['separable_8q_bytes']} B")
             print(f"Host: {plan['cpu_cores']} vCPUs, {plan['host_ram_gb']} GB RAM, GPUs={plan['opencl_gpus']}")
             print(
                 f"Recommended: --{plan['recommended_backend']} --workers {plan['recommended_workers']} "
                 f"(GPU={plan['recommended_gpu_workers']}w, CPU={plan['recommended_cpu_workers']}w, "
                 f"hybrid={plan['recommended_hybrid_split']}, oversub={plan['recommended_oversub_gpu_workers']}w)"
             )
+            if plan.get("window_note"):
+                print(f"NOTE: {plan['window_note']}")
             if p["warning"]:
                 print(f"WARNING: {p['warning']}")
         return 0
 
     if args.cmd == "selftest":
-        res = run_selftest(is_gpu=bool(args.gpu and not args.cpu))
+        res = run_selftest(is_gpu=bool(args.gpu and not args.cpu), window_qubits=args.window_qubits)
         return 0 if res["passed"] else 1
 
     if args.cmd == "bench":
         gpu_list = [int(x) for x in args.gpus.split(",") if x.strip()] if args.gpus else None
         is_gpu = bool(args.gpu and not args.cpu)
         res = run_compute_benchmark(
-            n_shots=args.shots, is_gpu=is_gpu, gpus=gpu_list, seed=args.seed, verbose=not args.json
+            n_shots=args.shots, is_gpu=is_gpu, gpus=gpu_list, seed=args.seed,
+            verbose=not args.json, window_qubits=args.window_qubits,
         )
         if args.out:
             out_p = Path(args.out)
@@ -2987,7 +3261,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         if args.json:
             print(json.dumps(res, indent=2))
         else:
-            print(f"Sqale80 HGS compute benchmark ({args.shots} shots, {res['cpu_cores']} vCPUs, GPUs={res['gpus']})")
+            print(
+                f"Sqale80 HGS compute benchmark ({args.shots} shots, {res['window_qubits']}q window, "
+                f"{res['cpu_cores']} vCPUs, GPUs={res['gpus']})"
+            )
             print(f"{'Config':22s} | {'GPU':>3s} | {'CPU':>3s} | {'Pure':>4s} | {'Init (s)':>8s} | {'Wall (s)':>8s} | {'g/c':>9s} | {'shots/s':>9s}")
             print("-" * 87)
             for r in res["candidates"]:
@@ -3004,6 +3281,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             print(f"\nBest: {b['name']} ({b['shots_per_s']:.1f} steady shots/s) -> {' '.join(b['cli_args'])}")
         return 0
 
+    w_q = validate_window_qubits(args.window_qubits)
     gpu_list = [int(x) for x in args.gpus.split(",") if x.strip()] if args.gpus else None
     is_gpu = bool(args.gpu and not args.cpu)
     show_progress = not bool(args.no_progress)
@@ -3018,9 +3296,11 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         "cpu_workers": args.cpu_workers,
         "force_gpu": bool(args.force_gpu),
         "progress": show_progress,
+        "window_qubits": w_q,
     }
 
     if args.cmd == "validate":
+        validate_window_qubits(w_q, mode="hgs")
         sep_cpus = args.workers if args.workers > 0 else max(1, os.cpu_count() or 1)
         sep_kw = {
             **common_kw,
@@ -3031,9 +3311,13 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             "force_gpu": False,
         }
         sp_top = (0, sep_cpus, [])
-        h_top = resolve_worker_topology("hgs", workers=args.workers, is_gpu=is_gpu, gpus=gpu_list, gpu_workers=args.gpu_workers, cpu_workers=args.cpu_workers, force_gpu=bool(args.force_gpu))
+        h_top = resolve_worker_topology(
+            "hgs", workers=args.workers, is_gpu=is_gpu, gpus=gpu_list,
+            gpu_workers=args.gpu_workers, cpu_workers=args.cpu_workers,
+            force_gpu=bool(args.force_gpu), window_qubits=w_q,
+        )
         print(
-            f"Running Sqale 80q validation (fppow={get_qrack_fppow()} | "
+            f"Running Sqale 80q validation (fppow={get_qrack_fppow()} | window={w_q}q | "
             f"separable: {sp_top[0]} GPU + {sp_top[1]} CPU | HGS: {h_top[0]} GPU + {h_top[1]} CPU | "
             f"force_gpu={bool(args.force_gpu)})...",
             flush=True,
@@ -3048,18 +3332,19 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         q_theory = mp_ideal_summary()
 
         h_rec, h_ls, h_w = simulate_batch("hgs", args.hgs_shots, noise=noise, seed=args.seed + 2, **common_kw)
-        print(f"  HGS (16q window): {args.hgs_shots:,} shots in {h_w:.2f}s ({args.hgs_shots/max(h_w,1e-9):.1f} shots/s)", flush=True)
+        print(f"  HGS ({w_q}q window): {args.hgs_shots:,} shots in {h_w:.2f}s ({args.hgs_shots/max(h_w,1e-9):.1f} shots/s)", flush=True)
         h_res = analyze_hgs_dataset(h_rec)
         de_res = analyze_delayed_erasure(h_rec, h_ls)
 
         if not args.no_npz:
             save_dataset_npz(out_dir / "stateprep_raw.npz", sp_rec, sp_ls, {"mode": "stateprep", "noise": noise.to_dict()})
             save_dataset_npz(out_dir / "qubo_raw.npz", q_rec, q_ls, {"mode": "qubo", "noise": noise.to_dict()})
-            save_dataset_npz(out_dir / "hgs_raw.npz", h_rec, h_ls, {"mode": "hgs", "noise": noise.to_dict()})
+            save_dataset_npz(out_dir / "hgs_raw.npz", h_rec, h_ls, {"mode": "hgs", "window_qubits": w_q, "noise": noise.to_dict()})
 
         summary = {
             "noise": noise.to_dict(),
-            "precision": precision_info(),
+            "window_qubits": w_q,
+            "precision": precision_info(window_qubits=w_q),
             "targets": SQALE_TARGETS,
             "workers": {
                 "separable": {"gpu": sp_top[0], "cpu": sp_top[1]},
@@ -3101,6 +3386,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     if args.cmd == "delayed-erasure":
         rec, ls, wall = simulate_batch("hgs", args.shots, noise=noise, seed=args.seed, **common_kw)
         res = analyze_delayed_erasure(rec, ls)
+        res["window_qubits"] = w_q
         res["wall_s"] = round(wall, 3)
         (out_dir / "delayed_erasure.json").write_text(json.dumps(res, indent=2), encoding="utf-8")
         print(json.dumps(res, indent=2))
@@ -3111,7 +3397,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             block_counts=args.blocks, shots_noiseless=args.noiseless_shots,
             shots_noisy=args.noisy_shots, workers=args.workers, is_gpu=is_gpu, gpus=gpu_list,
             gpu_workers=args.gpu_workers, cpu_workers=args.cpu_workers, force_gpu=bool(args.force_gpu),
-            seed=args.seed, base_noise=noise,
+            seed=args.seed, base_noise=noise, window_qubits=w_q,
         )
         (out_dir / "scaling.json").write_text(json.dumps(res, indent=2), encoding="utf-8")
         print(json.dumps(res, indent=2))

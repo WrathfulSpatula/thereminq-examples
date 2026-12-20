@@ -477,3 +477,91 @@ def test_bench_cli_writes_clean_json_out_file(tmp_path):
     data = json.loads(out_file.read_text(encoding="utf-8"))
     assert data["best"]["shots_per_s"] > 0.0
     assert data["best"]["error"] is None
+
+
+# ---------------------------------------------------------------------------
+# Configurable 8..32-qubit sliding window tests
+# ---------------------------------------------------------------------------
+
+
+def test_window_qubits_bounds_and_validation():
+    for bad in (7, 0, -4, 33, 64):
+        with pytest.raises(ValueError, match="between 8 and 32"):
+            sq.validate_window_qubits(bad)
+    for w_sep in (8, 9, 10, 11):
+        assert sq.validate_window_qubits(w_sep) == w_sep
+        assert sq.validate_window_qubits(w_sep, mode="stateprep") == w_sep
+        assert sq.validate_window_qubits(w_sep, mode="qubo") == w_sep
+        assert sq.build_hardware_plan(window_qubits=w_sep)["window_qubits"] == w_sep
+        with pytest.raises(ValueError, match=">= 12"):
+            sq.validate_window_qubits(w_sep, mode="hgs")
+    for w_hgs in (12, 15, 16, 20, 24, 28, 32):
+        assert sq.validate_window_qubits(w_hgs, mode="hgs") == w_hgs
+
+
+def test_hgs_configurable_window_exactness_12q_16q_20q():
+    z_noise = sq.SqaleNoiseParams.noiseless()
+    for w in (12, 16, 20):
+        recs, ls, _ = sq.simulate_batch(
+            "hgs", 12, n_blocks=10, noise=z_noise, seed=1200 + w,
+            is_gpu=False, workers=1, window_qubits=w,
+        )
+        assert recs.shape == (12, 80)
+        assert ls.shape == (12, 80)
+        acc, log30, _ = sq.decode_832_dataset(recs, max_recovered_blocks=0)
+        assert int(acc.sum()) == 12
+        assert all(sq.hgs_exact_in_support(log30[i]) for i in range(12))
+
+    # 24q multi-block window (3 full blocks live simultaneously, is_paged=True)
+    recs24, _, _ = sq.simulate_batch(
+        "hgs", 2, n_blocks=10, noise=z_noise, seed=1224,
+        is_gpu=False, workers=1, window_qubits=24,
+    )
+    acc24, log24, _ = sq.decode_832_dataset(recs24, max_recovered_blocks=0)
+    assert int(acc24.sum()) == 2
+    assert all(sq.hgs_exact_in_support(log24[i]) for i in range(2))
+
+
+def test_noisy_hgs_12q_matches_16q_statistics():
+    recs, _, _ = sq.simulate_batch(
+        "hgs", 300, n_blocks=10, seed=1312, is_gpu=False, workers=2, window_qubits=12,
+    )
+    h = sq.analyze_hgs_dataset(recs, n_bootstrap=20)
+    assert 0.55 <= h["pair_avg_nlxeb_strict"] <= 0.85
+    assert 0.40 <= h["pair_avg_nlxeb_recovered"] <= 0.72
+    assert h["pair_avg_nlxeb_strict"] > h["pair_avg_nlxeb_recovered"]
+    assert 0.50 <= h["correlations"]["single_block_pass_cond_block"] <= 0.70
+
+
+def test_hardware_plan_caps_workers_for_large_windows(monkeypatch):
+    monkeypatch.setattr(sq.os, "cpu_count", lambda: 12)
+    monkeypatch.setattr(sq, "_host_ram_gb", lambda: 83.5)
+    monkeypatch.setattr(
+        sq,
+        "detect_opencl_gpus",
+        lambda: [{"index": 0, "name": "NVIDIA A100-SXM4-40GB", "vram_gb": 40.0, "max_workers": 64}],
+    )
+    p8 = sq.build_hardware_plan(window_qubits=8)
+    assert p8["precision"]["window_kb"] == 2.0
+    assert p8["window_note"] is not None
+
+    p12 = sq.build_hardware_plan(window_qubits=12)
+    assert p12["precision"]["window_kb"] == 32.0
+    assert p12["recommended_gpu_workers"] == 12
+
+    p32 = sq.build_hardware_plan(window_qubits=32)
+    assert p32["precision"]["window_mb"] == 32768.0
+    assert p32["recommended_gpu_workers"] == 1
+    assert p32["recommended_cpu_workers"] <= 2
+
+
+def test_selftest_at_12q_and_8q():
+    r12 = sq.run_selftest(is_gpu=False, window_qubits=12)
+    assert r12["passed"] is True
+    assert r12["window_qubits"] == 12
+    assert any(c["name"] == "hgs_80q_noiseless_support" and c["ok"] for c in r12["checks"])
+
+    r8 = sq.run_selftest(is_gpu=False, window_qubits=8)
+    assert r8["passed"] is True
+    assert r8["window_qubits"] == 8
+    assert not any(c["name"] == "hgs_80q_noiseless_support" for c in r8["checks"])
