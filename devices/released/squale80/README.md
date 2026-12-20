@@ -45,14 +45,29 @@ Physical qubits `j = 0..7` index cube vertices `(x, y, z)` via `j = 4x + 2y + z`
 
 ## Unified Physical Noise Model (`SqaleNoiseParams`)
 
-A single frozen parameter set is shared across **all** circuits with no per-circuit branching:
+Internal PyQrack noise is disabled (`init_count_type(..., False, ...)`). Every error, atom loss, and continuous dephasing angle is injected explicitly per physical gate and stage as a stochastic quantum trajectory from a single frozen [`SqaleNoiseParams`](./squale80_qrack.py) configuration shared across **all** circuits with no per-circuit branching—differences between State-Prep, Mortgage-Pooling QUBO, and HGS emerge purely from the physical operations each circuit executes.
+
+When an atom is lost, [`_kill_and_reset_atom`](./squale80_qrack.py) performs an exact Stinespring partial trace by measuring the qubit, discarding the classical outcome, and resetting it to `|0⟩` (`if sim.m(q): sim.x(q)`). The loss timestamp is recorded in `loss_stage` (`LOSS_PREP_L0/L1/L2`, `LOSS_MCR`, `LOSS_INTERBLOCK`) and emitted as trit `ERASED = 2` at readout.
+
+### Physical Channels (in execution order)
+
+1. **Z-biased 2-qubit Rydberg CZ Pauli channel (`_apply_physical_cz`, `cz_pauli_cdf`)**: When both paired atoms are alive, `sim.mcz` is followed with probability $\min(0.9375,\, \epsilon_{\text{CZ}} \cdot \alpha_{\text{eff}})$ ($\epsilon_{\text{CZ}} = 0.012$) by a non-identity 2-qubit Pauli from $\{I,X,Y,Z\}^2 \setminus \{II\}$. Pure-`Z` errors `{IZ, ZI, ZZ}` carry weight `cz_z_bias = 2.0` vs `1.0` for the other 12 pairs (`6/18 = 1/3` pure-dephasing share).
+2. **Global trap-drop prep loss & idle dephasing (`_apply_prep_layer_hazards`, `prep_block`)**: At the end of each of the 3 Fig. 2 CZ layers, each surviving atom undergoes a `Z` flip with layer probability `(0.0040, 0.0060, 0.0060)` and atom loss with probability $p_{\text{layer}} = 1 - 0.235^{1/240} \approx 0.602\%$, reproducing the exact `23.5%` full 80-atom state-prep survival.
+3. **Early-loss Rydberg partner kick (`_apply_partner_kick`)**: If one atom in a CZ pair was previously lost, `mcz` is skipped and the surviving partner receives an unblocked single-qubit kick: a coherent $R_Z(0.90\text{ rad})$ rotation plus a stochastic Pauli with probability $\min(0.75,\, 0.55(0.85 + 0.15\,\alpha_{\text{eff}}))$ (`80%` `Z`, `20%` `X`/`Y`).
+4. **Mid-circuit reconfiguration loss & continuous Gaussian $R_Z$ dephasing (`apply_mcr_noise`, HGS only)**: Each surviving atom is lost with probability $p_{\text{MCR}} = 1 - 0.374^{1/80} \approx 1.222\%$ (`37.4%` full 80-atom survival). Surviving atoms receive a continuous phase kick $R_Z(\delta\phi)$ with $\delta\phi \sim \mathcal{N}(0, \sigma^2)$ calibrated from Ramsey fidelity via $\sigma = \sqrt{-2\ln(2F - 1)}$: $\sigma_{\text{moved}} \approx 0.339\text{ rad}$ (`j ∈ {0,1,2,3}`, $F = 0.972$) and $\sigma_{\text{spectator}} \approx 0.271\text{ rad}$ (`j ∈ {4,5,6,7}`, $F = 0.982$).
+5. **Post-MCR thermal CZ acceleration & shot-to-shot fluctuation (`_sample_shot_thermal_alpha`, `run_hgs_shot`)**: Once per HGS shot, a mean-1 log-normal factor scales `thermal_alpha = 3.0` (`thermal_shot_sigma = 0.55`) via $\alpha_{\text{eff}} = \max(0.1,\, 3.0 \cdot \exp(\mathcal{N}(-\sigma_T^2/2,\, \sigma_T^2)))$. On the 36 interblock seam CZs (`DOUBLE_CZ_HGS_SEAM`), both the CZ Pauli rate ($\epsilon_{\text{CZ}} \cdot \alpha_{\text{eff}}$) and post-CZ per-atom thermal loss ($\min(0.5,\, 0.0032 \cdot \alpha_{\text{eff}})$) scale with $\alpha_{\text{eff}}$, generating correlated multi-block parity failures.
+6. **Post-prep single-qubit $R_Z$ & readout flip (`apply_compiled_phases`, `measure_and_reset_slot`)**: Each nonzero compiled transversal phase gate applies a `Z` error with probability `0.0018`. Terminal X-basis readout applies a pre-`H` `Z` error (bit flip in the X basis) with probability `0.0235` (combined global microwave `GR` + X-readout flip).
+
+**Phase 7 ablation & FT-prep toggles**: Setting `seam_pauli_enabled=False` keeps ideal seam entanglement and loss but replaces correlated 2-qubit seam Paulis with independent single-qubit depolarizing flips of rate $\min(0.5,\, 0.5\,\epsilon_{\text{CZ}}\,\alpha_{\text{eff}})$; `early_loss_kick_enabled` toggles partner kicks; `SqaleNoiseParams.noiseless()` zeroes all channels; and `ft_ancilla` applies the same physical `cz_infidelity` and `cz_pauli_cdf` to the 4 flagged-ancilla parity-check gates.
+
+### Parameter Table
 
 | Parameter | Default | Role |
 | :--- | :--- | :--- |
 | `cz_infidelity` | `0.012` | Locked: 98.8% postselected CZ fidelity (2q Pauli channel) |
 | `prep_survival_80` | `0.235` | Locked: 23.5(7)% full 80-atom state-prep survival across 3 CZ layers |
 | `mcr_survival_80` | `0.374` | Locked: 37.4(23)% full 80-atom survival across 3 AOD moves (HGS only) |
-| `ramsey_moved` / `ramsey_spectator` | `0.972` / `0.982` | Locked: continuous Gaussian `R_Z(δφ)` dephasing (`σ = 0.340 / 0.271 rad`) |
+| `ramsey_moved` / `ramsey_spectator` | `0.972` / `0.982` | Locked: continuous Gaussian `R_Z(δφ)` dephasing (`σ = 0.339 / 0.271 rad`) |
 | `cz_z_bias` | `2.0` | Z-bias weight on `{IZ, ZI, ZZ}` in 2-qubit Pauli CZ channel |
 | `prep_idle_z_layers` | `(0.0040, 0.0060, 0.0060)` | Global trap-drop idle Z-dephasing per prep layer |
 | `single_qubit_rz_error` | `0.0018` | Residual error per nonzero post-prep local `R_Z` gate |
