@@ -15,7 +15,7 @@ from __future__ import annotations
 import argparse
 import json
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 import matplotlib
 
@@ -37,6 +37,69 @@ def _load_json(path: Path) -> Optional[Dict[str, Any]]:
     if not path.exists():
         return None
     return json.loads(path.read_text(encoding="utf-8"))
+
+
+def _format_sv_size(sv_kb: float) -> str:
+    """Format a binary KiB statevector size cleanly as KB, MB, or GB."""
+    kb = float(sv_kb)
+    if kb >= 1024.0 * 1024.0:
+        val, unit = kb / (1024.0 * 1024.0), "GB"
+    elif kb >= 1024.0:
+        val, unit = kb / 1024.0, "MB"
+    else:
+        val, unit = kb, "KB"
+    if abs(val - round(val)) < 1e-6:
+        return f"{int(round(val))} {unit}"
+    return f"{val:.1f} {unit}"
+
+
+def _precision_short_label(pinfo: Optional[Dict[str, Any]]) -> str:
+    """Return compact precision label (fp16/fp32/fp64/fppow=N) from precision metadata."""
+    if not pinfo:
+        return "fp32"
+    fp = pinfo.get("fppow")
+    if fp is not None:
+        fp_int = int(fp)
+        return {4: "fp16", 5: "fp32", 6: "fp64"}.get(fp_int, f"fppow={fp_int}")
+    prec = str(pinfo.get("precision", "")).strip()
+    if prec:
+        return prec.split()[0]
+    return "fp32"
+
+
+def _extract_window_meta(
+    payload: Optional[Dict[str, Any]],
+    *,
+    fallback_payload: Optional[Dict[str, Any]] = None,
+) -> Tuple[int, float, str]:
+    """Resolve (window_qubits, statevector_kb, precision_short) from JSON payloads."""
+    pinfo = (payload or {}).get("precision") or (fallback_payload or {}).get("precision") or {}
+    rows = (payload or {}).get("rows") or []
+    first_row = rows[0] if rows else {}
+
+    w_raw = (
+        (payload or {}).get("window_qubits")
+        or first_row.get("window_qubits")
+        or pinfo.get("window_qubits")
+        or (fallback_payload or {}).get("window_qubits")
+        or ((fallback_payload or {}).get("precision") or {}).get("window_qubits")
+    )
+    w_q = int(w_raw) if w_raw is not None else 16
+
+    amp_bytes = int(pinfo["amp_bytes"]) if pinfo.get("amp_bytes") is not None else None
+    if first_row.get("statevector_kb") is not None:
+        sv_kb = float(first_row["statevector_kb"])
+    elif pinfo.get("window_kb") is not None:
+        sv_kb = float(pinfo["window_kb"])
+    elif amp_bytes is not None:
+        sv_kb = ((1 << w_q) * amp_bytes) / 1024.0
+    elif pinfo.get("window_16q_kb") is not None and w_q == 16:
+        sv_kb = float(pinfo["window_16q_kb"])
+    else:
+        sv_kb = ((1 << w_q) * 8) / 1024.0
+
+    prec_short = _precision_short_label(pinfo)
+    return w_q, sv_kb, prec_short
 
 
 def _kde_1d(samples: np.ndarray, weights: Optional[np.ndarray], grid: np.ndarray, bw: float) -> np.ndarray:
@@ -399,13 +462,14 @@ def plot_extensions(
         phys = [r["physical_qubits"] for r in rows]
         ms_noisy = [r["noisy_ms_per_shot"] for r in rows]
         ms_id = [r["noiseless_ms_per_shot"] for r in rows]
-        sv_kb = rows[0]["statevector_kb"] if rows else 512.0
+        w_q, sv_kb, prec_short = _extract_window_meta(scaling)
+        sv_label = _format_sv_size(sv_kb)
         ax.plot(phys, ms_id, "-s", color=BLUE, lw=1.8, label="Noiseless O(B)")
         ax.plot(phys, ms_noisy, "-o", color=TEAL, lw=2.0, label="Noisy O(B)")
         ax.set_xlabel("Physical qubits (8B)")
         ax.set_ylabel("Wall time (ms / shot)")
         ax.legend(fontsize=8.5, loc="upper left")
-        ax.text(0.97, 0.08, f"Constant SV = {sv_kb:.0f} KB\n(fp32, 16q window)", transform=ax.transAxes,
+        ax.text(0.97, 0.08, f"Constant SV = {sv_label}\n({prec_short}, {w_q}q window)", transform=ax.transAxes,
                 ha="right", fontsize=8.5, bbox=dict(boxstyle="round,pad=0.3", fc=LIGHT_BG, ec="#cbd5e1"))
         ax.set_title("d  Linear scaling beyond hardware limits", loc="left", fontweight="bold", fontsize=10.5)
         ax.grid(True, alpha=0.25)
@@ -434,13 +498,15 @@ def plot_poster(
 
     # Top banner text
     pinfo = summary["precision"]
+    w_q, sv_kb, _ = _extract_window_meta(summary)
+    sv_label = _format_sv_size(sv_kb)
     fig.suptitle(
         "SQUALE-80  |  Infleqtion Sqale Neutral-Atom Digital Twin on PyQrack (arXiv:2612.14493v1)",
         fontsize=15, fontweight="bold", color=NAVY, y=0.97,
     )
     fig.text(
         0.5, 0.928,
-        f"Exact 16-qubit sliding-window engine ({pinfo['precision']}, {pinfo['window_16q_kb']:.0f} KB/worker)  •  "
+        f"Exact {w_q}-qubit sliding-window engine ({pinfo['precision']}, {sv_label}/worker)  •  "
         f"8-qubit separable QUBO fast path  •  Single unified SqaleNoiseParams",
         ha="center", fontsize=10, color=SLATE,
     )
@@ -529,12 +595,14 @@ def plot_poster(
     ax4 = fig.add_subplot(gs[1, 2])
     if scaling:
         rows = scaling["rows"]
+        sc_w, sc_sv_kb, _ = _extract_window_meta(scaling, fallback_payload=summary)
+        sc_sv_label = _format_sv_size(sc_sv_kb)
         ax4.plot([r["physical_qubits"] for r in rows], [r["noisy_ms_per_shot"] for r in rows], "-o", color=TEAL, lw=2, label="Noisy")
         ax4.plot([r["physical_qubits"] for r in rows], [r["noiseless_ms_per_shot"] for r in rows], "-s", color=ORANGE, lw=1.6, label="Noiseless")
         ax4.set_xlabel("Physical qubits (8B)")
         ax4.set_ylabel("ms / shot")
         ax4.legend(fontsize=8)
-        ax4.set_title("O(B) Constant-512 KB Scaling", fontweight="bold", color=NAVY, fontsize=10.5)
+        ax4.set_title(f"O(B) Constant-{sc_sv_label} ({sc_w}q) Scaling", fontweight="bold", color=NAVY, fontsize=10.5)
         ax4.grid(True, alpha=0.25)
     else:
         ax4.text(0.5, 0.5, "Run `scale` subcommand\nfor 80–800q curve", ha="center", va="center", transform=ax4.transAxes)

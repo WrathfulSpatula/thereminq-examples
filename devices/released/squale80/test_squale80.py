@@ -565,3 +565,53 @@ def test_selftest_at_12q_and_8q():
     assert r8["passed"] is True
     assert r8["window_qubits"] == 8
     assert not any(c["name"] == "hgs_80q_noiseless_support" for c in r8["checks"])
+
+
+def test_graph_dynamic_window_and_precision_labels(tmp_path):
+    import squale80_graph as sg
+
+    assert sg._format_sv_size(32.0) == "32 KB"
+    assert sg._format_sv_size(512.0) == "512 KB"
+    assert sg._format_sv_size(1024.0) == "1 MB"
+    assert sg._format_sv_size(8192.0) == "8 MB"
+    assert sg._format_sv_size(131072.0) == "128 MB"
+    assert sg._format_sv_size(2097152.0) == "2 GB"
+    assert sg._format_sv_size(33554432.0) == "32 GB"
+    assert sg._format_sv_size(1536.0) == "1.5 MB"
+
+    assert sg._precision_short_label({"fppow": 4}) == "fp16"
+    assert sg._precision_short_label({"fppow": 5}) == "fp32"
+    assert sg._precision_short_label({"fppow": 6}) == "fp64"
+    assert sg._precision_short_label({"precision": "fp64 (reference)"}) == "fp64"
+    assert sg._precision_short_label(None) == "fp32"
+
+    # 12q fp32
+    assert sg._extract_window_meta({"window_qubits": 12, "precision": {"fppow": 5, "window_kb": 32.0}}) == (12, 32.0, "fp32")
+    # 16q fp64
+    assert sg._extract_window_meta({"precision": {"fppow": 6, "amp_bytes": 16, "window_qubits": 16, "window_kb": 1024.0}}) == (16, 1024.0, "fp64")
+    # 24q fp32 from scaling row
+    assert sg._extract_window_meta({"precision": {"fppow": 5}, "rows": [{"window_qubits": 24, "statevector_kb": 131072.0}]}) == (24, 131072.0, "fp32")
+    # 32q fp32
+    assert sg._extract_window_meta({"window_qubits": 32, "precision": {"fppow": 5, "amp_bytes": 8}}) == (32, 33554432.0, "fp32")
+    # Legacy JSON fallback (no window_qubits field)
+    assert sg._extract_window_meta({"precision": {"fppow": 5, "window_16q_kb": 512.0}}) == (16, 512.0, "fp32")
+
+    # Smoke-render extensions & poster with 24q fp64 scaling metadata
+    local_val = HERE / "records" / "local_validation"
+    summary = json.loads((local_val / "validation_summary.json").read_text(encoding="utf-8"))
+    summary["window_qubits"] = 12
+    summary["precision"] = {**summary["precision"], "fppow": 6, "precision": "fp64 (reference)", "amp_bytes": 16, "window_qubits": 12, "window_kb": 64.0}
+    scaling = {
+        "window_qubits": 24,
+        "precision": {"fppow": 6, "amp_bytes": 16, "window_qubits": 24, "window_kb": 262144.0},
+        "rows": [
+            {"physical_qubits": 80, "window_qubits": 24, "statevector_kb": 262144.0, "noisy_ms_per_shot": 10.0, "noiseless_ms_per_shot": 8.0},
+            {"physical_qubits": 160, "window_qubits": 24, "statevector_kb": 262144.0, "noisy_ms_per_shot": 20.0, "noiseless_ms_per_shot": 16.0},
+        ],
+    }
+    ext_png = tmp_path / "fig_extensions.png"
+    poster_png = tmp_path / "squale80_poster.png"
+    sg.plot_extensions(None, None, None, scaling, ext_png)
+    sg.plot_poster(summary, scaling, poster_png)
+    assert ext_png.exists() and ext_png.stat().st_size > 1000
+    assert poster_png.exists() and poster_png.stat().st_size > 1000
