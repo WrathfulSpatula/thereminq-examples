@@ -1,6 +1,6 @@
 # Squale-80 (`arXiv:2612.14493v1`): Infleqtion Sqale Neutral-Atom Digital Twin on PyQrack
 
-[![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/twobombs/thereminq-examples/blob/main/devices/released/squale80/squale80_colab.ipynb)
+[Open in Colab](https://colab.research.google.com/github/twobombs/thereminq-examples/blob/main/devices/released/squale80/squale80_colab.ipynb)
 
 Exact physical-level **PyQrack** digital twin of Infleqtion's **Sqale** 80-physical-qubit (30-logical-qubit) neutral-atom quantum processor executing the two Instantaneous Quantum Polynomial-time (IQP) demonstrations reported in Cole *et al.*, *"Logical IQP circuits with in-place entangling gates on a neutral atom quantum processor"* ([arXiv:2612.14493v1](https://arxiv.org/abs/2612.14493), Dec 2026), built directly from [`Sqale_80-Qubit_Digital_Twin_Engineering_Plan_(PyQrack).pdf`](./Sqale_80-Qubit_Digital_Twin_Engineering_Plan_(PyQrack).pdf).
 
