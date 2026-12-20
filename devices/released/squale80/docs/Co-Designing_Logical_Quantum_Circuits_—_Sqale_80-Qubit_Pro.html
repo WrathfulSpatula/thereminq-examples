@@ -1,0 +1,2553 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <meta name="artifact-type" content="narrative">
+  <meta name="design-style" content="nocturne">
+  <title>Co-Designing Logical Quantum Circuits — Sqale 80-Qubit Processor &amp; Digital Twin</title>
+  <link href="https://fonts.googleapis.com/css2?family=EB+Garamond:ital,wght@0,400..700;1,400..600&family=Plus+Jakarta+Sans:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600&display=swap" rel="stylesheet">
+  <style>
+    :root {
+      color-scheme: dark;
+
+      /* Page and surfaces: Prussian midnight steps */
+      --background: #0a101d;
+      --surface-container-low: #0e1626;
+      --surface-container: #111b2e;
+      --surface-container-high: #17243c;
+
+      /* Text */
+      --on-surface: #f2ece1;
+      --on-surface-variant: #9ba8bf;
+
+      /* Borders */
+      --outline: #384d73;
+      --outline-variant: #21304d;
+
+      /* Accents */
+      --primary: #dfaa5b;
+      --on-primary: #0a101d;
+      --primary-container: #2b261c;
+      --on-primary-container: #f5dcb0;
+      --secondary: #687a99;
+      --tertiary: #7cc4e8;
+      --error: #f27474;
+      --on-error: #1a0606;
+
+      /* Data series */
+      --data-1: #dfaa5b;
+      --data-2: #7cc4e8;
+      --data-3: #52d19c;
+      --data-4: #e07a5f;
+      --data-context: #4a5d80;
+
+      /* Fonts */
+      --font-headline: 'EB Garamond', serif;
+      --font-body: 'Plus Jakarta Sans', sans-serif;
+      --font-label: 'JetBrains Mono', monospace;
+
+      /* Shape */
+      --rounded: 0.25rem;
+      --rounded-lg: 0.375rem;
+      --rounded-full: 9999px;
+
+      /* Style effects */
+      --hairline: 1px solid var(--outline-variant);
+      --hairline-strong: 1px solid var(--outline);
+      --panel-highlight: inset 0 1px 0 rgba(242, 236, 225, 0.05);
+      --brass-glow: radial-gradient(circle at 88% 12%, rgba(223, 170, 91, 0.08), transparent 45%);
+      --heading-tracking: -0.015em;
+      --label-tracking: 0.06em;
+      --sky-tint: color-mix(in srgb, var(--tertiary) 12%, transparent);
+      --brass-tint: color-mix(in srgb, var(--primary) 14%, transparent);
+      --mint-tint: color-mix(in srgb, var(--data-3) 13%, transparent);
+      --coral-tint: color-mix(in srgb, var(--data-4) 13%, transparent);
+      --error-tint: color-mix(in srgb, var(--error) 13%, transparent);
+      --sky-border: color-mix(in srgb, var(--tertiary) 35%, transparent);
+      --brass-border: color-mix(in srgb, var(--primary) 38%, transparent);
+      --mint-border: color-mix(in srgb, var(--data-3) 38%, transparent);
+      --error-border: color-mix(in srgb, var(--error) 38%, transparent);
+
+      /* Shared tokens */
+      --positive: #52d19c;
+      --warning: #dfaa5b;
+      --focus: #dfaa5b;
+
+      /* Narrative type scale */
+      --display-size: clamp(2.5rem, 1.5rem + 3.8vw, 4.35rem);
+      --headline-size: clamp(1.875rem, 1.25rem + 2vw, 2.65rem);
+      --subhead-size: clamp(1.2rem, 1.05rem + 0.5vw, 1.45rem);
+      --body-size: clamp(1rem, 0.96rem + 0.22vw, 1.125rem);
+      --label-size: clamp(0.75rem, 0.72rem + 0.12vw, 0.8125rem);
+
+      /* Spacing scale */
+      --space-xs: 0.25rem;
+      --space-sm: 0.5rem;
+      --space-md: 1rem;
+      --space-lg: 1.5rem;
+      --space-xl: 2.5rem;
+      --space-2xl: 4rem;
+      --space-3xl: 5.5rem;
+
+      /* Motion */
+      --ease-out: cubic-bezier(0.16, 1, 0.3, 1);
+      --ease-in-out: cubic-bezier(0.65, 0, 0.35, 1);
+      --dur-micro: 120ms;
+      --dur-short: 220ms;
+      --dur-long: 420ms;
+    }
+
+    /* Base reset */
+    *, *::before, *::after { box-sizing: border-box; }
+    html, body {
+      overflow-x: clip;
+      margin: 0;
+      padding: 0;
+      background-color: var(--background);
+      color: var(--on-surface);
+      font-family: var(--font-body);
+      font-size: var(--body-size);
+      line-height: 1.62;
+      -webkit-font-smoothing: antialiased;
+    }
+    header { position: static !important; }
+
+    :focus-visible {
+      outline: 2px solid var(--focus);
+      outline-offset: 2px;
+    }
+
+    .page-grid {
+      display: grid;
+      grid-template-columns: minmax(0, 1fr);
+      gap: var(--space-2xl);
+      padding: var(--space-xl) var(--space-lg) var(--space-3xl);
+      max-width: 1180px;
+      margin: 0 auto;
+    }
+    .page-grid * { min-width: 0; }
+
+    /* Hero header */
+    .hero-header {
+      background-color: var(--background);
+      background-image: var(--brass-glow);
+      border-bottom: var(--hairline);
+      padding: var(--space-2xl) var(--space-lg) var(--space-xl);
+    }
+    .hero-inner {
+      max-width: 1180px;
+      margin: 0 auto;
+      display: grid;
+      gap: var(--space-lg);
+    }
+
+    .coord-label {
+      font-family: var(--font-label);
+      font-size: var(--label-size);
+      letter-spacing: var(--label-tracking);
+      text-transform: uppercase;
+      color: var(--tertiary);
+    }
+
+    .title {
+      font-family: var(--font-headline);
+      font-weight: 500;
+      font-size: var(--display-size);
+      letter-spacing: var(--heading-tracking);
+      line-height: 1.07;
+      color: var(--on-surface);
+      margin: 0;
+      max-width: 22ch;
+    }
+    .title em {
+      font-style: italic;
+      font-weight: 400;
+      color: var(--primary);
+    }
+
+    .deck-brass {
+      font-family: var(--font-label);
+      font-size: var(--label-size);
+      letter-spacing: var(--label-tracking);
+      text-transform: uppercase;
+      color: var(--primary);
+      margin: 0;
+    }
+
+    .lede {
+      max-width: 65ch;
+      color: var(--on-surface-variant);
+      margin: 0;
+    }
+    .lede strong {
+      color: var(--on-surface);
+      font-weight: 600;
+    }
+
+    /* Navigation index strip inside flow */
+    .section-index {
+      display: flex;
+      flex-wrap: wrap;
+      gap: var(--space-sm);
+      padding-top: var(--space-sm);
+    }
+    .index-chip {
+      display: inline-flex;
+      align-items: center;
+      gap: var(--space-xs);
+      min-height: 44px;
+      padding: var(--space-xs) var(--space-md);
+      background: var(--surface-container-low);
+      border: var(--hairline);
+      border-radius: var(--rounded);
+      color: var(--on-surface-variant);
+      font-family: var(--font-label);
+      font-size: var(--label-size);
+      cursor: pointer;
+      transition: background-color var(--dur-micro) var(--ease-out), border-color var(--dur-micro) var(--ease-out), color var(--dur-micro) var(--ease-out);
+    }
+    .index-chip:hover {
+      background: var(--surface-container-high);
+      border-color: var(--outline);
+      color: var(--on-surface);
+    }
+    .index-chip .chip-num {
+      color: var(--primary);
+    }
+
+    /* Metric tiles */
+    .kpi-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(min(220px, 100%), 1fr));
+      gap: var(--space-md);
+      margin-top: var(--space-sm);
+    }
+
+    .panel {
+      background: var(--surface-container);
+      border: var(--hairline);
+      box-shadow: var(--panel-highlight);
+      border-radius: var(--rounded-lg);
+      padding: var(--space-lg);
+    }
+    .panel-compact {
+      padding: var(--space-md);
+    }
+
+    .kpi-label {
+      font-family: var(--font-label);
+      font-size: var(--label-size);
+      letter-spacing: var(--label-tracking);
+      text-transform: uppercase;
+      color: var(--on-surface-variant);
+      margin: 0 0 var(--space-xs);
+    }
+    .kpi-value {
+      font-family: var(--font-headline);
+      font-weight: 500;
+      font-size: clamp(2rem, 1.6rem + 1.2vw, 2.75rem);
+      line-height: 1.05;
+      color: var(--on-surface);
+      font-variant-numeric: tabular-nums;
+      margin: 0 0 var(--space-xs);
+    }
+    .kpi-value.brass { color: var(--primary); }
+    .kpi-value.sky { color: var(--tertiary); }
+    .kpi-value.mint { color: var(--positive); }
+    .kpi-note {
+      font-family: var(--font-label);
+      font-size: var(--label-size);
+      color: var(--tertiary);
+      margin: 0;
+    }
+
+    /* Narrative sections */
+    .story-section {
+      display: grid;
+      gap: var(--space-lg);
+      padding-top: var(--space-xl);
+      border-top: var(--hairline);
+    }
+
+    .section-head {
+      display: grid;
+      gap: var(--space-xs);
+      max-width: 72ch;
+    }
+    .section-title {
+      font-family: var(--font-headline);
+      font-weight: 500;
+      font-size: var(--headline-size);
+      letter-spacing: var(--heading-tracking);
+      line-height: 1.12;
+      color: var(--on-surface);
+      margin: 0;
+    }
+    .section-title em {
+      font-style: italic;
+      font-weight: 400;
+      color: var(--primary);
+    }
+
+    .prose-block {
+      max-width: 65ch;
+      display: grid;
+      gap: var(--space-md);
+      color: var(--on-surface-variant);
+    }
+    .prose-block p {
+      margin: 0;
+    }
+    .prose-block strong {
+      color: var(--on-surface);
+      font-weight: 600;
+    }
+    .mono-inline {
+      font-family: var(--font-label);
+      font-size: 0.9em;
+      color: var(--on-surface);
+      background: var(--surface-container-low);
+      border: var(--hairline);
+      border-radius: var(--rounded);
+      padding: 0.08em 0.35em;
+    }
+
+    /* Two-column asymmetric workspaces */
+    .split-grid {
+      display: grid;
+      grid-template-columns: minmax(0, 1.15fr) minmax(0, 0.85fr);
+      gap: var(--space-lg);
+      align-items: start;
+    }
+    .split-grid-even {
+      display: grid;
+      grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+      gap: var(--space-lg);
+      align-items: start;
+    }
+
+    /* Badges */
+    .badge {
+      display: inline-flex;
+      align-items: center;
+      gap: var(--space-xs);
+      background: var(--sky-tint);
+      color: var(--tertiary);
+      border: 1px solid var(--sky-border);
+      border-radius: var(--rounded);
+      padding: var(--space-xs) var(--space-sm);
+      font-family: var(--font-label);
+      font-size: var(--label-size);
+      line-height: 1.2;
+    }
+    .badge-brass {
+      background: var(--brass-tint);
+      color: var(--primary);
+      border-color: var(--brass-border);
+    }
+    .badge-mint {
+      background: var(--mint-tint);
+      color: var(--positive);
+      border-color: var(--mint-border);
+    }
+    .badge-error {
+      background: var(--error-tint);
+      color: var(--error);
+      border-color: var(--error-border);
+    }
+
+    /* Buttons & Segmented Controls */
+    .btn-row {
+      display: flex;
+      flex-wrap: wrap;
+      gap: var(--space-sm);
+      align-items: center;
+    }
+
+    .btn {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: var(--space-xs);
+      min-height: 44px;
+      padding: var(--space-xs) var(--space-md);
+      border-radius: var(--rounded);
+      font-family: var(--font-label);
+      font-size: var(--label-size);
+      font-weight: 500;
+      cursor: pointer;
+      border: var(--hairline-strong);
+      background: transparent;
+      color: var(--on-surface);
+      transition: background-color var(--dur-micro) var(--ease-out), border-color var(--dur-micro) var(--ease-out), color var(--dur-micro) var(--ease-out), transform var(--dur-micro) var(--ease-out);
+    }
+    .btn:hover:not(:disabled) {
+      background: var(--surface-container-high);
+      border-color: var(--tertiary);
+    }
+    .btn:active:not(:disabled) {
+      transform: translateY(1px);
+    }
+    .btn:disabled {
+      opacity: 0.45;
+      cursor: not-allowed;
+    }
+    .btn-primary {
+      background: var(--primary);
+      color: var(--on-primary);
+      border-color: var(--primary);
+    }
+    .btn-primary:hover:not(:disabled) {
+      background: var(--on-primary-container);
+      border-color: var(--on-primary-container);
+      color: var(--on-primary);
+    }
+    .btn.is-active {
+      background: var(--brass-tint);
+      color: var(--primary);
+      border-color: var(--primary);
+    }
+
+    /* Observation well (Nocturne Treatment 5) */
+    .observation-well {
+      background: var(--background);
+      border: var(--hairline);
+      border-radius: var(--rounded);
+      padding: var(--space-md);
+      font-family: var(--font-label);
+      color: var(--on-surface);
+    }
+
+    .chart-box {
+      width: 100%;
+      min-height: 260px;
+      position: relative;
+    }
+    .chart-box svg {
+      width: 100%;
+      height: auto;
+      display: block;
+    }
+
+    /* Stepper stages */
+    .stage-card {
+      padding: var(--space-md);
+      border: var(--hairline);
+      border-radius: var(--rounded);
+      background: var(--surface-container-low);
+      cursor: pointer;
+      text-align: left;
+      width: 100%;
+      color: inherit;
+      font: inherit;
+      transition: background-color var(--dur-short) var(--ease-out), border-color var(--dur-short) var(--ease-out);
+    }
+    .stage-card:hover {
+      background: var(--surface-container-high);
+    }
+    .stage-card.is-active {
+      background: var(--surface-container-high);
+      border-color: var(--primary);
+    }
+    .stage-list {
+      display: grid;
+      gap: var(--space-sm);
+    }
+
+    /* Range slider & inputs */
+    .control-group {
+      display: grid;
+      gap: var(--space-xs);
+    }
+    .control-label {
+      font-family: var(--font-label);
+      font-size: var(--label-size);
+      letter-spacing: var(--label-tracking);
+      text-transform: uppercase;
+      color: var(--on-surface-variant);
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: var(--space-sm);
+    }
+    input[type="range"] {
+      width: 100%;
+      accent-color: var(--primary);
+      min-height: 44px;
+      cursor: pointer;
+      background: transparent;
+    }
+
+    /* Tables (Nocturne style: no vertical rules, mono headers, tabular right-aligned numbers) */
+    .table-wrap {
+      overflow-x: auto;
+      border: var(--hairline);
+      border-radius: var(--rounded);
+      background: var(--background);
+    }
+    table.obs-table {
+      width: 100%;
+      border-collapse: collapse;
+      font-size: 0.92rem;
+    }
+    .obs-table th {
+      font-family: var(--font-label);
+      font-size: var(--label-size);
+      letter-spacing: var(--label-tracking);
+      text-transform: uppercase;
+      color: var(--tertiary);
+      text-align: left;
+      padding: var(--space-sm) var(--space-md);
+      border-bottom: var(--hairline-strong);
+      font-weight: 500;
+      white-space: nowrap;
+    }
+    .obs-table th.num, .obs-table td.num {
+      text-align: right;
+      font-family: var(--font-label);
+      font-variant-numeric: tabular-nums;
+    }
+    .obs-table td {
+      padding: var(--space-sm) var(--space-md);
+      border-bottom: var(--hairline);
+      color: var(--on-surface);
+    }
+    .obs-table tbody tr:last-child td {
+      border-bottom: none;
+    }
+    .obs-table tbody tr:hover {
+      background: var(--surface-container-low);
+    }
+    .obs-table tr.is-highlighted {
+      background: var(--brass-tint);
+    }
+
+    /* Mortgage pool interactive cards */
+    .mortgage-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(min(185px, 100%), 1fr));
+      gap: var(--space-sm);
+    }
+    .loan-card {
+      background: var(--background);
+      border: var(--hairline);
+      border-radius: var(--rounded);
+      padding: var(--space-sm) var(--space-md);
+      display: grid;
+      gap: var(--space-xs);
+    }
+    .loan-header {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      font-family: var(--font-label);
+      font-size: var(--label-size);
+    }
+    .loan-pool-btns {
+      display: grid;
+      grid-template-columns: repeat(4, minmax(0, 1fr));
+      gap: var(--space-xs);
+    }
+    .pool-mini-btn {
+      min-height: 44px;
+      border-radius: var(--rounded);
+      border: var(--hairline);
+      background: var(--surface-container);
+      color: var(--on-surface-variant);
+      font-family: var(--font-label);
+      font-size: var(--label-size);
+      cursor: pointer;
+      padding: 0 var(--space-xs);
+      transition: background-color var(--dur-micro) var(--ease-out), color var(--dur-micro) var(--ease-out), border-color var(--dur-micro) var(--ease-out);
+    }
+    .pool-mini-btn:hover {
+      background: var(--surface-container-high);
+      color: var(--on-surface);
+    }
+    .pool-mini-btn.selected-p1 {
+      background: var(--brass-tint);
+      border-color: var(--primary);
+      color: var(--primary);
+    }
+    .pool-mini-btn.selected-p2 {
+      background: var(--sky-tint);
+      border-color: var(--tertiary);
+      color: var(--tertiary);
+    }
+    .pool-mini-btn.selected-p3 {
+      background: var(--mint-tint);
+      border-color: var(--positive);
+      color: var(--positive);
+    }
+    .pool-mini-btn.selected-u {
+      background: var(--surface-container-high);
+      border-color: var(--outline);
+      color: var(--on-surface);
+    }
+
+    .pool-summary-grid {
+      display: grid;
+      grid-template-columns: repeat(3, minmax(0, 1fr));
+      gap: var(--space-sm);
+    }
+    .pool-meter {
+      background: var(--background);
+      border: var(--hairline);
+      border-radius: var(--rounded);
+      padding: var(--space-sm) var(--space-md);
+      display: grid;
+      gap: var(--space-xs);
+    }
+    .meter-track {
+      height: 8px;
+      background: var(--surface-container-high);
+      border-radius: var(--rounded);
+      position: relative;
+      overflow: hidden;
+    }
+    .meter-fill {
+      height: 100%;
+      border-radius: var(--rounded);
+      transition: width var(--dur-short) var(--ease-out);
+    }
+    .meter-fill.p1 { background: var(--data-1); }
+    .meter-fill.p2 { background: var(--data-2); }
+    .meter-fill.p3 { background: var(--data-3); }
+    .meter-fill.invalid { background: var(--error); }
+
+    /* Collapsible details for deep methodology */
+    details.obs-details {
+      background: var(--surface-container-low);
+      border: var(--hairline);
+      border-radius: var(--rounded);
+      padding: var(--space-sm) var(--space-md);
+    }
+    details.obs-details summary {
+      font-family: var(--font-label);
+      font-size: var(--label-size);
+      letter-spacing: var(--label-tracking);
+      text-transform: uppercase;
+      color: var(--tertiary);
+      cursor: pointer;
+      min-height: 44px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+    }
+    details.obs-details[open] summary {
+      margin-bottom: var(--space-sm);
+      border-bottom: var(--hairline);
+    }
+
+    /* Callout quote / insight */
+    .callout-panel {
+      border-left: 2px solid var(--primary);
+      background: var(--surface-container-low);
+      padding: var(--space-md) var(--space-lg);
+      border-radius: 0 var(--rounded) var(--rounded) 0;
+    }
+    .callout-panel p {
+      margin: 0;
+      color: var(--on-surface);
+    }
+
+    /* Reveal animation */
+    .reveal-item {
+      opacity: 0;
+      transform: translateY(6px);
+      transition: opacity var(--dur-long) var(--ease-out), transform var(--dur-long) var(--ease-out);
+    }
+    .reveal-item.is-visible {
+      opacity: 1;
+      transform: translateY(0);
+    }
+
+    /* Container queries for adaptive cards */
+    .card-wrapper { container-type: inline-size; }
+    @container (max-width: 480px) {
+      .pool-summary-grid {
+        grid-template-columns: 1fr;
+      }
+    }
+
+    /* Responsive breakpoints */
+    @media (max-width: 900px) {
+      .split-grid, .split-grid-even {
+        grid-template-columns: 1fr;
+      }
+    }
+    @media (max-width: 640px) {
+      .hero-header {
+        padding: var(--space-xl) var(--space-md) var(--space-lg);
+      }
+      .page-grid {
+        padding: var(--space-lg) var(--space-md) var(--space-2xl);
+        gap: var(--space-xl);
+      }
+      .pool-summary-grid {
+        grid-template-columns: 1fr;
+      }
+    }
+
+    @media (prefers-reduced-motion: reduce) {
+      *, *::before, *::after {
+        animation-duration: 0.01ms !important;
+        transition-duration: 0.01ms !important;
+        scroll-behavior: auto !important;
+      }
+      .reveal-item {
+        opacity: 1;
+        transform: none;
+      }
+    }
+
+    /* Footer */
+    .sources-footer {
+      border-top: var(--hairline);
+      padding-top: var(--space-xl);
+      color: var(--on-surface-variant);
+      font-size: 0.9rem;
+      display: grid;
+      gap: var(--space-sm);
+    }
+  </style>
+</head>
+<body>
+
+  <header class="hero-header">
+    <div class="hero-inner">
+      <div class="coord-label">arXiv:2612.14493v1 · Infleqtion Sqale 80-Qubit NAQP · PyQrack Digital Twin</div>
+      <h1 class="title">Co-Designing <em>Logical</em> Quantum Circuits</h1>
+      <p class="deck-brass">30 logical qubits encoded in 80 neutral atoms — from degree-3 hypergraph sampling to mortgage securitization</p>
+      <p class="lede">
+        Near-term neutral-atom processors face a compound bottleneck: physical two-qubit gates incur trap-drop losses, mid-circuit atom transport adds motional heating, and postselection across ten code blocks discards nearly all raw shots. By tailoring <strong>instantaneous quantum polynomial-time (IQP)</strong> circuits directly to the <strong>[[8, 3, 2]]</strong> color code and Sqale’s individually addressed <strong>in-place CZ gates</strong>, Cole et al. extracted clear quantum signals across 30 logical qubits—while the <strong>squale80</strong> PyQrack digital twin reproduced and extended the experiments inside a <strong>512 KB</strong> sliding window.
+      </p>
+
+      <nav class="section-index" aria-label="Section jump links">
+        <button type="button" class="index-chip" onclick="scrollToSection('sec-arch')"><span class="chip-num">01</span> Code &amp; Double-CZ</button>
+        <button type="button" class="index-chip" onclick="scrollToSection('sec-hgs')"><span class="chip-num">02</span> 30LQ Hypergraph &amp; Yield</button>
+        <button type="button" class="index-chip" onclick="scrollToSection('sec-qubo')"><span class="chip-num">03</span> Mortgage Pooling QUBO</button>
+        <button type="button" class="index-chip" onclick="scrollToSection('sec-twin')"><span class="chip-num">04</span> 512 KB Digital Twin</button>
+      </nav>
+
+      <div class="kpi-grid">
+        <div class="panel panel-compact">
+          <p class="kpi-label">Encoded Register</p>
+          <p class="kpi-value">30 / 80</p>
+          <p class="kpi-note">10 × [[8, 3, 2]] blocks · 3/8 rate</p>
+        </div>
+        <div class="panel panel-compact">
+          <p class="kpi-label">HGS NL-XEB Fidelity</p>
+          <p class="kpi-value brass">20.5%</p>
+          <p class="kpi-note">2,262× ideal support share · CI [5.8, 44.2]%</p>
+        </div>
+        <div class="panel panel-compact">
+          <p class="kpi-label">Mortgage Pool Payoff</p>
+          <p class="kpi-value mint">89.7%</p>
+          <p class="kpi-note">98.73 / 110.02 LP opt · 0 MCR moves</p>
+        </div>
+        <div class="panel panel-compact">
+          <p class="kpi-label">Twin Memory Window</p>
+          <p class="kpi-value sky">512 KB</p>
+          <p class="kpi-note">16q sliding window · scales to 800q</p>
+        </div>
+      </div>
+    </div>
+  </header>
+
+  <main class="page-grid">
+
+    <!-- SECTION 1 -->
+    <section id="sec-arch" class="story-section reveal-item">
+      <div class="section-head">
+        <span class="coord-label">01 · Hardware-Aware Encoding &amp; Compilation</span>
+        <h2 class="section-title">Pairing [[8, 3, 2]] phase gates with in-place CZs cuts interblock entanglement <em>fourfold</em></h2>
+      </div>
+
+      <div class="prose-block">
+        <p>
+          An IQP circuit prepares <span class="mono-inline">|+⟩<sup>⊗ℓ</sup></span>, applies commuting diagonal <em>Z</em>-basis gates <span class="mono-inline">D<sub>θ</sub></span>, and reads out in the <em>X</em> basis. Because all terms in <span class="mono-inline">D<sub>θ</sub></span> commute, their time order disappears. Better still, the <strong>[[8, 3, 2]]</strong> code—whose eight physical <span class="mono-inline"><sup>133</sup>Cs</span> atoms sit on the vertices <span class="mono-inline">j = 4x + 2y + z</span> of a 3D cube—implements logical <span class="mono-inline">Z</span>, <span class="mono-inline">CZ</span>, and non-Clifford <span class="mono-inline">CCZ</span> gates inside each block using <strong>only single-qubit physical rotations</strong> (<span class="mono-inline">R<sub>Z</sub></span>, <span class="mono-inline">S</span>, <span class="mono-inline">T</span>).
+        </p>
+        <p>
+          To entangle across the ten code blocks without paying a full transversal-CNOT tax, the team discovered a <strong>double-CZ primitive</strong>: four physical <span class="mono-inline">CZ</span> gates between blocks <em>A</em> and <em>B</em> realize a symmetric pair of logical <span class="mono-inline">CZ<sub>A<sub>i</sub>B<sub>j</sub></sub> CZ<sub>A<sub>j</sub>B<sub>i</sub></sub></span> gates. Across the hypergraph state (HGS) seam, combining two primitives cancels sites <span class="mono-inline">j ∈ {0, 4}</span>, leaving just <strong>4 physical CZs per seam</strong> instead of 16 for naive compilation—and reducing mid-circuit array reconfiguration (MCR) to a single 3-move transition from <span class="mono-inline">2×4</span> prep rectangles to <span class="mono-inline">1×8</span> chains.
+        </p>
+      </div>
+
+      <div class="split-grid">
+        <!-- Left: Interactive Array Reconfiguration & Execution Sequence -->
+        <div class="panel">
+          <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:var(--space-sm); margin-bottom:var(--space-md);">
+            <span class="coord-label">Sqale Array Pipeline · 10 Blocks (80 Atoms)</span>
+            <span id="stage-badge" class="badge badge-brass">Stage 1 of 3 · 2×4 In-Place Prep</span>
+          </div>
+
+          <div class="stage-list" style="margin-bottom:var(--space-md);">
+            <button type="button" class="stage-card is-active" id="stage-btn-0" onclick="selectPipelineStage(0)">
+              <div style="display:flex; justify-content:space-between; align-items:center; gap:var(--space-sm);">
+                <strong style="color:var(--on-surface);">1. Logical |+++⟩<sub>L</sub> Preparation (2×4 Lattice)</strong>
+                <span class="badge">100 physical CZs</span>
+              </div>
+              <p style="margin:var(--space-xs) 0 0; font-size:0.9rem; color:var(--on-surface-variant);">
+                Ten physical CZs per block in 3 nearest-neighbor layers. 80-atom survival: 23.5(7)%; target |+++⟩<sub>L</sub> fidelity: 91.8(9)% (with 4.0(5)% undetectable |−++⟩<sub>L</sub> mode).
+              </p>
+            </button>
+
+            <button type="button" class="stage-card" id="stage-btn-1" onclick="selectPipelineStage(1)">
+              <div style="display:flex; justify-content:space-between; align-items:center; gap:var(--space-sm);">
+                <strong style="color:var(--on-surface);">2. Single MCR Moment (2×4 → 1×8 Rows)</strong>
+                <span class="badge badge-brass">3 AOD Moves · ~12 ms</span>
+              </div>
+              <p style="margin:var(--space-xs) 0 0; font-size:0.9rem; color:var(--on-surface-variant);">
+                20 atoms moved simultaneously via crossed AODs with XY8 decoupling. Median retention: 98.8% (37.4% all-80 survival in isolation). Omitted entirely in the Mortgage QUBO!
+              </p>
+            </button>
+
+            <button type="button" class="stage-card" id="stage-btn-2" onclick="selectPipelineStage(2)">
+              <div style="display:flex; justify-content:space-between; align-items:center; gap:var(--space-sm);">
+                <strong style="color:var(--on-surface);">3. Interblock Double-CZ &amp; X-Basis Readout</strong>
+                <span class="badge badge-mint">36 Seam CZs · 4 CCZ̄</span>
+              </div>
+              <p style="margin:var(--space-xs) 0 0; font-size:0.9rem; color:var(--on-surface-variant);">
+                Nine nearest-neighbor seams execute 4 physical CZs each on sites j ∈ {1, 2, 5, 6}, plus 4 intrablock CCZ̄ gates via single-qubit T/T†, ending in X-basis parity verification (S<sub>X</sub> = X<sub>0</sub>…X<sub>7</sub>).
+              </p>
+            </button>
+          </div>
+
+          <div class="observation-well">
+            <div class="chart-box" style="min-height:230px;">
+              <svg id="array-stage-svg" viewBox="0 0 640 245" role="img" aria-label="Neutral atom array configuration diagram"></svg>
+            </div>
+            <p id="stage-caption" style="margin:var(--space-sm) 0 0; font-size:0.85rem; color:var(--on-surface-variant);"></p>
+          </div>
+        </div>
+
+        <!-- Right: Interactive [[8, 3, 2]] Cube & Double-CZ Gate Inspector -->
+        <div class="panel">
+          <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:var(--space-sm); margin-bottom:var(--space-md);">
+            <span class="coord-label">[[8, 3, 2]] Cube &amp; Gate Compiler</span>
+            <span id="gate-overhead-badge" class="badge badge-mint">0 physical 2q gates</span>
+          </div>
+
+          <div class="btn-row" style="margin-bottom:var(--space-md);">
+            <button type="button" class="btn is-active" id="gate-btn-ccz" onclick="selectCubeGate('ccz')">CCZ̄<sub>012</sub></button>
+            <button type="button" class="btn" id="gate-btn-cz01" onclick="selectCubeGate('cz01')">CZ̄<sub>01</sub></button>
+            <button type="button" class="btn" id="gate-btn-cz02" onclick="selectCubeGate('cz02')">CZ̄<sub>02</sub></button>
+            <button type="button" class="btn" id="gate-btn-cz12" onclick="selectCubeGate('cz12')">CZ̄<sub>12</sub></button>
+            <button type="button" class="btn" id="gate-btn-dcz" onclick="selectCubeGate('dcz')">Double-CZ {0..3}</button>
+            <button type="button" class="btn" id="gate-btn-seam" onclick="selectCubeGate('seam')">HGS Seam {1,2,5,6}</button>
+          </div>
+
+          <div class="observation-well">
+            <div class="chart-box" style="min-height:240px;">
+              <svg id="cube-gate-svg" viewBox="0 0 440 245" role="img" aria-label="[[8,3,2]] code cube physical gate mapping"></svg>
+            </div>
+          </div>
+
+          <div style="margin-top:var(--space-md); display:grid; gap:var(--space-xs);">
+            <div style="font-family:var(--font-label); font-size:0.88rem; color:var(--primary);" id="gate-formula"></div>
+            <p style="margin:0; font-size:0.9rem; color:var(--on-surface-variant);" id="gate-desc"></p>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- SECTION 2 -->
+    <section id="sec-hgs" class="story-section reveal-item">
+      <div class="section-head">
+        <span class="coord-label">02 · Experiment I — 30-Logical-Qubit Hypergraph State</span>
+        <h2 class="section-title">Single-erasure recovery multiplies supported hits <em>12×</em> while trading NL-XEB fidelity</h2>
+      </div>
+
+      <div class="prose-block">
+        <p>
+          The fixed HGS circuit entangles all 30 logical qubits across a 1D chain of ten blocks, ideally concentrating output uniformly on <span class="mono-inline">|S| = 2<sup>18</sup></span> of the <span class="mono-inline">2<sup>30</sup></span> possible bitstrings (a random guess succeeds just 1 in 4,096 times). Across <strong>88,218 raw shots</strong> on Sqale, requiring all 80 atoms to survive and pass all ten <span class="mono-inline">X<sup>⊗8</sup></span> parity checks leaves <strong>39 accepted shots</strong>—but 8 land inside <span class="mono-inline">S</span>, delivering a <strong>20.5% NL-XEB fidelity</strong> (95% anytime-valid CI [5.8%, 44.2%]) and increasing the ideal-support hit share by <strong>2,262×</strong>.
+        </p>
+        <p>
+          Because requiring all 80 atoms to remain intact compounds atom loss across ten blocks, the authors also test <strong>single-erasure recovery</strong>: whenever a block loses one atom at known site <span class="mono-inline">r</span>, the even-parity stabilizer determines its missing bit (<span class="mono-inline">y<sub>r</sub> = ⊕<sub>j≠r</sub> y<sub>j</sub></span>). Yield jumps to <strong>1,408 accepted shots</strong> and <strong>96 supported hits (12×)</strong>, while consuming the stabilizer’s parity check drops NL-XEB to <strong>6.8%</strong> [4.6%, 9.6%]. Reinterpreting pairs of blocks in the <strong>[[16, 6, 4]] Tesseract code</strong> pushes this yield–fidelity tradeoff even further (33× more target states under mixed recovery).
+        </p>
+      </div>
+
+      <div class="panel">
+        <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:var(--space-sm); margin-bottom:var(--space-md);">
+          <span class="coord-label">Interactive Error-Recovery Policy Explorer</span>
+          <div class="btn-row">
+            <button type="button" class="btn is-active" id="mode-btn-hgs" onclick="setRecoveryMode('hgs')">HGS 30LQ Tradeoff (r = 0..10)</button>
+            <button type="button" class="btn" id="mode-btn-tess" onclick="setRecoveryMode('tess')">[[16, 6, 4]] Tesseract Re-Analysis</button>
+          </div>
+        </div>
+
+        <!-- HGS Mode -->
+        <div id="panel-hgs-mode">
+          <div class="split-grid">
+            <div class="observation-well">
+              <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:var(--space-sm); margin-bottom:var(--space-xs);">
+                <span style="font-size:0.85rem; color:var(--on-surface-variant);">Permitted Single-Erasure Recoveries <span style="color:var(--primary);">r</span> (0 = Strict · 10 = Full Recovered)</span>
+                <span id="hgs-policy-tag" class="badge badge-brass">r = 0 · Strict Postselection</span>
+              </div>
+              <div class="chart-box" style="min-height:270px;">
+                <svg id="hgs-tradeoff-svg" viewBox="0 0 600 270" role="img" aria-label="HGS NL-XEB fidelity versus accepted shots and supported hits"></svg>
+              </div>
+              <p style="margin:var(--space-xs) 0 0; font-size:0.78rem; color:var(--on-surface-variant);">
+                Endpoints r = 0 and r = 10 show exact Sqale measurements (N<sub>raw</sub> = 88,218); intermediate steps r = 1..9 show calibrated block-wise interpolation along the Fig. 4a curve.
+              </p>
+            </div>
+
+            <div style="display:grid; gap:var(--space-md);">
+              <div class="control-group">
+                <label class="control-label" for="slider-recovery-r">
+                  <span>Max Blocks Using Erasure Recovery (r)</span>
+                  <span id="recovery-r-readout" style="color:var(--primary);">r = 0</span>
+                </label>
+                <input type="range" id="slider-recovery-r" min="0" max="10" step="1" value="0" oninput="updateRecoveryR(this.value)">
+              </div>
+
+              <div class="kpi-grid" style="grid-template-columns:repeat(2, minmax(0, 1fr));">
+                <div class="observation-well">
+                  <div class="kpi-label">Accepted Shots (N)</div>
+                  <div class="kpi-value" id="hgs-stat-n" style="font-size:1.9rem;">39</div>
+                  <div class="kpi-note" id="hgs-stat-yield">0.044% of raw</div>
+                </div>
+                <div class="observation-well">
+                  <div class="kpi-label">Supported Hits (K)</div>
+                  <div class="kpi-value sky" id="hgs-stat-k" style="font-size:1.9rem;">8</div>
+                  <div class="kpi-note" id="hgs-stat-k-note">0.091 × 10⁻³ rate</div>
+                </div>
+                <div class="observation-well">
+                  <div class="kpi-label">Full-30LQ NL-XEB</div>
+                  <div class="kpi-value brass" id="hgs-stat-xeb" style="font-size:1.9rem;">20.5%</div>
+                  <div class="kpi-note" id="hgs-stat-ci">95% CI [5.8, 44.2]%</div>
+                </div>
+                <div class="observation-well">
+                  <div class="kpi-label">6LQ Marginal Avg</div>
+                  <div class="kpi-value mint" id="hgs-stat-6lq" style="font-size:1.9rem;">69.3%</div>
+                  <div class="kpi-note" id="hgs-stat-6lq-note">Block (3,4): 73.7%</div>
+                </div>
+              </div>
+
+              <div class="callout-panel">
+                <p id="hgs-policy-insight" style="font-size:0.9rem;">
+                  Strict postselection checks all 80 atoms and all 10 stabilizers: 8 of 39 survivors land in S (random baseline: 0.024%). State-prep errors alone cap the noiseless-body ceiling at P<sub>ref</sub> ≃ 52.3%.
+                </p>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <!-- Tesseract Mode -->
+        <div id="panel-tess-mode" style="display:none;">
+          <div class="split-grid">
+            <div class="observation-well">
+              <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:var(--space-sm); margin-bottom:var(--space-sm);">
+                <span style="font-size:0.85rem; color:var(--on-surface-variant);">5 × [[16, 6, 4]] Tesseract Blocks · N<sub>raw</sub> = 5,223 Prep Shots (2w<sub>Z</sub> + w<sub>L</sub> ≤ 3)</span>
+              </div>
+              <div class="chart-box" style="min-height:255px;">
+                <svg id="tess-svg" viewBox="0 0 600 255" role="img" aria-label="Tesseract [[16,6,4]] recovery policy comparison"></svg>
+              </div>
+            </div>
+
+            <div style="display:grid; gap:var(--space-md);">
+              <div class="btn-row">
+                <button type="button" class="btn is-active" id="tess-btn-0" onclick="selectTessPolicy(0)">Strict (L0Z0)</button>
+                <button type="button" class="btn" id="tess-btn-1" onclick="selectTessPolicy(1)">Loss-only (L3Z0)</button>
+                <button type="button" class="btn" id="tess-btn-2" onclick="selectTessPolicy(2)">Stabilizer (L0Z1)</button>
+                <button type="button" class="btn" id="tess-btn-3" onclick="selectTessPolicy(3)">Mixed (L3Z0+L1Z1)</button>
+              </div>
+
+              <div class="table-wrap">
+                <table class="obs-table">
+                  <thead>
+                    <tr>
+                      <th>Policy</th>
+                      <th class="num">Accepted N<sub>acc</sub></th>
+                      <th class="num">On-Target K<sub>X</sub></th>
+                      <th class="num">Agreement Q<sub>X</sub></th>
+                      <th class="num">Per-Qubit Q<sub>X</sub><sup>1/15</sup></th>
+                    </tr>
+                  </thead>
+                  <tbody id="tess-table-body"></tbody>
+                </table>
+              </div>
+
+              <div class="callout-panel">
+                <p id="tess-insight" style="font-size:0.9rem;">
+                  Pairing two [[8, 3, 2]] blocks into |+0+0+0⟩<sub>L</sub> exposes 5 independent X checks, boosting distance from d = 2 to d = 4. Mixed recovery lifts target-matching shots 33× (57 → 1,863).
+                </p>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <details class="obs-details">
+        <summary><span>Diagnostics: Why 10-block joint stabilizer acceptance beats independent predictions (1.80×)</span><span>Expand</span></summary>
+        <div class="prose-block" style="max-width:none; font-size:0.93rem;">
+          <p>
+            On all-80-surviving shots, single-block parity pass drops from <strong>78.8(4)%</strong> after state preparation to <strong>57.8(1)%</strong> after the full HGS circuit (reflecting ~10.3% effective physical readout-error rate, where ~72% of accepted records remain error-free). Yet the 10-block joint pass rate is <strong>1.17%</strong>—nearly double the <strong>0.65%</strong> expected if block failures were independent (resolved at 95% confidence). Pairwise Pearson correlations confirm elevated failure correlation <span class="mono-inline">⟨ρ⟩</span> between nearest-neighbor blocks along the coupling chain.
+          </p>
+        </div>
+      </details>
+    </section>
+
+    <!-- SECTION 3 -->
+    <section id="sec-qubo" class="story-section reveal-item">
+      <div class="section-head">
+        <span class="coord-label">03 · Experiment II — Financial Optimization via IQP Sampling</span>
+        <h2 class="section-title">Offline-trained IQP sampling recovers <em>89.7%</em> of optimal mortgage-pool payoff with zero atom motion</h2>
+      </div>
+
+      <div class="prose-block">
+        <p>
+          In agency mortgage securitization, an issuer partitions heterogeneous loans into specified pools to capture execution premiums while satisfying minimum-fill (<span class="mono-inline">F<sub>j</sub></span>), capacity (<span class="mono-inline">C<sub>j</sub></span>), and cross-pool balance tolerance (<span class="mono-inline">Δ = 146</span>) constraints. Formulating a 9-mortgage, 3-pool instance without slack bits yields a <strong>30-variable QUBO</strong> (<span class="mono-inline">27 x<sub>ij</sub> + 3 y<sub>j</sub></span>) matched directly to ten code blocks.
+        </p>
+        <p>
+          Because <span class="mono-inline">H<sub>QUBO</sub></span> contains only 1- and 2-body Pauli-<em>Z</em> terms, expectation values <span class="mono-inline">⟨ψ<sub>θ</sub>|H<sub>QUBO</sub>|ψ<sub>θ</sub>⟩</span> for degree-3 IQP circuits reduce analytically to Clifford stabilizer evaluations (Appendix E). The team trained the discrete gate ansatz for <strong>5,000 iterations offline</strong> with <span class="mono-inline">nevergrad</span>, then pushed transversal CNOTs left into <span class="mono-inline">|+⟩<sup>⊗3</sup></span> and terminal targeted CNOTs right into classical XOR post-processing (<span class="mono-inline">b<sub>1</sub>' = b<sub>1</sub>⊕b<sub>5</sub></span>, <span class="mono-inline">b<sub>5</sub>' = b<sub>5</sub>⊕b<sub>3</sub></span>, <span class="mono-inline">b<sub>26</sub>' = b<sub>26</sub>⊕b<sub>28</sub></span>). On Sqale, this compiled circuit ran with <strong>zero mid-circuit reconfiguration</strong> and zero post-prep 2-qubit gates, achieving <strong>64.3% NL-XEB</strong> [29.7, 104.2]% and sampling a feasible pooling assignment worth <strong>98.73</strong> (<strong>89.7%</strong> of the exact 110.02 LP optimum; QUBO energy <strong>−106.85</strong>).
+        </p>
+      </div>
+
+      <!-- Interactive Mortgage-Pool Workbench -->
+      <div class="panel card-wrapper">
+        <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:var(--space-sm); margin-bottom:var(--space-md);">
+          <span class="coord-label">Interactive 9-Mortgage Pooling Workbench (Appendix F &amp; Table II)</span>
+          <div class="btn-row">
+            <button type="button" class="btn btn-primary" id="preset-btn-hw" onclick="loadMortgagePreset('hardware')">Hardware Best (98.73)</button>
+            <button type="button" class="btn" id="preset-btn-opt" onclick="loadMortgagePreset('optimum')">LP Optimum (110.02)</button>
+            <button type="button" class="btn" id="preset-btn-clear" onclick="loadMortgagePreset('clear')">All Unassigned</button>
+          </div>
+        </div>
+
+        <!-- Live Pool Summary & QUBO Telemetry -->
+        <div class="kpi-grid" style="margin-bottom:var(--space-md);">
+          <div class="observation-well">
+            <div class="kpi-label">Total Payoff / LP Opt</div>
+            <div class="kpi-value mint" id="qubo-payoff" style="font-size:1.85rem;">98.73</div>
+            <div class="kpi-note" id="qubo-payoff-pct">89.7% of 110.02 optimum</div>
+          </div>
+          <div class="observation-well">
+            <div class="kpi-label">QUBO Energy E</div>
+            <div class="kpi-value brass" id="qubo-energy" style="font-size:1.85rem;">-106.85</div>
+            <div class="kpi-note" id="qubo-energy-parts">H<sub>obj</sub> -98.73 · λ<sub>p</sub>H<sub>pool</sub> -5.16 · λ<sub>c</sub>H<sub>cross</sub> -2.96</div>
+          </div>
+          <div class="observation-well">
+            <div class="kpi-label">Constraint Status</div>
+            <div class="kpi-value" id="qubo-feasible" style="font-size:1.55rem; color:var(--positive);">FEASIBLE</div>
+            <div class="kpi-note" id="qubo-cross-note">Max |W<sub>j</sub> − W<sub>k</sub>| = 37 ≤ Δ (146)</div>
+          </div>
+        </div>
+
+        <div class="pool-summary-grid" style="margin-bottom:var(--space-md);" id="pool-meters-container"></div>
+
+        <!-- 9 Mortgages Grid -->
+        <div class="mortgage-grid" id="mortgage-grid-container" style="margin-bottom:var(--space-lg);"></div>
+
+        <!-- Energy Distribution Comparison (Fig 7) -->
+        <div class="split-grid">
+          <div class="observation-well">
+            <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:var(--space-sm); margin-bottom:var(--space-xs);">
+              <span style="font-size:0.85rem; color:var(--on-surface-variant);">QUBO Energy Distribution Across Sampling Policies (N<sub>raw</sub> = 9,105)</span>
+              <span class="badge">Feasible share: 10.9% theory · 12.4% strict · 2.8% recovered</span>
+            </div>
+            <div class="chart-box" style="min-height:220px;">
+              <svg id="qubo-dist-svg" viewBox="0 0 600 220" role="img" aria-label="Mortgage pooling QUBO energy and feasible yield comparison"></svg>
+            </div>
+          </div>
+
+          <div style="display:grid; gap:var(--space-sm);">
+            <div class="table-wrap">
+              <table class="obs-table">
+                <thead>
+                  <tr>
+                    <th>Cohort (N<sub>raw</sub> = 9,105)</th>
+                    <th class="num">Accepted</th>
+                    <th class="num">Feasible</th>
+                    <th class="num">Feasible Share</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  <tr>
+                    <td>Ideal Trained Circuit</td>
+                    <td class="num">90 / 2<sup>15</sup></td>
+                    <td class="num">90 strings</td>
+                    <td class="num" style="color:var(--tertiary);">10.9% mass</td>
+                  </tr>
+                  <tr class="is-highlighted">
+                    <td>Strict Postselection</td>
+                    <td class="num">105 (1.15%)</td>
+                    <td class="num">13 shots</td>
+                    <td class="num" style="color:var(--primary);">12.4% (64.3% XEB)</td>
+                  </tr>
+                  <tr>
+                    <td>Single-Erasure Recovery</td>
+                    <td class="num">786 (8.63%)</td>
+                    <td class="num">22 shots (+69%)</td>
+                    <td class="num" style="color:var(--positive);">2.8%</td>
+                  </tr>
+                </tbody>
+              </table>
+            </div>
+            <div class="callout-panel">
+              <p style="font-size:0.88rem;">
+                Because loss recovery retains all strictly accepted shots, adding single-erasure recovery increases feasible optimization candidates by <strong>69%</strong> (13 → 22) with zero risk of losing the best sampled solution.
+              </p>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- SECTION 4 -->
+    <section id="sec-twin" class="story-section reveal-item">
+      <div class="section-head">
+        <span class="coord-label">04 · PyQrack Digital Twin &amp; Phase 7 Extensions</span>
+        <h2 class="section-title">A <em>512 KB</em> sliding-window twin beats the 2<sup>80</sup> wall and scales linearly to 800 qubits</h2>
+      </div>
+
+      <div class="prose-block">
+        <p>
+          Simulating 80 physical qubits naively requires storing <span class="mono-inline">2<sup>80</sup></span> amplitudes—impossible on any supercomputer—once non-Clifford <span class="mono-inline">T/T<sup>†</sup></span> gates and continuous Gaussian MCR dephasing (<span class="mono-inline">σ = 0.340 / 0.271 rad</span>) push PyQrack out of stabilizer mode. Because interblock entanglement acts only between adjacent blocks along a 1D chain, the <strong>squale80</strong> digital twin allocates a reusable <strong>16-qubit sliding-window register</strong> (<span class="mono-inline">512 KB</span> fp32): each block evolves in an 8-qubit partition (256 amplitudes), fuses to 16 qubits only across the 4 CZs of a seam, measures and resets Slot A, and slides onward—while the separable Mortgage QUBO runs in independent 8-qubit blocks (2 KB each).
+        </p>
+        <p>
+          On 12 vCPUs + NVIDIA A100, this 512 KB working set fits entirely inside CPU L2/L3 cache, achieving <strong>114.8 shots/s</strong> sustained over 100,000 HGS shots (nearly <strong>30× faster</strong> than pure OpenCL GPU at 3.8 shots/s). Beyond reproducing Sqale’s benchmarks from a single frozen noise model (<span class="mono-inline">SqaleNoiseParams</span>), the twin unlocks four Phase 7 research experiments impossible to isolate on hardware alone.
+        </p>
+      </div>
+
+      <!-- Interactive Phase 7 Explorer -->
+      <div class="panel">
+        <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:var(--space-sm); margin-bottom:var(--space-md);">
+          <span class="coord-label">Phase 7 Digital Twin Laboratory (10,000–100,000 Shot Campaigns)</span>
+          <div class="btn-row">
+            <button type="button" class="btn is-active" id="p7-btn-deconvolve" onclick="selectPhase7('deconvolve')">1. Correlation Deconvolution</button>
+            <button type="button" class="btn" id="p7-btn-ftprep" onclick="selectPhase7('ftprep')">2. FT Flagged State Prep</button>
+            <button type="button" class="btn" id="p7-btn-delayed" onclick="selectPhase7('delayed')">3. Delayed-Erasure Decoding</button>
+            <button type="button" class="btn" id="p7-btn-scale" onclick="selectPhase7('scale')">4. 800-Qubit Linear Scaling</button>
+          </div>
+        </div>
+
+        <div class="split-grid">
+          <div class="observation-well">
+            <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:var(--space-sm); margin-bottom:var(--space-xs);">
+              <span id="p7-chart-title" style="font-size:0.88rem; color:var(--primary);"></span>
+              <span id="p7-chart-badge" class="badge badge-brass"></span>
+            </div>
+            <div class="chart-box" style="min-height:260px;">
+              <svg id="p7-svg" viewBox="0 0 600 260" role="img" aria-label="Phase 7 digital twin ablation and scaling visualization"></svg>
+            </div>
+          </div>
+
+          <div style="display:grid; gap:var(--space-md);">
+            <div class="callout-panel">
+              <p id="p7-summary" style="font-size:0.93rem;"></p>
+            </div>
+            <div class="table-wrap">
+              <table class="obs-table">
+                <thead id="p7-table-head"></thead>
+                <tbody id="p7-table-body"></tbody>
+              </table>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <!-- Phase 6 Full Validation Scorecard -->
+      <div class="panel">
+        <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:var(--space-sm); margin-bottom:var(--space-md);">
+          <span class="coord-label">Phase 6 Unified Noise Model Validation (100k HGS · 10k Prep · 10k QUBO)</span>
+          <span class="badge badge-sky">Single Frozen SqaleNoiseParams · Zero Per-Circuit Tuning</span>
+        </div>
+        <div class="table-wrap">
+          <table class="obs-table">
+            <thead>
+              <tr>
+                <th>Experiment / Benchmark Metric</th>
+                <th class="num">PyQrack Digital Twin</th>
+                <th class="num">Sqale Experimental Target</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td>State-Prep 80-Atom Survival</td>
+                <td class="num">23.2%</td>
+                <td class="num">23.5(7)%</td>
+              </tr>
+              <tr>
+                <td>State-Prep |+++⟩<sub>L</sub> / |−++⟩<sub>L</sub></td>
+                <td class="num">91.2% / 4.6%</td>
+                <td class="num">91.8(9)% / 4.0(5)%</td>
+              </tr>
+              <tr>
+                <td>State-Prep 1-Block / 10-Block Parity Pass</td>
+                <td class="num">79.0% / 9.1% (indep 9.5%)</td>
+                <td class="num">78.8(4)% / 11.1(18)% (indep 10.33%)</td>
+              </tr>
+              <tr>
+                <td>HGS Strict (r = 0) Yield / NL-XEB</td>
+                <td class="num">0.042% / 9.5% [1.1, 30.0]</td>
+                <td class="num" style="color:var(--primary);">0.04% / 20.5% [5.8, 44.2]</td>
+              </tr>
+              <tr>
+                <td>HGS Recovered (r = 10) Hit Gain / NL-XEB</td>
+                <td class="num">26.8× / 6.6% [4.5, 9.2]</td>
+                <td class="num" style="color:var(--primary);">12× / 6.8% [4.6, 9.6]</td>
+              </tr>
+              <tr>
+                <td>HGS 6LQ Marginals (Strict / Recovered)</td>
+                <td class="num">72.7% / 58.0%</td>
+                <td class="num">69.3(5)% / 53.7(4)%</td>
+              </tr>
+              <tr>
+                <td>HGS 10-Block Joint Pass vs. Independent</td>
+                <td class="num">0.90% vs. 0.81%</td>
+                <td class="num">1.17% vs. 0.65% (1.80×)</td>
+              </tr>
+              <tr>
+                <td>Mortgage QUBO Strict Yield / NL-XEB</td>
+                <td class="num">1.74% / 59.2%</td>
+                <td class="num" style="color:var(--positive);">1.15% / 64.3% [29.7, 104.2]</td>
+              </tr>
+              <tr>
+                <td>Mortgage QUBO Feasible Gain / Best Payoff</td>
+                <td class="num">+318% / 92.4%</td>
+                <td class="num" style="color:var(--positive);">+69% / 89.7%</td>
+              </tr>
+              <tr>
+                <td>Tesseract [[16, 6, 4]] K<sub>X</sub> Gain / Q<sub>X</sub> (S → M)</td>
+                <td class="num">38.1× / 100.0% → 70.9%</td>
+                <td class="num">33× / 100% → 74.4%</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+
+    <footer class="sources-footer">
+      <div class="coord-label">Sources &amp; Technical Attribution</div>
+      <p style="margin:0;">
+        Primary hardware results and algorithmic formulations: Daniel C. Cole et al., <em>“Logical IQP circuits with in-place entangling gates on a neutral atom quantum processor”</em>, arXiv:2612.14493v1 (Infleqtion &amp; Global Technology Applied Research, JPMorganChase, December 10, 2026).
+      </p>
+      <p style="margin:0;">
+        Digital twin architecture, unified noise parameters, and Phase 7 extensions: <em>Squale-80 PyQrack Digital Twin</em> (<span class="mono-inline">twobombs/thereminq-examples</span>, <span class="mono-inline">devices/released/squale80</span>, commit <span class="mono-inline">fdebc5e</span>, executed on 12 vCPUs + NVIDIA A100-SXM4-80GB).
+      </p>
+    </footer>
+
+  </main>
+
+  <script>
+    /* =========================================================================
+       DATA & CONSTANTS (Grounded strictly in sources)
+       ========================================================================= */
+    const PIPELINE_STAGES = [
+      {
+        badge: `Stage 1 of 3 · 2×4 In-Place Prep`,
+        caption: `Each of the 10 [[8, 3, 2]] blocks sits in a 2×4 SLM optical tweezer rectangle. Three nearest-neighbor CZ layers (10 CZs/block = 100 total) prepare |+++⟩_L in-place.`
+      },
+      {
+        badge: `Stage 2 of 3 · Single MCR (3 AOD Moves)`,
+        caption: `Crossed AOD mobile tweezers translate 20 atoms simultaneously in 3 collective moves (~12 ms total, XY8 dynamical decoupling) to rearrange every 2×4 block into a 1×8 row. Mortgage QUBO skips this stage completely.`
+      },
+      {
+        badge: `Stage 3 of 3 · Double-CZ & Readout`,
+        caption: `Adjacent 1×8 blocks align across 9 seams. Four in-place physical CZs per seam (j ∈ {1, 2, 5, 6}, 36 total) realize double-CZ interblock gates, followed by 4 intrablock CCZ̄ (T/T†) and X-basis parity readout.`
+      }
+    ];
+
+    const CUBE_GATES = {
+      ccz: {
+        overhead: `0 physical 2q gates (8 single-qubit T/T†)`,
+        formula: `CCZ̄₀₁₂ = T₀ T₁† T₂† T₃ T₄† T₅ T₆ T₇†`,
+        desc: `Bipartition of the 3D cube by vertex parity x + y + z. Alternating T (even parity: 0, 3, 5, 6) and T† (odd parity: 1, 2, 4, 7) cancels linear/quadratic phases and leaves (−1)^(abc) on |abc⟩_L.`,
+        mode: `single`,
+        ops: { 0: `T`, 1: `T†`, 2: `T†`, 3: `T`, 4: `T†`, 5: `T`, 6: `T`, 7: `T†` }
+      },
+      cz01: {
+        overhead: `0 physical 2q gates (4 single-qubit S/S†)`,
+        formula: `CZ̄₀₁ = S₀† S₂ S₄ S₆†`,
+        desc: `Signed S rotations restricted to the y-even face (z = 0: vertices 0, 2, 4, 6) map X̄₀ → X̄₀Z̄₁ and X̄₁ → Z̄₀X̄₁ without any two-qubit interaction.`,
+        mode: `single`,
+        ops: { 0: `S†`, 2: `S`, 4: `S`, 6: `S†` }
+      },
+      cz02: {
+        overhead: `0 physical 2q gates (4 single-qubit S/S†)`,
+        formula: `CZ̄₀₂ = S₀† S₁ S₄ S₅†`,
+        desc: `Signed S rotations on face y = 0 (vertices 0, 1, 4, 5) implement logical CZ between logical qubits 0 and 2 completely in-place.`,
+        mode: `single`,
+        ops: { 0: `S†`, 1: `S`, 4: `S`, 5: `S†` }
+      },
+      cz12: {
+        overhead: `0 physical 2q gates (4 single-qubit S/S†)`,
+        formula: `CZ̄₁₂ = S₀† S₁ S₂ S₃†`,
+        desc: `Signed S rotations on face x = 0 (vertices 0, 1, 2, 3) implement logical CZ between logical qubits 1 and 2 via single-qubit R_Z updates.`,
+        mode: `single`,
+        ops: { 0: `S†`, 1: `S`, 2: `S`, 3: `S†` }
+      },
+      dcz: {
+        overhead: `4 physical CZs (4× fewer than naive 16)`,
+        formula: `∏_{j=0..3} CZ_{A_j, B_j} = CZ̄_{A1,B2} CZ̄_{A2,B1}`,
+        desc: `Transversal interblock primitive: pairing vertices j ∈ {0, 1, 2, 3} across blocks A and B with 4 physical CZs preserves the codespace and replaces 8 transversal-CX gates (or 16 naive gates).`,
+        mode: `double`,
+        pairs: [0, 1, 2, 3]
+      },
+      seam: {
+        overhead: `4 physical CZs per HGS seam (36 total)`,
+        formula: `∏_{j∈{1,2,5,6}} CZ_{A_j, B_j} = CZ̄_{A0,B1} CZ̄_{A1,B0} CZ̄_{A0,B2} CZ̄_{A2,B0}`,
+        desc: `Product of the {0,2,4,6} and {0,1,4,5} double-CZ primitives: physical CZs on j = 0 and j = 4 cancel out (CZ² = I), leaving just 4 physical CZs on j ∈ {1, 2, 5, 6} per seam.`,
+        mode: `double`,
+        pairs: [1, 2, 5, 6]
+      }
+    };
+
+    /* Exact measured Sqale endpoints (r=0, r=10) + monotonic binomial block-recovery model calibrated to (39,8,20.5%) -> (1408,96,6.8%) */
+    const HGS_POLICIES = [
+      { r: 0,  n: 39,   k: 8,  xeb: 20.5, ciLo: 5.8, ciHi: 44.2, m6: 69.3, exact: true },
+      { r: 1,  n: 122,  k: 17, xeb: 13.9, ciLo: 7.4, ciHi: 22.8, m6: 67.2, exact: false },
+      { r: 2,  n: 268,  k: 29, xeb: 10.8, ciLo: 6.9, ciHi: 15.9, m6: 65.1, exact: false },
+      { r: 3,  n: 458,  k: 43, xeb: 9.4,  ciLo: 6.5, ciHi: 13.1, m6: 63.2, exact: false },
+      { r: 4,  n: 672,  k: 56, xeb: 8.3,  ciLo: 5.9, ciHi: 11.4, m6: 61.3, exact: false },
+      { r: 5,  n: 886,  k: 68, xeb: 7.7,  ciLo: 5.5, ciHi: 10.4, m6: 59.5, exact: false },
+      { r: 6,  n: 1074, k: 78, xeb: 7.3,  ciLo: 5.1, ciHi: 10.0, m6: 57.9, exact: false },
+      { r: 7,  n: 1224, k: 86, xeb: 7.0,  ciLo: 4.8, ciHi: 9.8,  m6: 56.4, exact: false },
+      { r: 8,  n: 1330, k: 91, xeb: 6.9,  ciLo: 4.7, ciHi: 9.7,  m6: 55.1, exact: false },
+      { r: 9,  n: 1388, k: 94, xeb: 6.8,  ciLo: 4.6, ciHi: 9.6,  m6: 54.2, exact: false },
+      { r: 10, n: 1408, k: 96, xeb: 6.8,  ciLo: 4.6, ciHi: 9.6,  m6: 53.7, exact: true }
+    ];
+
+    const TESS_POLICIES = [
+      { id: `Strict (L0Z0)`,       nAcc: 57,   kx: 57,   qx: 100.00, q15: 100.0, desc: `Intact 16-atom blocks with trivial 5-bit X syndrome. Every accepted shot matches all 15 measured target |+++⟩ conditions (100% accuracy).` },
+      { id: `Loss-only (L3Z0)`,    nAcc: 158,  kx: 155,  qx: 98.10,  q15: 99.9,  desc: `Recovers up to 3 atom erasures per Tesseract block without Pauli-Z correction, increasing yield 2.8× while preserving 98.10% agreement.` },
+      { id: `Stabilizer (L0Z1)`,   nAcc: 629,  kx: 556,  qx: 88.39,  q15: 99.2,  desc: `Requires intact blocks and corrects up to 1 unlocated physical Z/Y error via the 5×16 parity-check matrix H_X (distance d = 4).` },
+      { id: `Mixed (L3Z0+L1Z1)`,   nAcc: 2505, kx: 1863, qx: 74.37,  q15: 98.0,  desc: `Permits up to 3 erasures or 1 erasure + 1 Z correction (2w_Z + w_L ≤ 3). Delivers 33× more target-state shots (1,863 vs 57) from the same 5,223 raw shots.` }
+    ];
+
+    /* Appendix F Mortgage Pooling Data */
+    const MORTGAGES = [
+      { id: 1, balance: 215, basePayoff: 10.99 },
+      { id: 2, balance: 147, basePayoff: 11.12 },
+      { id: 3, balance: 177, basePayoff: 8.24 },
+      { id: 4, balance: 137, basePayoff: 13.74 },
+      { id: 5, balance: 115, basePayoff: 18.57 },
+      { id: 6, balance: 122, basePayoff: 17.42 },
+      { id: 7, balance: 90,  basePayoff: 8.63 },
+      { id: 8, balance: 148, basePayoff: 9.49 },
+      { id: 9, balance: 102, basePayoff: 10.02 }
+    ];
+    const POOLS = [
+      { j: 1, name: `Pool 1`, minFill: 237, capacity: 430, cls: `p1` },
+      { j: 2, name: `Pool 2`, minFill: 235, capacity: 428, cls: `p2` },
+      { j: 3, name: `Pool 3`, minFill: 226, capacity: 410, cls: `p3` }
+    ];
+    const DELTA_MAX = 146;
+    const LP_OPTIMUM_PAYOFF = 110.02;
+
+    /* Assignments: 0 = unassigned, 1..3 = Pool j */
+    const PRESET_HARDWARE = [0, 3, 3, 2, 1, 2, 1, 1, 2]; // Table II: P1:{5,7,8}, P2:{4,6,9}, P3:{2,3}, U:{1}
+    const PRESET_OPTIMUM  = [3, 2, 1, 1, 1, 2, 3, 2, 3]; // Exact LP optimum: P1:{3,4,5}=429, P2:{2,6,8}=417, P3:{1,7,9}=407 -> 110.02
+    let currentAssignments = PRESET_HARDWARE.slice();
+
+    /* Phase 7 Datasets */
+    const PHASE7_DATA = {
+      deconvolve: {
+        title: `Correlation Deconvolution: 10-Block Joint vs. Independent Pass Ratio`,
+        badge: `10,000 HGS Shots × 4 Configs`,
+        summary: `Only combining both interblock seam propagation and post-MCR thermal shot fluctuations (both_calibrated) reproduces Sqale's observed 1.80× joint-to-independent stabilizer pass ratio (1.74× in twin: 1.39% vs 0.80%).`,
+        headers: [`Noise Configuration`, `Joint Pass`, `Indep. Pred.`, `Ratio`, `⟨ρ(d=1)⟩`],
+        rows: [
+          [`neither (baseline)`, `1.27%`, `1.33%`, `0.95×`, `~0.0%`],
+          [`seam_only (interblock CZ)`, `—`, `—`, `0.97×`, `+2.8% [+0.2, +5.1]`],
+          [`thermal_only (shot σ=0.55)`, `—`, `—`, `1.02×`, `+4.0% [+1.4, +6.8]`],
+          [`both_calibrated (Twin)`, `1.39%`, `0.80%`, `1.74×`, `matches 1.80× Sqale`]
+        ],
+        bars: [
+          { label: `neither`, val: 0.95, color: `var(--data-context)` },
+          { label: `seam_only`, val: 0.97, color: `var(--data-2)` },
+          { label: `thermal_only`, val: 1.02, color: `var(--data-3)` },
+          { label: `both_calibrated`, val: 1.74, color: `var(--data-1)` },
+          { label: `Sqale Hardware`, val: 1.80, color: `var(--data-4)` }
+        ],
+        yLabel: `Joint / Indep Pass Ratio`,
+        maxVal: 2.0
+      },
+      ftprep: {
+        title: `Flagged X̄₀ Ancilla State Prep (5k Prep + 10k HGS Shots)`,
+        badge: `13.0× Fault Suppression`,
+        summary: `Adding a single flagged X̄₀ ancilla qubit catches the weight-1 fault mode of Fig. 2, suppressing |−++⟩_L errors 13.0× (4.62% → 0.36%) and lifting recovered 30LQ HGS NL-XEB from 8.1% to 10.1%.`,
+        headers: [`Metric`, `Non-FT Prep`, `FT Flagged Prep`, `Delta`],
+        rows: [
+          [`|−++⟩_L Error Mode`, `4.62%`, `0.36%`, `13.0× lower`],
+          [`Target |+++⟩_L Fidelity`, `91.3%`, `96.1%`, `+4.8 pp`],
+          [`1-Block Parity Pass`, `78.9%`, `82.3%`, `+3.4 pp`],
+          [`6LQ Marginal (Strict / Rec)`, `72.3% / 58.0%`, `76.0% / 61.5%`, `+3.7 / +3.5 pp`],
+          [`Full 30LQ Rec. NL-XEB`, `8.1% (13/160)`, `10.1% (18/178)`, `+2.0 pp`]
+        ],
+        bars: [
+          { label: `|+++⟩_L (Non-FT)`, val: 91.3, color: `var(--data-context)` },
+          { label: `|+++⟩_L (FT Flag)`, val: 96.1, color: `var(--data-3)` },
+          { label: `6LQ Strict (Non-FT)`, val: 72.3, color: `var(--data-context)` },
+          { label: `6LQ Strict (FT Flag)`, val: 76.0, color: `var(--data-2)` },
+          { label: `|−++⟩_L Err ×10 (FT)`, val: 3.6, color: `var(--data-1)` }
+        ],
+        yLabel: `Rate / NL-XEB (%)`,
+        maxVal: 100
+      },
+      delayed: {
+        title: `Delayed-Erasure Decoding: Loss Timing Impact (10k HGS Shots)`,
+        badge: `20.6% MCR-Only NL-XEB`,
+        summary: `Atoms lost early during state prep leave unblocked Rydberg partner kicks that corrupt surviving qubits (5.0% NL-XEB). Filtering out early prep losses lifts NL-XEB from 7.8% (naive) to 17.9%—and 20.6% for MCR-only losses.`,
+        headers: [`Erasure Cohort`, `Accepted N`, `Supported K`, `NL-XEB`],
+        rows: [
+          [`Early Prep Erasures Only`, `139`, `7`, `5.0%`],
+          [`Naive Recovery (All Erasures)`, `178`, `14`, `7.8%`],
+          [`Late MCR / Interblock Erasures`, `33`, `4`, `12.1%`],
+          [`Filter Out Early Prep Losses`, `39`, `7`, `17.9%`],
+          [`MCR-Only Erasure Cohort`, `34`, `7`, `20.6%`]
+        ],
+        bars: [
+          { label: `Early Prep`, val: 5.0, color: `var(--data-4)` },
+          { label: `Naive All`, val: 7.8, color: `var(--data-context)` },
+          { label: `Late MCR/CZ`, val: 12.1, color: `var(--data-2)` },
+          { label: `No Early Prep`, val: 17.9, color: `var(--data-3)` },
+          { label: `MCR-Only`, val: 20.6, color: `var(--data-1)` }
+        ],
+        yLabel: `NL-XEB Fidelity (%)`,
+        maxVal: 25
+      },
+      scale: {
+        title: `Linear Scaling Beyond Hardware: B = 10 to 100 Blocks at 512 KB`,
+        badge: `Up to 800 Physical / 300 Logical Qubits`,
+        summary: `Because the 16-qubit sliding window measures and recycles each block along the 1D chain, memory stays constant at 512 KB fp32 and runtime scales linearly (~6.5–7.1 ms/shot/block) up to 800 physical qubits.`,
+        headers: [`Blocks B`, `Phys / Logical`, `Support log₂|S|`, `Memory`, `Local ms/shot/blk`],
+        rows: [
+          [`10`, `80 / 30`, `18`, `512 KB`, `6.53 ms`],
+          [`20`, `160 / 60`, `38`, `512 KB`, `6.94 ms`],
+          [`40`, `320 / 120`, `78`, `512 KB`, `6.83 ms`],
+          [`60`, `480 / 180`, `118`, `512 KB`, `7.13 ms`],
+          [`100`, `800 / 300`, `198`, `512 KB`, `7.12 ms`]
+        ],
+        bars: [
+          { label: `10 blk (80q)`, val: 6.53, color: `var(--data-2)` },
+          { label: `20 blk (160q)`, val: 6.94, color: `var(--data-2)` },
+          { label: `40 blk (320q)`, val: 6.83, color: `var(--data-2)` },
+          { label: `60 blk (480q)`, val: 7.13, color: `var(--data-2)` },
+          { label: `100 blk (800q)`, val: 7.12, color: `var(--data-1)` }
+        ],
+        yLabel: `ms / shot / block`,
+        maxVal: 10
+      }
+    };
+
+    /* =========================================================================
+       HELPERS (SVG creation, navigation, reveal)
+       ========================================================================= */
+    function svgEl(tag, attrs, textContent) {
+      const el = document.createElementNS(`http://www.w3.org/2000/svg`, tag);
+      if (attrs) {
+        for (const k in attrs) {
+          if (Object.prototype.hasOwnProperty.call(attrs, k)) {
+            el.setAttribute(k, String(attrs[k]));
+          }
+        }
+      }
+      if (textContent !== undefined) {
+        el.textContent = String(textContent);
+      }
+      return el;
+    }
+
+    function scrollToSection(id) {
+      const target = document.getElementById(id);
+      if (target) {
+        target.scrollIntoView({ behavior: `smooth`, block: `start` });
+      }
+    }
+
+    /* =========================================================================
+       SECTION 1: PIPELINE STAGE STEPPER & [[8, 3, 2]] CUBE INSPECTOR
+       ========================================================================= */
+    function selectPipelineStage(idx) {
+      for (let i = 0; i < 3; i++) {
+        const btn = document.getElementById(`stage-btn-${i}`);
+        if (btn) btn.classList.toggle(`is-active`, i === idx);
+      }
+      const badge = document.getElementById(`stage-badge`);
+      const caption = document.getElementById(`stage-caption`);
+      const data = PIPELINE_STAGES[idx];
+      if (!data) return;
+      if (badge) badge.textContent = data.badge;
+      if (caption) caption.textContent = data.caption;
+
+      renderArrayStageSvg(idx);
+    }
+
+    function renderArrayStageSvg(stageIdx) {
+      const svg = document.getElementById(`array-stage-svg`);
+      if (!svg) return;
+      while (svg.firstChild) svg.removeChild(svg.firstChild);
+
+      /* Draw 4 representative blocks out of the 10-block chain */
+      const titleTxt = stageIdx === 0
+        ? `Blocks 1–4 of 10 · 2×4 SLM Rectangles · In-Place Prep CZs`
+        : stageIdx === 1
+        ? `Mid-Circuit Reconfiguration (1 MCR = 3 Collective AOD Moves)`
+        : `Blocks 1–4 Aligned in 1×8 Rows · Interblock Double-CZ Seams (j ∈ {1,2,5,6})`;
+
+      svg.appendChild(svgEl(`text`, {
+        x: 16, y: 22,
+        fill: `var(--tertiary)`,
+        'font-family': `var(--font-label)`,
+        'font-size': 11,
+        'letter-spacing': `0.06em`
+      }, titleTxt));
+
+      if (stageIdx === 0) {
+        /* Four 2x4 blocks */
+        const blockXs = [24, 178, 332, 486];
+        for (let b = 0; b < 4; b++) {
+          const bx = blockXs[b];
+          svg.appendChild(svgEl(`rect`, {
+            x: bx - 10, y: 40, width: 128, height: 150, rx: 4,
+            fill: `var(--surface-container-low)`,
+            stroke: `var(--outline-variant)`, 'stroke-width': 1
+          }));
+          svg.appendChild(svgEl(`text`, {
+            x: bx, y: 58,
+            fill: `var(--on-surface-variant)`,
+            'font-family': `var(--font-label)`,
+            'font-size': 10
+          }, `Block ${b + 1} (2×4)`));
+
+          /* 2 columns x 4 rows: col0=[0,1,2,3], col1=[4,5,6,7] */
+          const pts = [];
+          for (let col = 0; col < 2; col++) {
+            for (let row = 0; row < 4; row++) {
+              pts.push({ x: bx + 28 + col * 52, y: 80 + row * 30, q: col * 4 + row });
+            }
+          }
+          /* Prep CZs: (1,2),(5,6),(1,0),(2,3),(5,4),(6,7),(0,4),(1,5),(2,6),(3,7) */
+          const czEdges = [[1,2],[5,6],[0,1],[2,3],[4,5],[6,7],[0,4],[1,5],[2,6],[3,7]];
+          for (let e = 0; e < czEdges.length; e++) {
+            const p1 = pts[czEdges[e][0]];
+            const p2 = pts[czEdges[e][1]];
+            svg.appendChild(svgEl(`line`, {
+              x1: p1.x, y1: p1.y, x2: p2.x, y2: p2.y,
+              stroke: `var(--data-2)`, 'stroke-width': 1.5, 'stroke-opacity': 0.75
+            }));
+          }
+          for (let p = 0; p < pts.length; p++) {
+            svg.appendChild(svgEl(`circle`, {
+              cx: pts[p].x, cy: pts[p].y, r: 7,
+              fill: `var(--surface-container-high)`,
+              stroke: `var(--data-1)`, 'stroke-width': 1.5
+            }));
+            svg.appendChild(svgEl(`text`, {
+              x: pts[p].x, y: pts[p].y + 3.5,
+              'text-anchor': `middle`,
+              fill: `var(--on-surface)`,
+              'font-family': `var(--font-label)`,
+              'font-size': 9
+            }, String(pts[p].q)));
+          }
+        }
+        svg.appendChild(svgEl(`text`, {
+          x: 24, y: 220,
+          fill: `var(--on-surface-variant)`,
+          'font-family': `var(--font-label)`,
+          'font-size': 11
+        }, `All 10 prep CZs per block run in-place on nearest neighbors; 0 transport required for prep.`));
+      } else if (stageIdx === 1) {
+        /* Show 2x4 ghost -> arrows -> 1x8 */
+        svg.appendChild(svgEl(`rect`, {
+          x: 24, y: 46, width: 124, height: 158, rx: 4,
+          fill: `var(--surface-container-low)`,
+          stroke: `var(--outline)`, 'stroke-dasharray': `3 3`
+        }));
+        svg.appendChild(svgEl(`text`, {
+          x: 34, y: 65, fill: `var(--on-surface-variant)`,
+          'font-family': `var(--font-label)`, 'font-size': 10
+        }, `Initial 2×4`));
+        for (let col = 0; col < 2; col++) {
+          for (let row = 0; row < 4; row++) {
+            const x0 = 56 + col * 52;
+            const y0 = 86 + row * 30;
+            svg.appendChild(svgEl(`circle`, {
+              cx: x0, cy: y0, r: 6,
+              fill: `none`, stroke: `var(--data-context)`, 'stroke-width': 1.5
+            }));
+          }
+        }
+        /* Arrows across interstitial lanes */
+        const moveLabels = [`Move 1: col split`, `Move 2: row stagger`, `Move 3: align 1×8`];
+        for (let m = 0; m < 3; m++) {
+          const ax = 178 + m * 108;
+          svg.appendChild(svgEl(`line`, {
+            x1: ax, y1: 122, x2: ax + 78, y2: 122,
+            stroke: `var(--data-1)`, 'stroke-width': 2
+          }));
+          svg.appendChild(svgEl(`polygon`, {
+            points: `${ax + 78},117 ${ax + 88},122 ${ax + 78},127`,
+            fill: `var(--data-1)`
+          }));
+          svg.appendChild(svgEl(`text`, {
+            x: ax + 42, y: 106, 'text-anchor': `middle`,
+            fill: `var(--primary)`, 'font-family': `var(--font-label)`, 'font-size': 10
+          }, moveLabels[m]));
+        }
+        /* Destination 1x8 column */
+        svg.appendChild(svgEl(`rect`, {
+          x: 510, y: 40, width: 96, height: 176, rx: 4,
+          fill: `var(--surface-container-low)`,
+          stroke: `var(--primary)`, 'stroke-width': 1.2
+        }));
+        svg.appendChild(svgEl(`text`, {
+          x: 558, y: 56, 'text-anchor': `middle`,
+          fill: `var(--primary)`, 'font-family': `var(--font-label)`, 'font-size': 10
+        }, `Target 1×8`));
+        for (let r = 0; r < 8; r++) {
+          const cy = 72 + r * 19;
+          svg.appendChild(svgEl(`circle`, {
+            cx: 558, cy: cy, r: 6.5,
+            fill: `var(--brass-tint)`, stroke: `var(--data-1)`, 'stroke-width': 1.5
+          }));
+          svg.appendChild(svgEl(`text`, {
+            x: 558, y: cy + 3.2, 'text-anchor': `middle`,
+            fill: `var(--on-surface)`, 'font-family': `var(--font-label)`, 'font-size': 8.5
+          }, String(r)));
+        }
+        svg.appendChild(svgEl(`text`, {
+          x: 24, y: 226,
+          fill: `var(--on-surface-variant)`,
+          'font-family': `var(--font-label)`, 'font-size': 11
+        }, `Total MCR time: ~12 ms · 20 atoms/move · Ramsey fidelity: 97.2% moved / 98.2% spectator.`));
+      } else {
+        /* 4 adjacent 1x8 columns with seams j={1,2,5,6} */
+        const colXs = [64, 212, 360, 508];
+        const seamSites = [1, 2, 5, 6];
+        for (let b = 0; b < 4; b++) {
+          const cx = colXs[b];
+          svg.appendChild(svgEl(`rect`, {
+            x: cx - 22, y: 40, width: 44, height: 162, rx: 4,
+            fill: `var(--surface-container-low)`,
+            stroke: `var(--outline-variant)`, 'stroke-width': 1
+          }));
+          svg.appendChild(svgEl(`text`, {
+            x: cx, y: 54, 'text-anchor': `middle`,
+            fill: `var(--on-surface-variant)`, 'font-family': `var(--font-label)`, 'font-size': 10
+          }, `B${b + 1}`));
+          for (let q = 0; q < 8; q++) {
+            const qy = 68 + q * 18;
+            const active = seamSites.indexOf(q) !== -1;
+            if (b < 3 && active) {
+              svg.appendChild(svgEl(`line`, {
+                x1: cx + 7, y1: qy, x2: colXs[b + 1] - 7, y2: qy,
+                stroke: `var(--data-3)`, 'stroke-width': 2
+              }));
+              svg.appendChild(svgEl(`text`, {
+                x: (cx + colXs[b + 1]) / 2, y: qy - 3, 'text-anchor': `middle`,
+                fill: `var(--positive)`, 'font-family': `var(--font-label)`, 'font-size': 8.5
+              }, `CZ`));
+            }
+            svg.appendChild(svgEl(`circle`, {
+              cx: cx, cy: qy, r: 6.5,
+              fill: active ? `var(--mint-tint)` : `var(--surface-container-high)`,
+              stroke: active ? `var(--data-3)` : `var(--outline)`, 'stroke-width': 1.5
+            }));
+            svg.appendChild(svgEl(`text`, {
+              x: cx, y: qy + 3, 'text-anchor': `middle`,
+              fill: `var(--on-surface)`, 'font-family': `var(--font-label)`, 'font-size': 8.5
+            }, String(q)));
+          }
+        }
+        svg.appendChild(svgEl(`text`, {
+          x: 24, y: 224,
+          fill: `var(--on-surface-variant)`,
+          'font-family': `var(--font-label)`, 'font-size': 11
+        }, `Each seam needs only 4 physical CZs (j = 1, 2, 5, 6); sites 0, 3, 4, 7 sit idle across the seam.`));
+      }
+    }
+
+    function selectCubeGate(key) {
+      const keys = [`ccz`, `cz01`, `cz02`, `cz12`, `dcz`, `seam`];
+      for (let i = 0; i < keys.length; i++) {
+        const btn = document.getElementById(`gate-btn-${keys[i]}`);
+        if (btn) btn.classList.toggle(`is-active`, keys[i] === key);
+      }
+      const g = CUBE_GATES[key];
+      if (!g) return;
+      const badge = document.getElementById(`gate-overhead-badge`);
+      const formula = document.getElementById(`gate-formula`);
+      const desc = document.getElementById(`gate-desc`);
+      if (badge) {
+        badge.textContent = g.overhead;
+        badge.className = g.mode === `single` ? `badge badge-mint` : `badge badge-brass`;
+      }
+      if (formula) formula.textContent = g.formula;
+      if (desc) desc.textContent = g.desc;
+
+      renderCubeSvg(g);
+    }
+
+    function getCubeCoords(cx, cy, scale) {
+      /* j = 4x + 2y + z; front face x=0 (0,1,2,3), back face x=1 (4,5,6,7) */
+      const pts = [];
+      for (let j = 0; j < 8; j++) {
+        const x = (j >> 2) & 1;
+        const y = (j >> 1) & 1;
+        const z = j & 1;
+        const px = cx + (z - 0.5) * scale + (x - 0.5) * (scale * 0.45);
+        const py = cy + (y - 0.5) * scale - (x - 0.5) * (scale * 0.35);
+        pts.push({ x: px, y: py, j: j });
+      }
+      return pts;
+    }
+
+    function drawSingleCube(svg, cx, cy, scale, label, highlightMap, pairList) {
+      const pts = getCubeCoords(cx, cy, scale);
+      const edges = [
+        [0,1],[2,3],[0,2],[1,3],
+        [4,5],[6,7],[4,6],[5,7],
+        [0,4],[1,5],[2,6],[3,7]
+      ];
+      for (let e = 0; e < edges.length; e++) {
+        const a = pts[edges[e][0]];
+        const b = pts[edges[e][1]];
+        svg.appendChild(svgEl(`line`, {
+          x1: a.x, y1: a.y, x2: b.x, y2: b.y,
+          stroke: `var(--outline)`, 'stroke-width': 1.2, 'stroke-opacity': 0.7
+        }));
+      }
+      if (label) {
+        svg.appendChild(svgEl(`text`, {
+          x: cx, y: cy + scale * 0.85, 'text-anchor': `middle`,
+          fill: `var(--on-surface-variant)`, 'font-family': `var(--font-label)`, 'font-size': 11
+        }, label));
+      }
+      for (let j = 0; j < 8; j++) {
+        const p = pts[j];
+        const op = highlightMap ? highlightMap[j] : null;
+        const isPaired = pairList ? pairList.indexOf(j) !== -1 : false;
+        let fill = `var(--surface-container-high)`;
+        let stroke = `var(--outline)`;
+        if (op) {
+          const isDagger = op.indexOf(`†`) !== -1;
+          fill = isDagger ? `var(--sky-tint)` : `var(--brass-tint)`;
+          stroke = isDagger ? `var(--data-2)` : `var(--data-1)`;
+        } else if (isPaired) {
+          fill = `var(--mint-tint)`;
+          stroke = `var(--data-3)`;
+        }
+        svg.appendChild(svgEl(`circle`, {
+          cx: p.x, cy: p.y, r: 12,
+          fill: fill, stroke: stroke, 'stroke-width': (op || isPaired) ? 2 : 1.2
+        }));
+        svg.appendChild(svgEl(`text`, {
+          x: p.x, y: p.y + 3.5, 'text-anchor': `middle`,
+          fill: `var(--on-surface)`, 'font-family': `var(--font-label)`, 'font-size': 10
+        }, String(j)));
+        if (op) {
+          svg.appendChild(svgEl(`text`, {
+            x: p.x + 15, y: p.y - 8,
+            fill: op.indexOf(`†`) !== -1 ? `var(--tertiary)` : `var(--primary)`,
+            'font-family': `var(--font-label)`, 'font-size': 10.5, 'font-weight': 600
+          }, op));
+        }
+      }
+      return pts;
+    }
+
+    function renderCubeSvg(g) {
+      const svg = document.getElementById(`cube-gate-svg`);
+      if (!svg) return;
+      while (svg.firstChild) svg.removeChild(svg.firstChild);
+
+      if (g.mode === `single`) {
+        drawSingleCube(svg, 215, 112, 92, `Single [[8, 3, 2]] Block · j = 4x + 2y + z`, g.ops, null);
+      } else {
+        const ptsA = drawSingleCube(svg, 108, 112, 74, `Block A`, null, g.pairs);
+        const ptsB = drawSingleCube(svg, 332, 112, 74, `Block B`, null, g.pairs);
+        for (let i = 0; i < g.pairs.length; i++) {
+          const j = g.pairs[i];
+          const pa = ptsA[j];
+          const pb = ptsB[j];
+          svg.appendChild(svgEl(`path`, {
+            d: `M ${pa.x} ${pa.y} Q ${(pa.x + pb.x) / 2} ${pa.y - 26} ${pb.x} ${pb.y}`,
+            fill: `none`, stroke: `var(--data-3)`, 'stroke-width': 1.8, 'stroke-dasharray': `4 2`
+          }));
+        }
+        svg.appendChild(svgEl(`text`, {
+          x: 220, y: 26, 'text-anchor': `middle`,
+          fill: `var(--positive)`, 'font-family': `var(--font-label)`, 'font-size': 11
+        }, `4 Transversal Physical CZs (1 atom per block)`));
+      }
+    }
+
+    /* =========================================================================
+       SECTION 2: HGS TRADEOFF & TESSERACT RE-ANALYSIS
+       ========================================================================= */
+    let currentRecoveryMode = `hgs`;
+
+    function setRecoveryMode(mode) {
+      currentRecoveryMode = mode;
+      const hgsPanel = document.getElementById(`panel-hgs-mode`);
+      const tessPanel = document.getElementById(`panel-tess-mode`);
+      const btnHgs = document.getElementById(`mode-btn-hgs`);
+      const btnTess = document.getElementById(`mode-btn-tess`);
+      if (hgsPanel) hgsPanel.style.display = mode === `hgs` ? `block` : `none`;
+      if (tessPanel) tessPanel.style.display = mode === `tess` ? `block` : `none`;
+      if (btnHgs) btnHgs.classList.toggle(`is-active`, mode === `hgs`);
+      if (btnTess) btnTess.classList.toggle(`is-active`, mode === `tess`);
+    }
+
+    function updateRecoveryR(val) {
+      const r = Math.max(0, Math.min(10, parseInt(val, 10) || 0));
+      const row = HGS_POLICIES[r];
+      if (!row) return;
+
+      const readout = document.getElementById(`recovery-r-readout`);
+      const tag = document.getElementById(`hgs-policy-tag`);
+      const statN = document.getElementById(`hgs-stat-n`);
+      const statYield = document.getElementById(`hgs-stat-yield`);
+      const statK = document.getElementById(`hgs-stat-k`);
+      const statKNote = document.getElementById(`hgs-stat-k-note`);
+      const statXeb = document.getElementById(`hgs-stat-xeb`);
+      const statCi = document.getElementById(`hgs-stat-ci`);
+      const stat6lq = document.getElementById(`hgs-stat-6lq`);
+      const stat6lqNote = document.getElementById(`hgs-stat-6lq-note`);
+      const insight = document.getElementById(`hgs-policy-insight`);
+
+      if (readout) readout.textContent = `r = ${r}`;
+      if (tag) {
+        tag.textContent = r === 0
+          ? `r = 0 · Strict Postselection (Measured)`
+          : r === 10
+          ? `r = 10 · Full Single-Erasure Recovery (Measured)`
+          : `r = ${r} · Up to ${r} Recovered Blocks (Interpolated)`;
+      }
+      if (statN) statN.textContent = row.n.toLocaleString(`en-US`);
+      if (statYield) statYield.textContent = `${((row.n / 88218) * 100).toFixed(2)}% of 88,218 raw`;
+      if (statK) statK.textContent = String(row.k);
+      if (statKNote) statKNote.textContent = `${((row.k / 88218) * 1000).toFixed(3)} × 10⁻³ raw rate`;
+      if (statXeb) statXeb.textContent = `${row.xeb.toFixed(1)}%`;
+      if (statCi) statCi.textContent = `95% CI [${row.ciLo.toFixed(1)}, ${row.ciHi.toFixed(1)}]%`;
+      if (stat6lq) stat6lq.textContent = `${row.m6.toFixed(1)}%`;
+      if (stat6lqNote) stat6lqNote.textContent = r === 0 ? `Blocks (3,4): 73.7%` : r === 10 ? `Blocks (3,4): 58.9%` : `Pair-avg 6LQ NL-XEB`;
+
+      if (insight) {
+        if (r === 0) {
+          insight.textContent = `Strict postselection checks all 80 atoms and all 10 stabilizers: 8 of 39 survivors land in S (random baseline: 0.024%). State-prep errors alone cap the noiseless-body ceiling at P_ref ≃ 52.3%.`;
+        } else if (r === 10) {
+          insight.textContent = `Full single-erasure recovery increases supported samples 12× (8 → 96) from the exact same 88,218 raw shots, while consuming parity redundancy drops NL-XEB to 6.8% [4.6, 9.6]%.`;
+        } else {
+          insight.textContent = `Allowing up to ${r} blocks to recover a single erasure bridges the Pareto frontier between yield (${row.k} hits) and conditional purity (${row.xeb.toFixed(1)}% NL-XEB).`;
+        }
+      }
+
+      renderHgsTradeoffSvg(r);
+    }
+
+    function renderHgsTradeoffSvg(activeR) {
+      const svg = document.getElementById(`hgs-tradeoff-svg`);
+      if (!svg) return;
+      while (svg.firstChild) svg.removeChild(svg.firstChild);
+
+      const padL = 52, padR = 54, padT = 24, padB = 42;
+      const w = 600 - padL - padR;
+      const h = 270 - padT - padB;
+      const xMax = 1500, yLeftMax = 46, yRightMax = 110;
+
+      const px = function(n) { return padL + (n / xMax) * w; };
+      const pyXeb = function(v) { return padT + h - (v / yLeftMax) * h; };
+      const pyHit = function(v) { return padT + h - (v / yRightMax) * h; };
+
+      /* Gridlines */
+      const gridTicks = [0, 10, 20, 30, 40];
+      for (let i = 0; i < gridTicks.length; i++) {
+        const y = pyXeb(gridTicks[i]);
+        svg.appendChild(svgEl(`line`, {
+          x1: padL, y1: y, x2: padL + w, y2: y,
+          stroke: `var(--outline-variant)`, 'stroke-width': 1, 'stroke-dasharray': `3 3`
+        }));
+        svg.appendChild(svgEl(`text`, {
+          x: padL - 8, y: y + 4, 'text-anchor': `end`,
+          fill: `var(--primary)`, 'font-family': `var(--font-label)`, 'font-size': 10
+        }, `${gridTicks[i]}%`));
+      }
+
+      /* Right axis ticks (Supported hits) */
+      const hitTicks = [0, 25, 50, 75, 100];
+      for (let i = 0; i < hitTicks.length; i++) {
+        const y = pyHit(hitTicks[i]);
+        svg.appendChild(svgEl(`text`, {
+          x: padL + w + 8, y: y + 4, 'text-anchor': `start`,
+          fill: `var(--tertiary)`, 'font-family': `var(--font-label)`, 'font-size': 10
+        }, String(hitTicks[i])));
+      }
+
+      /* X axis ticks */
+      const xTicks = [0, 350, 700, 1050, 1400];
+      for (let i = 0; i < xTicks.length; i++) {
+        const x = px(xTicks[i]);
+        svg.appendChild(svgEl(`text`, {
+          x: x, y: padT + h + 18, 'text-anchor': `middle`,
+          fill: `var(--on-surface-variant)`, 'font-family': `var(--font-label)`, 'font-size': 10
+        }, String(xTicks[i])));
+      }
+
+      /* Axis titles */
+      svg.appendChild(svgEl(`text`, {
+        x: padL, y: 14, fill: `var(--primary)`,
+        'font-family': `var(--font-label)`, 'font-size': 10
+      }, `NL-XEB (%) + 95% CI`));
+      svg.appendChild(svgEl(`text`, {
+        x: padL + w, y: 14, 'text-anchor': `end`, fill: `var(--tertiary)`,
+        'font-family': `var(--font-label)`, 'font-size': 10
+      }, `Support Hits (K)`));
+      svg.appendChild(svgEl(`text`, {
+        x: padL + w / 2, y: 264, 'text-anchor': `middle`,
+        fill: `var(--on-surface-variant)`, 'font-family': `var(--font-label)`, 'font-size': 10
+      }, `Accepted Shots (N)`));
+
+      /* Baseline */
+      svg.appendChild(svgEl(`line`, {
+        x1: padL, y1: padT + h, x2: padL + w, y2: padT + h,
+        stroke: `var(--outline)`, 'stroke-width': 1
+      }));
+
+      /* CI Polygon */
+      let ciPoly = ``;
+      for (let i = 0; i < HGS_POLICIES.length; i++) {
+        const p = HGS_POLICIES[i];
+        ciPoly += `${px(p.n).toFixed(1)},${pyXeb(p.ciHi).toFixed(1)} `;
+      }
+      for (let i = HGS_POLICIES.length - 1; i >= 0; i--) {
+        const p = HGS_POLICIES[i];
+        ciPoly += `${px(p.n).toFixed(1)},${pyXeb(p.ciLo).toFixed(1)} `;
+      }
+      svg.appendChild(svgEl(`polygon`, {
+        points: ciPoly.trim(),
+        fill: `var(--brass-tint)`
+      }));
+
+      /* Support Hits Path (sky dashed) */
+      let hitD = ``;
+      let xebD = ``;
+      for (let i = 0; i < HGS_POLICIES.length; i++) {
+        const p = HGS_POLICIES[i];
+        const cmd = i === 0 ? `M` : `L`;
+        hitD += `${cmd} ${px(p.n).toFixed(1)} ${pyHit(p.k).toFixed(1)} `;
+        xebD += `${cmd} ${px(p.n).toFixed(1)} ${pyXeb(p.xeb).toFixed(1)} `;
+      }
+      svg.appendChild(svgEl(`path`, {
+        d: hitD.trim(), fill: `none`,
+        stroke: `var(--data-2)`, 'stroke-width': 2, 'stroke-dasharray': `5 3`
+      }));
+      svg.appendChild(svgEl(`path`, {
+        d: xebD.trim(), fill: `none`,
+        stroke: `var(--data-1)`, 'stroke-width': 2.5
+      }));
+
+      /* Points & active vertical cursor */
+      const activeP = HGS_POLICIES[activeR];
+      const ax = px(activeP.n);
+      svg.appendChild(svgEl(`line`, {
+        x1: ax, y1: padT, x2: ax, y2: padT + h,
+        stroke: `var(--on-surface)`, 'stroke-width': 1, 'stroke-opacity': 0.35
+      }));
+
+      for (let i = 0; i < HGS_POLICIES.length; i++) {
+        const p = HGS_POLICIES[i];
+        const isSel = i === activeR;
+        svg.appendChild(svgEl(`circle`, {
+          cx: px(p.n), cy: pyXeb(p.xeb), r: isSel ? 5.5 : (p.exact ? 4 : 2.5),
+          fill: isSel ? `var(--on-surface)` : `var(--data-1)`,
+          stroke: `var(--data-1)`, 'stroke-width': 1.5
+        }));
+        svg.appendChild(svgEl(`circle`, {
+          cx: px(p.n), cy: pyHit(p.k), r: isSel ? 5 : 2.5,
+          fill: isSel ? `var(--on-surface)` : `var(--data-2)`,
+          stroke: `var(--data-2)`, 'stroke-width': 1.5
+        }));
+      }
+
+      /* Direct labels */
+      svg.appendChild(svgEl(`text`, {
+        x: px(activeP.n) + (activeR > 6 ? -10 : 10),
+        y: pyXeb(activeP.xeb) - 10,
+        'text-anchor': activeR > 6 ? `end` : `start`,
+        fill: `var(--primary)`, 'font-family': `var(--font-label)`, 'font-size': 11, 'font-weight': 600
+      }, `${activeP.xeb.toFixed(1)}% XEB`));
+
+      svg.appendChild(svgEl(`text`, {
+        x: px(activeP.n) + (activeR > 6 ? -10 : 10),
+        y: pyHit(activeP.k) + 14,
+        'text-anchor': activeR > 6 ? `end` : `start`,
+        fill: `var(--tertiary)`, 'font-family': `var(--font-label)`, 'font-size': 11, 'font-weight': 600
+      }, `${activeP.k} hits`));
+    }
+
+    function selectTessPolicy(idx) {
+      for (let i = 0; i < 4; i++) {
+        const btn = document.getElementById(`tess-btn-${i}`);
+        if (btn) btn.classList.toggle(`is-active`, i === idx);
+      }
+      const p = TESS_POLICIES[idx];
+      const ins = document.getElementById(`tess-insight`);
+      if (ins && p) ins.textContent = p.desc;
+
+      const tbody = document.getElementById(`tess-table-body`);
+      if (tbody) {
+        while (tbody.firstChild) tbody.removeChild(tbody.firstChild);
+        for (let i = 0; i < TESS_POLICIES.length; i++) {
+          const r = TESS_POLICIES[i];
+          const tr = document.createElement(`tr`);
+          if (i === idx) tr.className = `is-highlighted`;
+
+          const td0 = document.createElement(`td`);
+          td0.textContent = r.id;
+          const td1 = document.createElement(`td`);
+          td1.className = `num`;
+          td1.textContent = r.nAcc.toLocaleString(`en-US`);
+          const td2 = document.createElement(`td`);
+          td2.className = `num`;
+          td2.textContent = r.kx.toLocaleString(`en-US`);
+          const td3 = document.createElement(`td`);
+          td3.className = `num`;
+          td3.textContent = `${r.qx.toFixed(2)}%`;
+          const td4 = document.createElement(`td`);
+          td4.className = `num`;
+          td4.textContent = `${r.q15.toFixed(1)}%`;
+
+          tr.appendChild(td0);
+          tr.appendChild(td1);
+          tr.appendChild(td2);
+          tr.appendChild(td3);
+          tr.appendChild(td4);
+          tbody.appendChild(tr);
+        }
+      }
+      renderTessSvg(idx);
+    }
+
+    function renderTessSvg(activeIdx) {
+      const svg = document.getElementById(`tess-svg`);
+      if (!svg) return;
+      while (svg.firstChild) svg.removeChild(svg.firstChild);
+
+      const padL = 52, padR = 30, padT = 26, padB = 42;
+      const w = 600 - padL - padR;
+      const h = 255 - padT - padB;
+      const px = function(accPct) { return padL + (accPct / 52) * w; };
+      const py = function(qx) { return padT + h - ((qx - 70) / 34) * h; };
+
+      const yTicks = [70, 80, 90, 100];
+      for (let i = 0; i < yTicks.length; i++) {
+        const y = py(yTicks[i]);
+        svg.appendChild(svgEl(`line`, {
+          x1: padL, y1: y, x2: padL + w, y2: y,
+          stroke: `var(--outline-variant)`, 'stroke-width': 1, 'stroke-dasharray': `3 3`
+        }));
+        svg.appendChild(svgEl(`text`, {
+          x: padL - 8, y: y + 4, 'text-anchor': `end`,
+          fill: `var(--on-surface-variant)`, 'font-family': `var(--font-label)`, 'font-size': 10
+        }, `${yTicks[i]}%`));
+      }
+
+      const xTicks = [0, 10, 20, 30, 40, 50];
+      for (let i = 0; i < xTicks.length; i++) {
+        const x = px(xTicks[i]);
+        svg.appendChild(svgEl(`text`, {
+          x: x, y: padT + h + 18, 'text-anchor': `middle`,
+          fill: `var(--on-surface-variant)`, 'font-family': `var(--font-label)`, 'font-size': 10
+        }, `${xTicks[i]}%`));
+      }
+
+      svg.appendChild(svgEl(`line`, {
+        x1: padL, y1: padT + h, x2: padL + w, y2: padT + h,
+        stroke: `var(--outline)`, 'stroke-width': 1
+      }));
+      svg.appendChild(svgEl(`text`, {
+        x: padL, y: 14, fill: `var(--tertiary)`,
+        'font-family': `var(--font-label)`, 'font-size': 10
+      }, `X-Target Agreement Q_X (%)`));
+      svg.appendChild(svgEl(`text`, {
+        x: padL + w / 2, y: 249, 'text-anchor': `middle`,
+        fill: `var(--on-surface-variant)`, 'font-family': `var(--font-label)`, 'font-size': 10
+      }, `Acceptance Rate N_acc / 5,223 (%)`));
+
+      let d = ``;
+      for (let i = 0; i < TESS_POLICIES.length; i++) {
+        const r = TESS_POLICIES[i];
+        const acc = (r.nAcc / 5223) * 100;
+        d += `${i === 0 ? `M` : `L`} ${px(acc).toFixed(1)} ${py(r.qx).toFixed(1)} `;
+      }
+      svg.appendChild(svgEl(`path`, {
+        d: d.trim(), fill: `none`, stroke: `var(--data-2)`, 'stroke-width': 2
+      }));
+
+      for (let i = 0; i < TESS_POLICIES.length; i++) {
+        const r = TESS_POLICIES[i];
+        const acc = (r.nAcc / 5223) * 100;
+        const cx = px(acc), cy = py(r.qx);
+        const sel = i === activeIdx;
+        svg.appendChild(svgEl(`circle`, {
+          cx: cx, cy: cy, r: sel ? 7 : 4.5,
+          fill: sel ? `var(--data-1)` : `var(--data-2)`,
+          stroke: `var(--on-surface)`, 'stroke-width': sel ? 2 : 1
+        }));
+        svg.appendChild(svgEl(`text`, {
+          x: cx + (i === 3 ? -10 : 8),
+          y: cy + (i === 0 ? 14 : -10),
+          'text-anchor': i === 3 ? `end` : `start`,
+          fill: sel ? `var(--primary)` : `var(--on-surface)`,
+          'font-family': `var(--font-label)`, 'font-size': 10.5
+        }, `${r.id.split(` `)[0]} (${r.kx} hits)`));
+      }
+    }
+
+    /* =========================================================================
+       SECTION 3: MORTGAGE POOLING QUBO WORKBENCH
+       ========================================================================= */
+    function loadMortgagePreset(preset) {
+      if (preset === `hardware`) {
+        currentAssignments = PRESET_HARDWARE.slice();
+      } else if (preset === `optimum`) {
+        currentAssignments = PRESET_OPTIMUM.slice();
+      } else {
+        currentAssignments = [0, 0, 0, 0, 0, 0, 0, 0, 0];
+      }
+      const hwBtn = document.getElementById(`preset-btn-hw`);
+      const optBtn = document.getElementById(`preset-btn-opt`);
+      const clrBtn = document.getElementById(`preset-btn-clear`);
+      if (hwBtn) hwBtn.classList.toggle(`btn-primary`, preset === `hardware`);
+      if (optBtn) optBtn.classList.toggle(`btn-primary`, preset === `optimum`);
+      if (clrBtn) clrBtn.classList.toggle(`btn-primary`, preset === `clear`);
+
+      renderMortgageWorkbench();
+    }
+
+    function setMortgagePool(loanIdx, poolNum) {
+      if (loanIdx < 0 || loanIdx >= MORTGAGES.length) return;
+      currentAssignments[loanIdx] = poolNum;
+      const hwBtn = document.getElementById(`preset-btn-hw`);
+      const optBtn = document.getElementById(`preset-btn-opt`);
+      const clrBtn = document.getElementById(`preset-btn-clear`);
+      if (hwBtn) hwBtn.classList.remove(`btn-primary`);
+      if (optBtn) optBtn.classList.remove(`btn-primary`);
+      if (clrBtn) clrBtn.classList.remove(`btn-primary`);
+      renderMortgageWorkbench();
+    }
+
+    function evaluateQuboState() {
+      const W = [0, 0, 0, 0];
+      const y = [0, 0, 0, 0];
+      const members = [[], [], [], []];
+      let payoff = 0;
+
+      for (let i = 0; i < MORTGAGES.length; i++) {
+        const p = currentAssignments[i];
+        members[p].push(MORTGAGES[i].id);
+        if (p > 0) {
+          W[p] += MORTGAGES[i].balance;
+          y[p] = 1;
+          payoff += MORTGAGES[i].basePayoff + 0.1 * p;
+        }
+      }
+
+      /* Pool bounds penalty (Eq. 23) with calibrated scalars lam_p=2.0, S_pool=10000 */
+      let hPoolRaw = 0;
+      let poolValid = true;
+      for (let idx = 0; idx < POOLS.length; idx++) {
+        const pl = POOLS[idx];
+        const j = pl.j;
+        const term = (W[j] - pl.capacity * y[j]) * (W[j] - pl.minFill * y[j]);
+        hPoolRaw += term;
+        if (y[j] === 1 && (W[j] < pl.minFill || W[j] > pl.capacity)) {
+          poolValid = false;
+        }
+      }
+      const hPoolTerm = 2.0 * (hPoolRaw / 10000);
+
+      /* Cross-pool penalty (Eq. 24-25) with lam_c=0.48, S_cross=10000, M=1000 */
+      let hCrossRaw = 0;
+      let maxDiff = 0;
+      let crossValid = true;
+      const BigM = 1000;
+      for (let a = 1; a <= 3; a++) {
+        for (let b = a + 1; b <= 3; b++) {
+          const diff = Math.abs(W[a] - W[b]);
+          const dEff = DELTA_MAX + BigM * (2 - y[a] - y[b]);
+          hCrossRaw += (diff * diff - dEff * dEff);
+          if (y[a] === 1 && y[b] === 1) {
+            if (diff > maxDiff) maxDiff = diff;
+            if (diff > DELTA_MAX) crossValid = false;
+          }
+        }
+      }
+      const hCrossTerm = 0.48 * (hCrossRaw / 10000);
+      const hObj = -payoff;
+      const totalE = hObj + hPoolTerm + hCrossTerm;
+      const activePools = y[1] + y[2] + y[3];
+      const feasible = poolValid && crossValid && activePools > 0;
+
+      return {
+        W: W, y: y, members: members, payoff: payoff,
+        hObj: hObj, hPoolTerm: hPoolTerm, hCrossTerm: hCrossTerm,
+        totalE: totalE, maxDiff: maxDiff, poolValid: poolValid,
+        crossValid: crossValid, feasible: feasible, activePools: activePools
+      };
+    }
+
+    function renderMortgageWorkbench() {
+      const res = evaluateQuboState();
+
+      const payoffEl = document.getElementById(`qubo-payoff`);
+      const pctEl = document.getElementById(`qubo-payoff-pct`);
+      const energyEl = document.getElementById(`qubo-energy`);
+      const partsEl = document.getElementById(`qubo-energy-parts`);
+      const feasEl = document.getElementById(`qubo-feasible`);
+      const crossEl = document.getElementById(`qubo-cross-note`);
+
+      if (payoffEl) payoffEl.textContent = res.payoff.toFixed(2);
+      if (pctEl) pctEl.textContent = `${((res.payoff / LP_OPTIMUM_PAYOFF) * 100).toFixed(1)}% of 110.02 LP opt`;
+      if (energyEl) energyEl.textContent = res.totalE.toFixed(2);
+      if (partsEl) partsEl.textContent = `H_obj ${res.hObj.toFixed(2)} · λ_pH_pool ${res.hPoolTerm.toFixed(2)} · λ_cH_cross ${res.hCrossTerm.toFixed(2)}`;
+
+      if (feasEl) {
+        if (res.activePools === 0) {
+          feasEl.textContent = `EMPTY`;
+          feasEl.style.color = `var(--on-surface-variant)`;
+        } else if (res.feasible) {
+          feasEl.textContent = `FEASIBLE`;
+          feasEl.style.color = `var(--positive)`;
+        } else {
+          feasEl.textContent = `VIOLATION`;
+          feasEl.style.color = `var(--error)`;
+        }
+      }
+      if (crossEl) {
+        crossEl.textContent = res.activePools < 2
+          ? `Fewer than 2 active pools`
+          : `Max active |W_j − W_k| = ${res.maxDiff} ${res.crossValid ? `≤` : `>`} Δ (146)`;
+      }
+
+      /* Pool meters */
+      const metersCont = document.getElementById(`pool-meters-container`);
+      if (metersCont) {
+        while (metersCont.firstChild) metersCont.removeChild(metersCont.firstChild);
+        for (let idx = 0; idx < POOLS.length; idx++) {
+          const pl = POOLS[idx];
+          const wVal = res.W[pl.j];
+          const isActive = res.y[pl.j] === 1;
+          const ok = !isActive || (wVal >= pl.minFill && wVal <= pl.capacity);
+          const pct = Math.min(100, (wVal / 450) * 100);
+
+          const card = document.createElement(`div`);
+          card.className = `pool-meter`;
+
+          const top = document.createElement(`div`);
+          top.style.cssText = `display:flex; justify-content:space-between; align-items:center; font-family:var(--font-label); font-size:0.82rem;`;
+          const nm = document.createElement(`span`);
+          nm.textContent = `${pl.name} (${res.members[pl.j].length ? `#${res.members[pl.j].join(`,`)}` : `idle`})`;
+          const st = document.createElement(`span`);
+          st.style.color = !isActive ? `var(--on-surface-variant)` : (ok ? `var(--positive)` : `var(--error)`);
+          st.textContent = `W=${wVal}`;
+          top.appendChild(nm);
+          top.appendChild(st);
+
+          const track = document.createElement(`div`);
+          track.className = `meter-track`;
+          const fill = document.createElement(`div`);
+          fill.className = `meter-fill ${ok ? pl.cls : `invalid`}`;
+          fill.style.width = `${pct.toFixed(1)}%`;
+          track.appendChild(fill);
+
+          const rangeLbl = document.createElement(`div`);
+          rangeLbl.style.cssText = `font-family:var(--font-label); font-size:0.75rem; color:var(--on-surface-variant); display:flex; justify-content:space-between;`;
+          rangeLbl.textContent = `Bounds [${pl.minFill}, ${pl.capacity}] · ${!isActive ? `Inactive` : ok ? `In range` : (wVal < pl.minFill ? `Below min` : `Over cap`)}`;
+
+          card.appendChild(top);
+          card.appendChild(track);
+          card.appendChild(rangeLbl);
+          metersCont.appendChild(card);
+        }
+      }
+
+      /* 9 Mortgage cards */
+      const gridCont = document.getElementById(`mortgage-grid-container`);
+      if (gridCont) {
+        while (gridCont.firstChild) gridCont.removeChild(gridCont.firstChild);
+        for (let i = 0; i < MORTGAGES.length; i++) {
+          const m = MORTGAGES[i];
+          const p = currentAssignments[i];
+
+          const card = document.createElement(`div`);
+          card.className = `loan-card`;
+
+          const hdr = document.createElement(`div`);
+          hdr.className = `loan-header`;
+          const idSpan = document.createElement(`span`);
+          idSpan.style.color = `var(--on-surface)`;
+          idSpan.textContent = `Loan #${m.id}`;
+          const metaSpan = document.createElement(`span`);
+          metaSpan.style.color = `var(--tertiary)`;
+          metaSpan.textContent = `b=${m.balance} · π=${m.basePayoff.toFixed(2)}`;
+          hdr.appendChild(idSpan);
+          hdr.appendChild(metaSpan);
+
+          const btnRow = document.createElement(`div`);
+          btnRow.className = `loan-pool-btns`;
+          const opts = [
+            { val: 1, lbl: `P1`, cls: `selected-p1` },
+            { val: 2, lbl: `P2`, cls: `selected-p2` },
+            { val: 3, lbl: `P3`, cls: `selected-p3` },
+            { val: 0, lbl: `—`,  cls: `selected-u` }
+          ];
+          for (let o = 0; o < opts.length; o++) {
+            const btn = document.createElement(`button`);
+            btn.type = `button`;
+            btn.className = `pool-mini-btn${p === opts[o].val ? ` ${opts[o].cls}` : ``}`;
+            btn.textContent = opts[o].lbl;
+            btn.setAttribute(`aria-label`, `Assign Loan ${m.id} to ${opts[o].val === 0 ? `Unassigned` : `Pool ${opts[o].val}`}`);
+            (function(idx, poolVal) {
+              btn.onclick = function() { setMortgagePool(idx, poolVal); };
+            })(i, opts[o].val);
+            btnRow.appendChild(btn);
+          }
+
+          card.appendChild(hdr);
+          card.appendChild(btnRow);
+          gridCont.appendChild(card);
+        }
+      }
+
+      renderQuboDistSvg(res.totalE, res.feasible);
+    }
+
+    function renderQuboDistSvg(currentE, isFeasible) {
+      const svg = document.getElementById(`qubo-dist-svg`);
+      if (!svg) return;
+      while (svg.firstChild) svg.removeChild(svg.firstChild);
+
+      /* Horizontal energy comparison chart from -120 to +60 (Fig 7 layout rotated horizontally for clarity) */
+      const padL = 135, padR = 30, padT = 24, padB = 38;
+      const w = 600 - padL - padR;
+      const h = 220 - padT - padB;
+      const eMin = -120, eMax = 60;
+      const px = function(e) {
+        const clamped = Math.max(eMin, Math.min(eMax, e));
+        return padL + ((clamped - eMin) / (eMax - eMin)) * w;
+      };
+
+      const ticks = [-110, -80, -50, -20, 10, 40];
+      for (let i = 0; i < ticks.length; i++) {
+        const x = px(ticks[i]);
+        svg.appendChild(svgEl(`line`, {
+          x1: x, y1: padT, x2: x, y2: padT + h,
+          stroke: `var(--outline-variant)`, 'stroke-width': 1, 'stroke-dasharray': `2 3`
+        }));
+        svg.appendChild(svgEl(`text`, {
+          x: x, y: padT + h + 16, 'text-anchor': `middle`,
+          fill: `var(--on-surface-variant)`, 'font-family': `var(--font-label)`, 'font-size': 10
+        }, String(ticks[i])));
+      }
+      svg.appendChild(svgEl(`text`, {
+        x: padL + w / 2, y: 214, 'text-anchor': `middle`,
+        fill: `var(--on-surface-variant)`, 'font-family': `var(--font-label)`, 'font-size': 10
+      }, `Mortgage-Pooling QUBO Energy E (lower is better)`));
+
+      const rows = [
+        { label: `Ideal Circuit`,     allLo: -108, allHi: 38,  feasLo: -110, feasHi: -45, share: `10.9%`, col: `var(--data-2)` },
+        { label: `Strict (13/105)`,   allLo: -107, allHi: 32,  feasLo: -106.85, feasHi: -52, share: `12.4%`, col: `var(--data-1)` },
+        { label: `Loss-Corr (22/786)`,allLo: -107, allHi: 46,  feasLo: -106.85, feasHi: -40, share: `2.8%`,  col: `var(--data-3)` }
+      ];
+
+      for (let r = 0; r < rows.length; r++) {
+        const row = rows[r];
+        const cy = padT + 26 + r * 50;
+        svg.appendChild(svgEl(`text`, {
+          x: padL - 10, y: cy + 4, 'text-anchor': `end`,
+          fill: `var(--on-surface)`, 'font-family': `var(--font-label)`, 'font-size': 10.5
+        }, row.label));
+
+        /* All-outcomes range bar */
+        svg.appendChild(svgEl(`rect`, {
+          x: px(row.allLo), y: cy - 8,
+          width: Math.max(4, px(row.allHi) - px(row.allLo)), height: 16, rx: 2,
+          fill: `var(--surface-container-high)`, stroke: `var(--outline-variant)`
+        }));
+        /* Constraint-satisfying band */
+        svg.appendChild(svgEl(`rect`, {
+          x: px(row.feasLo), y: cy - 8,
+          width: Math.max(4, px(row.feasHi) - px(row.feasLo)), height: 16, rx: 2,
+          fill: row.col, 'fill-opacity': 0.85
+        }));
+        svg.appendChild(svgEl(`text`, {
+          x: px(row.allHi) + 6, y: cy + 4,
+          fill: row.col, 'font-family': `var(--font-label)`, 'font-size': 10
+        }, `${row.share} feasible`));
+      }
+
+      /* Table II marker */
+      const xBest = px(-106.85);
+      svg.appendChild(svgEl(`line`, {
+        x1: xBest, y1: padT, x2: xBest, y2: padT + h,
+        stroke: `var(--primary)`, 'stroke-width': 1.5, 'stroke-dasharray': `3 2`
+      }));
+      svg.appendChild(svgEl(`text`, {
+        x: xBest + 4, y: padT + 10,
+        fill: `var(--primary)`, 'font-family': `var(--font-label)`, 'font-size': 9.5
+      }, `Table II: −106.85`));
+
+      /* User interactive marker */
+      if (Number.isFinite(currentE)) {
+        const xUsr = px(currentE);
+        svg.appendChild(svgEl(`circle`, {
+          cx: xUsr, cy: padT + h - 4, r: 5,
+          fill: isFeasible ? `var(--positive)` : `var(--error)`,
+          stroke: `var(--on-surface)`, 'stroke-width': 1.5
+        }));
+        svg.appendChild(svgEl(`text`, {
+          x: xUsr, y: padT + h - 13, 'text-anchor': `middle`,
+          fill: isFeasible ? `var(--positive)` : `var(--error)`,
+          'font-family': `var(--font-label)`, 'font-size': 9.5
+        }, `Yours: ${currentE.toFixed(1)}`));
+      }
+    }
+
+    /* =========================================================================
+       SECTION 4: PHASE 7 DIGITAL TWIN LABORATORY
+       ========================================================================= */
+    function selectPhase7(key) {
+      const keys = [`deconvolve`, `ftprep`, `delayed`, `scale`];
+      for (let i = 0; i < keys.length; i++) {
+        const btn = document.getElementById(`p7-btn-${keys[i]}`);
+        if (btn) btn.classList.toggle(`is-active`, keys[i] === key);
+      }
+      const d = PHASE7_DATA[key];
+      if (!d) return;
+
+      const title = document.getElementById(`p7-chart-title`);
+      const badge = document.getElementById(`p7-chart-badge`);
+      const summary = document.getElementById(`p7-summary`);
+      const thead = document.getElementById(`p7-table-head`);
+      const tbody = document.getElementById(`p7-table-body`);
+
+      if (title) title.textContent = d.title;
+      if (badge) badge.textContent = d.badge;
+      if (summary) summary.textContent = d.summary;
+
+      if (thead) {
+        while (thead.firstChild) thead.removeChild(thead.firstChild);
+        const tr = document.createElement(`tr`);
+        for (let i = 0; i < d.headers.length; i++) {
+          const th = document.createElement(`th`);
+          if (i > 0) th.className = `num`;
+          th.textContent = d.headers[i];
+          tr.appendChild(th);
+        }
+        thead.appendChild(tr);
+      }
+
+      if (tbody) {
+        while (tbody.firstChild) tbody.removeChild(tbody.firstChild);
+        for (let r = 0; r < d.rows.length; r++) {
+          const tr = document.createElement(`tr`);
+          if (r === d.rows.length - 1) tr.className = `is-highlighted`;
+          for (let c = 0; c < d.rows[r].length; c++) {
+            const td = document.createElement(`td`);
+            if (c > 0) td.className = `num`;
+            td.textContent = d.rows[r][c];
+            tr.appendChild(td);
+          }
+          tbody.appendChild(tr);
+        }
+      }
+
+      renderPhase7Svg(d);
+    }
+
+    function renderPhase7Svg(d) {
+      const svg = document.getElementById(`p7-svg`);
+      if (!svg) return;
+      while (svg.firstChild) svg.removeChild(svg.firstChild);
+
+      const padL = 52, padR = 24, padT = 26, padB = 48;
+      const w = 600 - padL - padR;
+      const h = 260 - padT - padB;
+      const n = d.bars.length;
+      const step = w / n;
+      const barW = Math.min(54, step * 0.56);
+
+      /* Horizontal gridlines */
+      for (let g = 0; g <= 4; g++) {
+        const val = (d.maxVal / 4) * g;
+        const y = padT + h - (val / d.maxVal) * h;
+        svg.appendChild(svgEl(`line`, {
+          x1: padL, y1: y, x2: padL + w, y2: y,
+          stroke: `var(--outline-variant)`, 'stroke-width': 1, 'stroke-dasharray': `3 3`
+        }));
+        svg.appendChild(svgEl(`text`, {
+          x: padL - 8, y: y + 4, 'text-anchor': `end`,
+          fill: `var(--on-surface-variant)`, 'font-family': `var(--font-label)`, 'font-size': 10
+        }, val % 1 === 0 ? String(val) : val.toFixed(1)));
+      }
+
+      svg.appendChild(svgEl(`line`, {
+        x1: padL, y1: padT + h, x2: padL + w, y2: padT + h,
+        stroke: `var(--outline)`, 'stroke-width': 1
+      }));
+      svg.appendChild(svgEl(`text`, {
+        x: padL, y: 14, fill: `var(--tertiary)`,
+        'font-family': `var(--font-label)`, 'font-size': 10
+      }, d.yLabel));
+
+      for (let i = 0; i < n; i++) {
+        const b = d.bars[i];
+        const cx = padL + step * (i + 0.5);
+        const bh = (b.val / d.maxVal) * h;
+        const yTop = padT + h - bh;
+
+        svg.appendChild(svgEl(`rect`, {
+          x: cx - barW / 2, y: yTop, width: barW, height: bh, rx: 2,
+          fill: b.color, 'fill-opacity': 0.9
+        }));
+        svg.appendChild(svgEl(`text`, {
+          x: cx, y: yTop - 6, 'text-anchor': `middle`,
+          fill: `var(--on-surface)`, 'font-family': `var(--font-label)`, 'font-size': 10.5, 'font-weight': 600
+        }, String(b.val)));
+        svg.appendChild(svgEl(`text`, {
+          x: cx, y: padT + h + 18, 'text-anchor': `middle`,
+          fill: `var(--on-surface-variant)`, 'font-family': `var(--font-label)`, 'font-size': 9.5
+        }, b.label));
+      }
+    }
+
+    /* =========================================================================
+       INIT & SCROLL REVEAL
+       ========================================================================= */
+    function initReveals() {
+      const items = document.querySelectorAll(`.reveal-item`);
+      if (!(`IntersectionObserver` in window)) {
+        for (let i = 0; i < items.length; i++) items[i].classList.add(`is-visible`);
+        return;
+      }
+      const obs = new IntersectionObserver(function(entries) {
+        for (let i = 0; i < entries.length; i++) {
+          if (entries[i].isIntersecting) {
+            entries[i].target.classList.add(`is-visible`);
+            obs.unobserve(entries[i].target);
+          }
+        }
+      }, { threshold: 0.08 });
+      for (let i = 0; i < items.length; i++) obs.observe(items[i]);
+    }
+
+    document.addEventListener(`DOMContentLoaded`, function() {
+      selectPipelineStage(0);
+      selectCubeGate(`ccz`);
+      updateRecoveryR(0);
+      selectTessPolicy(0);
+      loadMortgagePreset(`hardware`);
+      selectPhase7(`deconvolve`);
+      initReveals();
+    });
+  </script>
+</body>
+</html>
