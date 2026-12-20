@@ -368,6 +368,8 @@ def test_colab_notebook_valid_json_and_python_syntax():
     for i, cell in enumerate(code_cells):
         src = "".join(cell["source"])
         compile(src, f"squale80_colab_cell_{i}.py", "exec")
+    assert 'WINDOW_SWEEP = "12,16,24"' in "".join(code_cells[1]["source"])
+    assert "fig_window_sweep.png" in "".join(code_cells[4]["source"])
 
 
 # ---------------------------------------------------------------------------
@@ -615,3 +617,57 @@ def test_graph_dynamic_window_and_precision_labels(tmp_path):
     sg.plot_poster(summary, scaling, poster_png)
     assert ext_png.exists() and ext_png.stat().st_size > 1000
     assert poster_png.exists() and poster_png.stat().st_size > 1000
+
+
+def test_plot_window_sweep_renders_12_16_24(tmp_path, monkeypatch):
+    import squale80_graph as sg
+
+    def _entry(w, sv_kb, cpu_r, hyb_r, gpu_r, with_val=True):
+        cands = [
+            {"name": "all_cpu_12w", "gpu_workers": 0, "cpu_workers": 12, "shots_per_s": cpu_r, "init_s": 2.0, "steady_s": 4.0, "error": None},
+            {"name": "hybrid_2g_10c", "gpu_workers": 2, "cpu_workers": 10, "shots_per_s": hyb_r, "init_s": 3.0, "steady_s": 4.5, "error": None},
+            {"name": "all_gpu_12w", "gpu_workers": 12, "cpu_workers": 0, "shots_per_s": gpu_r, "init_s": 5.0, "steady_s": 20.0, "error": None},
+        ]
+        best = max(cands, key=lambda c: c["shots_per_s"])
+        e = {
+            "window_qubits": w,
+            "precision": {"fppow": 5, "window_qubits": w, "window_kb": sv_kb},
+            "bench": {"candidates": cands, "best": best},
+        }
+        if with_val:
+            e["validation"] = {
+                "pair_avg_nlxeb_strict": 0.72,
+                "pair_avg_nlxeb_recovered": 0.58,
+                "single_block_pass": 0.585,
+            }
+        return e
+
+    # Bench + validation
+    sweep_full = {
+        "precision": {"fppow": 5},
+        "windows": [
+            _entry(12, 32.0, 210.0, 180.0, 20.0, True),
+            _entry(16, 512.0, 84.2, 84.0, 16.9, True),
+            _entry(24, 131072.0, 3.2, 2.8, 1.1, True),
+        ],
+    }
+    full_png = tmp_path / "full_sweep.png"
+    sg.plot_window_sweep(sweep_full, full_png)
+    assert full_png.exists() and full_png.stat().st_size > 1000
+
+    # Bench-only via CLI --in-dir (no validation_summary.json present)
+    sweep_only_dir = tmp_path / "sweep_only"
+    sweep_only_dir.mkdir()
+    sweep_bench = {
+        "precision": {"fppow": 5},
+        "windows": [
+            _entry(12, 32.0, 210.0, 180.0, 20.0, False),
+            _entry(16, 512.0, 84.2, 84.0, 16.9, False),
+            _entry(24, 131072.0, 3.2, 2.8, 1.1, False),
+        ],
+    }
+    (sweep_only_dir / "window_sweep.json").write_text(json.dumps(sweep_bench), encoding="utf-8")
+    monkeypatch.setattr(sys, "argv", ["squale80_graph.py", "--in-dir", str(sweep_only_dir)])
+    assert sg.main() == 0
+    out_png = sweep_only_dir / "fig_window_sweep.png"
+    assert out_png.exists() and out_png.stat().st_size > 1000

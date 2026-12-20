@@ -7,6 +7,7 @@ Reads JSON outputs from ``squale80_qrack.py`` (``validation_summary.json``, ``de
   * fig_qubo_energy.png  : Fig. 7 reproduction (Mortgage-Pooling QUBO energy & feasible payoff lobes)
   * fig_tesseract.png    : Fig. 9 reproduction ([[16,6,4]] Tesseract policies & 6LQ reconstruction)
   * fig_extensions.png   : Phase 7 summary (deconvolution, FT-prep, delayed erasure, O(B) scaling)
+  * fig_window_sweep.png : Sliding-window comparison across W = 12, 16, 24q (throughput, memory, physics)
   * squale80_poster.png  : One-page overview poster with validation scorecard table
 """
 
@@ -612,9 +613,173 @@ def plot_poster(
     plt.close(fig)
 
 
+def _sweep_backend_rates(entry: Dict[str, Any]) -> Tuple[float, float, float]:
+    """Extract (all_cpu, best_hybrid, best_gpu) steady shots/s for one window entry."""
+    if any(k in entry for k in ("all_cpu_shots_per_s", "best_hybrid_shots_per_s", "best_gpu_shots_per_s")):
+        return (
+            float(entry.get("all_cpu_shots_per_s") or 0.0),
+            float(entry.get("best_hybrid_shots_per_s") or 0.0),
+            float(entry.get("best_gpu_shots_per_s") or 0.0),
+        )
+    cands = (entry.get("bench") or {}).get("candidates") or []
+    cpu_rates = [float(r["shots_per_s"]) for r in cands if r.get("error") is None and r.get("gpu_workers", 0) == 0]
+    hyb_rates = [
+        float(r["shots_per_s"])
+        for r in cands
+        if r.get("error") is None and r.get("gpu_workers", 0) > 0 and r.get("cpu_workers", 0) > 0
+    ]
+    gpu_rates = [
+        float(r["shots_per_s"])
+        for r in cands
+        if r.get("error") is None and r.get("gpu_workers", 0) > 0 and r.get("cpu_workers", 0) == 0
+    ]
+    return (
+        max(cpu_rates) if cpu_rates else 0.0,
+        max(hyb_rates) if hyb_rates else 0.0,
+        max(gpu_rates) if gpu_rates else 0.0,
+    )
+
+
+def plot_window_sweep(sweep: Dict[str, Any], out_path: Path) -> None:
+    """Plot 3-panel comparison across swept sliding-window widths (e.g., 12, 16, 24q)."""
+    entries = sorted(sweep.get("windows", []), key=lambda r: int(r["window_qubits"]))
+    if not entries:
+        return
+
+    fig, axes = plt.subplots(1, 3, figsize=(15.0, 4.8), dpi=180, facecolor="white")
+    fig.subplots_adjust(wspace=0.32, top=0.80, bottom=0.18)
+
+    ws = [int(e["window_qubits"]) for e in entries]
+    sv_kbs: List[float] = []
+    for e in entries:
+        _, sv_kb, _ = _extract_window_meta(e)
+        sv_kbs.append(sv_kb)
+    x_labels = [f"{w}q\n({_format_sv_size(kb)})" for w, kb in zip(ws, sv_kbs)]
+    x = np.arange(len(entries))
+
+    # (a) Steady throughput by backend
+    ax = axes[0]
+    all_cpu = [_sweep_backend_rates(e)[0] for e in entries]
+    best_hyb = [_sweep_backend_rates(e)[1] for e in entries]
+    best_gpu = [_sweep_backend_rates(e)[2] for e in entries]
+    series = [
+        (lbl, vals, col)
+        for lbl, vals, col in (
+            ("All CPU", all_cpu, TEAL),
+            ("Best Hybrid", best_hyb, BLUE),
+            ("Best GPU", best_gpu, ORANGE),
+        )
+        if any(v > 0.0 for v in vals)
+    ]
+    pos_vals = [v for _, vals, _ in series for v in vals if v > 0.0]
+    use_log = bool(pos_vals and (max(pos_vals) / min(pos_vals) > 15.0))
+    if series:
+        bw = min(0.26, 0.72 / len(series))
+        offsets = np.linspace(-0.5 * (len(series) - 1) * bw, 0.5 * (len(series) - 1) * bw, len(series))
+        for off, (lbl, vals, col) in zip(offsets, series):
+            bars = ax.bar(x + off, vals, width=bw * 0.92, color=col, alpha=0.88, label=lbl)
+            for b, v in zip(bars, vals):
+                if v > 0.0:
+                    yt = v * 1.12 if use_log else v + max(pos_vals) * 0.02
+                    ax.text(b.get_x() + b.get_width() / 2, yt, f"{v:.1f}", ha="center", va="bottom", fontsize=7.0, color=NAVY)
+        if use_log:
+            ax.set_yscale("log")
+            ax.set_ylim(min(pos_vals) * 0.5, max(pos_vals) * 2.1)
+        else:
+            ax.set_ylim(0, max(pos_vals) * 1.25)
+        ax.legend(fontsize=8, loc="upper right")
+    else:
+        ax.text(0.5, 0.5, "No benchmark data", ha="center", va="center", transform=ax.transAxes)
+    ax.set_xticks(x)
+    ax.set_xticklabels(x_labels, fontsize=9)
+    ax.set_ylabel("Steady throughput (shots / s)")
+    ax.set_title("a  Throughput by backend", loc="left", fontweight="bold", fontsize=10.5, color=NAVY)
+    ax.grid(axis="y", alpha=0.25, which="both")
+
+    # (b) Winning throughput & latency vs window size
+    ax = axes[1]
+    best_rates = []
+    for e in entries:
+        b = (e.get("bench") or {}).get("best") or {}
+        rate = float(e.get("best_shots_per_s") or b.get("shots_per_s") or 0.0)
+        if rate <= 0.0:
+            rate = max(_sweep_backend_rates(e))
+        best_rates.append(rate)
+    if any(r > 0.0 for r in best_rates):
+        lat_ms = [1000.0 / r if r > 0.0 else np.nan for r in best_rates]
+        ax.plot(x, best_rates, "-o", color=TEAL, lw=2.2, ms=6.5, label="Steady shots/s")
+        for xi, w, kb, r in zip(x, ws, sv_kbs, best_rates):
+            tag = _format_sv_size(kb) + (" (QPager)" if w > 20 else "")
+            ax.annotate(tag, xy=(xi, r), xytext=(0, 8), textcoords="offset points", ha="center", fontsize=7.5, color=NAVY)
+        ax.set_ylim(0, max(best_rates) * 1.32)
+        ax.set_ylabel("Winning steady shots / s", color=TEAL)
+        ax.tick_params(axis="y", labelcolor=TEAL)
+
+        ax2 = ax.twinx()
+        ax2.plot(x, lat_ms, "--s", color=ORANGE, lw=1.8, ms=5.5, label="ms / shot")
+        valid_lat = [v for v in lat_ms if np.isfinite(v)]
+        if valid_lat:
+            ax2.set_ylim(0, max(valid_lat) * 1.32)
+        ax2.set_ylabel("Latency (ms / shot)", color=ORANGE)
+        ax2.tick_params(axis="y", labelcolor=ORANGE)
+    else:
+        ax.text(0.5, 0.5, "No winning rate data", ha="center", va="center", transform=ax.transAxes)
+    ax.set_xticks(x)
+    ax.set_xticklabels([f"{w}q" for w in ws], fontsize=9.5)
+    ax.set_xlabel("Sliding-window width")
+    ax.set_title("b  Best throughput & latency vs. window", loc="left", fontweight="bold", fontsize=10.5, color=NAVY)
+    ax.grid(True, alpha=0.25)
+
+    # (c) Physics invariance across windows (or init vs steady wall-time fallback)
+    ax = axes[2]
+    val_entries = [e for e in entries if e.get("validation")]
+    if val_entries:
+        vx = np.arange(len(val_entries))
+        v_ws = [int(e["window_qubits"]) for e in val_entries]
+        s_xeb = [float(e["validation"].get("pair_avg_nlxeb_strict", 0.0)) * 100.0 for e in val_entries]
+        r_xeb = [float(e["validation"].get("pair_avg_nlxeb_recovered", 0.0)) * 100.0 for e in val_entries]
+        p1 = [float(e["validation"].get("single_block_pass", 0.0)) * 100.0 for e in val_entries]
+        bw = 0.24
+        ax.bar(vx - bw, s_xeb, width=bw * 0.92, color=TEAL, alpha=0.88, label="6LQ Strict XEB")
+        ax.bar(vx, r_xeb, width=bw * 0.92, color=BLUE, alpha=0.88, label="6LQ Rec. XEB")
+        ax.bar(vx + bw, p1, width=bw * 0.92, color=PURPLE, alpha=0.88, label="1-blk pass (all-80)")
+        ax.axhline(69.3, color=TEAL, ls="--", lw=0.9, alpha=0.7)
+        ax.axhline(53.7, color=BLUE, ls="--", lw=0.9, alpha=0.7)
+        ax.axhline(57.8, color=PURPLE, ls="--", lw=0.9, alpha=0.7)
+        ax.set_xticks(vx)
+        ax.set_xticklabels([f"{w}q" for w in v_ws], fontsize=9.5)
+        ax.set_ylim(0, 100)
+        ax.set_ylabel("Observable (%)")
+        ax.legend(fontsize=7.5, loc="upper right")
+        ax.set_title("c  Physics invariance (dashed = Sqale)", loc="left", fontweight="bold", fontsize=10.5, color=NAVY)
+        ax.grid(axis="y", alpha=0.25)
+    else:
+        inits = [float(((e.get("bench") or {}).get("best") or {}).get("init_s") or 0.0) for e in entries]
+        steadies = [float(((e.get("bench") or {}).get("best") or {}).get("steady_s") or 0.0) for e in entries]
+        ax.bar(x, inits, width=0.52, color=SLATE, alpha=0.85, label="Init (s)")
+        ax.bar(x, steadies, width=0.52, bottom=inits, color=TEAL, alpha=0.88, label="Steady (s)")
+        ax.set_xticks(x)
+        ax.set_xticklabels([f"{w}q" for w in ws], fontsize=9.5)
+        ax.set_ylabel("Wall time (s)")
+        ax.legend(fontsize=8, loc="upper left")
+        ax.set_title("c  Winning init vs. steady time", loc="left", fontweight="bold", fontsize=10.5, color=NAVY)
+        ax.grid(axis="y", alpha=0.25)
+
+    pinfo = sweep.get("precision") or (entries[0].get("precision") if entries else {})
+    prec_short = _precision_short_label(pinfo)
+    w_list_str = ", ".join(f"{w}q" for w in ws)
+    fig.suptitle(
+        f"Squale-80 Sliding-Window Sweep ({w_list_str}, {prec_short})",
+        fontsize=13, fontweight="bold", color=NAVY, y=0.96,
+    )
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    fig.savefig(out_path, bbox_inches="tight", dpi=180)
+    plt.close(fig)
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="Render Sqale80 digital-twin validation figures and poster.")
-    parser.add_argument("--in-dir", type=str, required=True, help="Directory with validation_summary.json etc.")
+    parser.add_argument("--in-dir", type=str, required=True, help="Directory with validation_summary.json / window_sweep.json etc.")
     parser.add_argument("--out-dir", type=str, default=None, help="Output directory for PNGs (defaults to --in-dir)")
     args = parser.parse_args()
 
@@ -623,19 +788,27 @@ def main() -> int:
     out_dir.mkdir(parents=True, exist_ok=True)
 
     summary = _load_json(in_dir / "validation_summary.json")
-    if summary is None:
-        raise FileNotFoundError(f"Missing {in_dir / 'validation_summary.json'}")
+    window_sweep = _load_json(in_dir / "window_sweep.json")
+    if summary is None and window_sweep is None:
+        raise FileNotFoundError(
+            f"Missing both {in_dir / 'validation_summary.json'} and {in_dir / 'window_sweep.json'}"
+        )
 
-    deconvolve = _load_json(in_dir / "deconvolve.json")
-    ft_prep = _load_json(in_dir / "ft_prep.json")
-    delayed = _load_json(in_dir / "delayed_erasure.json") or summary.get("delayed_erasure")
-    scaling = _load_json(in_dir / "scaling.json")
+    if summary is not None:
+        deconvolve = _load_json(in_dir / "deconvolve.json")
+        ft_prep = _load_json(in_dir / "ft_prep.json")
+        delayed = _load_json(in_dir / "delayed_erasure.json") or summary.get("delayed_erasure")
+        scaling = _load_json(in_dir / "scaling.json")
 
-    plot_hgs_4panel(summary, out_dir / "fig_hgs_4panel.png")
-    plot_qubo_energy(summary, out_dir / "fig_qubo_energy.png")
-    plot_tesseract(summary, out_dir / "fig_tesseract.png")
-    plot_extensions(deconvolve, ft_prep, delayed, scaling, out_dir / "fig_extensions.png")
-    plot_poster(summary, scaling, out_dir / "squale80_poster.png")
+        plot_hgs_4panel(summary, out_dir / "fig_hgs_4panel.png")
+        plot_qubo_energy(summary, out_dir / "fig_qubo_energy.png")
+        plot_tesseract(summary, out_dir / "fig_tesseract.png")
+        plot_extensions(deconvolve, ft_prep, delayed, scaling, out_dir / "fig_extensions.png")
+        plot_poster(summary, scaling, out_dir / "squale80_poster.png")
+
+    if window_sweep is not None:
+        plot_window_sweep(window_sweep, out_dir / "fig_window_sweep.png")
+
     print(f"Rendered figures to {out_dir}")
     return 0
 
