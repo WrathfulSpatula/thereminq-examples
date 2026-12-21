@@ -641,20 +641,29 @@ def _sweep_backend_rates(entry: Dict[str, Any]) -> Tuple[float, float, float]:
 
 
 def plot_window_sweep(sweep: Dict[str, Any], out_path: Path) -> None:
-    """Plot 3-panel comparison across swept sliding-window widths (e.g., 12, 16, 24q)."""
+    """Plot 3-panel comparison across swept sliding-window widths (e.g., 8, 12, 16, 20, 24, 28q)."""
     entries = sorted(sweep.get("windows", []), key=lambda r: int(r["window_qubits"]))
     if not entries:
         return
 
-    fig, axes = plt.subplots(1, 3, figsize=(15.0, 4.8), dpi=180, facecolor="white")
-    fig.subplots_adjust(wspace=0.32, top=0.80, bottom=0.18)
+    wide = len(entries) >= 5
+    fig, axes = plt.subplots(1, 3, figsize=(16.5, 5.0) if wide else (15.0, 4.8), dpi=180, facecolor="white")
+    fig.subplots_adjust(wspace=0.33, top=0.80, bottom=0.21)
 
     ws = [int(e["window_qubits"]) for e in entries]
     sv_kbs: List[float] = []
-    for e in entries:
+    is_sep: List[bool] = []
+    for e, w in zip(entries, ws):
         _, sv_kb, _ = _extract_window_meta(e)
         sv_kbs.append(sv_kb)
-    x_labels = [f"{w}q\n({_format_sv_size(kb)})" for w, kb in zip(ws, sv_kbs)]
+        b_mode = e.get("bench_mode") or (e.get("bench") or {}).get("mode")
+        is_sep.append(w < 12 or b_mode == "stateprep")
+    has_sep = any(is_sep)
+    x_labels = [
+        f"{w}q{'*' if sep else ''}\n({_format_sv_size(kb)})"
+        for w, kb, sep in zip(ws, sv_kbs, is_sep)
+    ]
+    short_labels = [f"{w}q{'*' if sep else ''}" for w, sep in zip(ws, is_sep)]
     x = np.arange(len(entries))
 
     # (a) Steady throughput by backend
@@ -676,22 +685,23 @@ def plot_window_sweep(sweep: Dict[str, Any], out_path: Path) -> None:
     if series:
         bw = min(0.26, 0.72 / len(series))
         offsets = np.linspace(-0.5 * (len(series) - 1) * bw, 0.5 * (len(series) - 1) * bw, len(series))
+        val_fs = 6.5 if wide else 7.0
         for off, (lbl, vals, col) in zip(offsets, series):
             bars = ax.bar(x + off, vals, width=bw * 0.92, color=col, alpha=0.88, label=lbl)
             for b, v in zip(bars, vals):
                 if v > 0.0:
                     yt = v * 1.12 if use_log else v + max(pos_vals) * 0.02
-                    ax.text(b.get_x() + b.get_width() / 2, yt, f"{v:.1f}", ha="center", va="bottom", fontsize=7.0, color=NAVY)
+                    ax.text(b.get_x() + b.get_width() / 2, yt, f"{v:.1f}", ha="center", va="bottom", fontsize=val_fs, color=NAVY)
         if use_log:
             ax.set_yscale("log")
-            ax.set_ylim(min(pos_vals) * 0.5, max(pos_vals) * 2.1)
+            ax.set_ylim(min(pos_vals) * 0.5, max(pos_vals) * 2.2)
         else:
             ax.set_ylim(0, max(pos_vals) * 1.25)
         ax.legend(fontsize=8, loc="upper right")
     else:
         ax.text(0.5, 0.5, "No benchmark data", ha="center", va="center", transform=ax.transAxes)
     ax.set_xticks(x)
-    ax.set_xticklabels(x_labels, fontsize=9)
+    ax.set_xticklabels(x_labels, fontsize=8.5 if wide else 9.0)
     ax.set_ylabel("Steady throughput (shots / s)")
     ax.set_title("a  Throughput by backend", loc="left", fontweight="bold", fontsize=10.5, color=NAVY)
     ax.grid(axis="y", alpha=0.25, which="both")
@@ -699,40 +709,60 @@ def plot_window_sweep(sweep: Dict[str, Any], out_path: Path) -> None:
     # (b) Winning throughput & latency vs window size
     ax = axes[1]
     best_rates = []
-    for e in entries:
+    for e, sep in zip(entries, is_sep):
         b = (e.get("bench") or {}).get("best") or {}
+        val = e.get("validation") or {}
         rate = float(e.get("best_shots_per_s") or b.get("shots_per_s") or 0.0)
         if rate <= 0.0:
             rate = max(_sweep_backend_rates(e))
+        if rate <= 0.0:
+            fallback = val.get("stateprep_shots_per_s") if sep else val.get("hgs_shots_per_s")
+            rate = float(fallback or 0.0)
         best_rates.append(rate)
-    if any(r > 0.0 for r in best_rates):
+    pos_best = [r for r in best_rates if r > 0.0]
+    if pos_best:
         lat_ms = [1000.0 / r if r > 0.0 else np.nan for r in best_rates]
-        ax.plot(x, best_rates, "-o", color=TEAL, lw=2.2, ms=6.5, label="Steady shots/s")
-        for xi, w, kb, r in zip(x, ws, sv_kbs, best_rates):
-            tag = _format_sv_size(kb) + (" (QPager)" if w > 20 else "")
-            ax.annotate(tag, xy=(xi, r), xytext=(0, 8), textcoords="offset points", ha="center", fontsize=7.5, color=NAVY)
-        ax.set_ylim(0, max(best_rates) * 1.32)
+        valid_lat = [v for v in lat_ms if np.isfinite(v)]
+        use_log_b = bool(max(pos_best) / min(pos_best) > 15.0)
+        ax.plot(x, [r if r > 0.0 else np.nan for r in best_rates], "-o", color=TEAL, lw=2.2, ms=6.0, label="Steady shots/s")
+        for xi, w, kb, sep, r in zip(x, ws, sv_kbs, is_sep, best_rates):
+            if r <= 0.0:
+                continue
+            suffix = "\nsep." if sep else ("\nQPager" if w > 20 else "")
+            tag = _format_sv_size(kb) + suffix
+            ax.annotate(tag, xy=(xi, r), xytext=(0, 8), textcoords="offset points", ha="center", fontsize=6.8 if wide else 7.5, color=NAVY)
+        if use_log_b:
+            ax.set_yscale("log")
+            ax.set_ylim(min(pos_best) * 0.45, max(pos_best) * 3.0)
+        else:
+            ax.set_ylim(0, max(pos_best) * 1.32)
         ax.set_ylabel("Winning steady shots / s", color=TEAL)
         ax.tick_params(axis="y", labelcolor=TEAL)
 
         ax2 = ax.twinx()
-        ax2.plot(x, lat_ms, "--s", color=ORANGE, lw=1.8, ms=5.5, label="ms / shot")
-        valid_lat = [v for v in lat_ms if np.isfinite(v)]
+        ax2.plot(x, lat_ms, "--s", color=ORANGE, lw=1.8, ms=5.0, label="ms / shot")
         if valid_lat:
-            ax2.set_ylim(0, max(valid_lat) * 1.32)
+            if use_log_b:
+                ax2.set_yscale("log")
+                ax2.set_ylim(min(valid_lat) * 0.45, max(valid_lat) * 3.0)
+            else:
+                ax2.set_ylim(0, max(valid_lat) * 1.32)
         ax2.set_ylabel("Latency (ms / shot)", color=ORANGE)
         ax2.tick_params(axis="y", labelcolor=ORANGE)
     else:
         ax.text(0.5, 0.5, "No winning rate data", ha="center", va="center", transform=ax.transAxes)
     ax.set_xticks(x)
-    ax.set_xticklabels([f"{w}q" for w in ws], fontsize=9.5)
+    ax.set_xticklabels(short_labels, fontsize=9.0 if wide else 9.5)
     ax.set_xlabel("Sliding-window width")
     ax.set_title("b  Best throughput & latency vs. window", loc="left", fontweight="bold", fontsize=10.5, color=NAVY)
-    ax.grid(True, alpha=0.25)
+    ax.grid(True, alpha=0.25, which="both")
 
-    # (c) Physics invariance across windows (or init vs steady wall-time fallback)
+    # (c) Physics invariance across HGS-validated windows (or init vs steady wall-time fallback)
     ax = axes[2]
-    val_entries = [e for e in entries if e.get("validation")]
+    val_entries = [
+        e for e in entries
+        if e.get("validation") and e["validation"].get("pair_avg_nlxeb_strict") is not None
+    ]
     if val_entries:
         vx = np.arange(len(val_entries))
         v_ws = [int(e["window_qubits"]) for e in val_entries]
@@ -747,11 +777,11 @@ def plot_window_sweep(sweep: Dict[str, Any], out_path: Path) -> None:
         ax.axhline(53.7, color=BLUE, ls="--", lw=0.9, alpha=0.7)
         ax.axhline(57.8, color=PURPLE, ls="--", lw=0.9, alpha=0.7)
         ax.set_xticks(vx)
-        ax.set_xticklabels([f"{w}q" for w in v_ws], fontsize=9.5)
+        ax.set_xticklabels([f"{w}q" for w in v_ws], fontsize=9.0 if wide else 9.5)
         ax.set_ylim(0, 100)
         ax.set_ylabel("Observable (%)")
         ax.legend(fontsize=7.5, loc="upper right")
-        ax.set_title("c  Physics invariance (dashed = Sqale)", loc="left", fontweight="bold", fontsize=10.5, color=NAVY)
+        ax.set_title("c  HGS physics invariance (dashed = Sqale)", loc="left", fontweight="bold", fontsize=10.5, color=NAVY)
         ax.grid(axis="y", alpha=0.25)
     else:
         inits = [float(((e.get("bench") or {}).get("best") or {}).get("init_s") or 0.0) for e in entries]
@@ -759,7 +789,7 @@ def plot_window_sweep(sweep: Dict[str, Any], out_path: Path) -> None:
         ax.bar(x, inits, width=0.52, color=SLATE, alpha=0.85, label="Init (s)")
         ax.bar(x, steadies, width=0.52, bottom=inits, color=TEAL, alpha=0.88, label="Steady (s)")
         ax.set_xticks(x)
-        ax.set_xticklabels([f"{w}q" for w in ws], fontsize=9.5)
+        ax.set_xticklabels(short_labels, fontsize=9.0 if wide else 9.5)
         ax.set_ylabel("Wall time (s)")
         ax.legend(fontsize=8, loc="upper left")
         ax.set_title("c  Winning init vs. steady time", loc="left", fontweight="bold", fontsize=10.5, color=NAVY)
@@ -772,6 +802,13 @@ def plot_window_sweep(sweep: Dict[str, Any], out_path: Path) -> None:
         f"Squale-80 Sliding-Window Sweep ({w_list_str}, {prec_short})",
         fontsize=13, fontweight="bold", color=NAVY, y=0.96,
     )
+    if has_sep:
+        sep_list = ", ".join(f"{w}q" for w, sep in zip(ws, is_sep) if sep)
+        fig.text(
+            0.5, 0.025,
+            f"*{sep_list}: separable State-Prep/QUBO only (exact physical HGS requires ≥ 12q)",
+            ha="center", va="bottom", fontsize=8.5, color=SLATE, style="italic",
+        )
     out_path.parent.mkdir(parents=True, exist_ok=True)
     fig.savefig(out_path, bbox_inches="tight", dpi=180)
     plt.close(fig)
@@ -800,11 +837,14 @@ def main() -> int:
         delayed = _load_json(in_dir / "delayed_erasure.json") or summary.get("delayed_erasure")
         scaling = _load_json(in_dir / "scaling.json")
 
-        plot_hgs_4panel(summary, out_dir / "fig_hgs_4panel.png")
-        plot_qubo_energy(summary, out_dir / "fig_qubo_energy.png")
-        plot_tesseract(summary, out_dir / "fig_tesseract.png")
-        plot_extensions(deconvolve, ft_prep, delayed, scaling, out_dir / "fig_extensions.png")
-        plot_poster(summary, scaling, out_dir / "squale80_poster.png")
+        if summary.get("qubo") is not None:
+            plot_qubo_energy(summary, out_dir / "fig_qubo_energy.png")
+        if summary.get("stateprep") is not None:
+            plot_tesseract(summary, out_dir / "fig_tesseract.png")
+        if summary.get("hgs") is not None:
+            plot_hgs_4panel(summary, out_dir / "fig_hgs_4panel.png")
+            plot_extensions(deconvolve, ft_prep, delayed, scaling, out_dir / "fig_extensions.png")
+            plot_poster(summary, scaling, out_dir / "squale80_poster.png")
 
     if window_sweep is not None:
         plot_window_sweep(window_sweep, out_dir / "fig_window_sweep.png")

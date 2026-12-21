@@ -1575,7 +1575,14 @@ def _simulate_batch_with_stats(
         csize = int(chunk_size)
     else:
         target_chunks = max(total_workers * 6, min(256, max(1, n_shots // 64)))
-        csize = max(8, min(500, (n_shots + target_chunks - 1) // target_chunks))
+        if w >= 28:
+            min_csize, max_csize = 1, 4
+        elif w >= 24:
+            min_csize, max_csize = 1, 16
+        else:
+            min_csize = 1 if n_shots < total_workers * 8 else 8
+            max_csize = 500
+        csize = max(min_csize, min(max_csize, (n_shots + target_chunks - 1) // target_chunks))
 
     chunks: List[Tuple[int, int, int]] = []
     offset = 0
@@ -2851,8 +2858,9 @@ def run_compute_benchmark(
     verbose: bool = False,
     window_qubits: int = DEFAULT_WINDOW_QUBITS,
 ) -> Dict[str, Any]:
-    """Auto-tune CPU vs OpenCL GPU vs hybrid CPU+GPU worker topology on ``window_qubits`` HGS."""
-    w = validate_window_qubits(window_qubits, mode="hgs")
+    """Auto-tune CPU vs OpenCL GPU vs hybrid CPU+GPU worker topology on ``window_qubits`` (HGS >=12q, stateprep <12q)."""
+    w = validate_window_qubits(window_qubits)
+    bench_mode = "hgs" if w >= MIN_HGS_WINDOW_QUBITS else "stateprep"
     amp_bytes = int(precision_info(window_qubits=w)["amp_bytes"])
     cpus = max(1, os.cpu_count() or 1)
     ram_cap = _cpu_max_workers_for_ram(_host_ram_gb(), window_qubits=w, amp_bytes=amp_bytes)
@@ -2916,7 +2924,7 @@ def run_compute_benchmark(
         fg = bool(cand["force_gpu"])
         try:
             _, _, wall, stats = _simulate_batch_with_stats(
-                "hgs",
+                bench_mode,
                 n_shots,
                 n_blocks=10,
                 noise=noise,
@@ -2996,6 +3004,7 @@ def run_compute_benchmark(
         "gpus": probed,
         "vram_worker_cap": vram_cap,
         "window_qubits": w,
+        "mode": bench_mode,
         "n_shots": n_shots,
         "candidates": results,
         "best": best,
@@ -3052,7 +3061,7 @@ def run_selftest(
 
     # 2. Noiseless 80q HGS sliding window -> 100% exact support |S|=2^18 (inline single worker)
     if w >= MIN_HGS_WINDOW_QUBITS:
-        hgs_shots_st = 8 if w >= 24 else 40
+        hgs_shots_st = 2 if w >= 28 else (8 if w >= 24 else 40)
         rec_hgs, _, dt_hgs = simulate_batch(
             "hgs", hgs_shots_st, n_blocks=10, noise=z_noise, seed=2,
             is_gpu=is_gpu, workers=1, window_qubits=w,
@@ -3119,7 +3128,7 @@ def run_selftest(
 # ---------------------------------------------------------------------------
 
 
-def _print_validation_table(sp: Dict[str, Any], hgs: Dict[str, Any], qubo: Dict[str, Any]) -> None:
+def _print_validation_table(sp: Dict[str, Any], hgs: Optional[Dict[str, Any]], qubo: Dict[str, Any]) -> None:
     tess = sp["tesseract"]["policies"] if sp.get("tesseract") else {}
     kx_gain = tess.get("L3Z0+L1Z1", {}).get("K_X_gain_vs_strict")
     print("\n=== Sqale 80-Qubit Digital Twin vs Experimental Targets (arXiv:2612.14493v1) ===")
@@ -3127,11 +3136,16 @@ def _print_validation_table(sp: Dict[str, Any], hgs: Dict[str, Any], qubo: Dict[
         ("State-Prep 80-atom survival", f"{sp['correlations']['all_alive_fraction']*100:.1f}%", "23.5(7)%"),
         ("State-Prep |+++>_L / |-++>_L", f"{sp['target_ppp']*100:.1f}% / {sp['error_mpp']*100:.1f}%", "91.8(9)% / 4.0(5)%"),
         ("State-Prep 1-blk / 10-blk pass", f"{sp['correlations']['single_block_pass_cond_block']*100:.1f}% / {sp['correlations']['joint_pass_all80']*100:.1f}% (indep {sp['correlations']['indep_joint_product']*100:.1f}%)", "78.8(4)% / 11.1(18)% (indep 10.33%)"),
-        ("HGS (Strict r=0) yield / NL-XEB", f"{hgs['strict']['yield']*100:.3f}% / {hgs['strict']['nlxeb']*100:.1f}% [{hgs['strict']['robbins_95'][0]*100:.1f}, {hgs['strict']['robbins_95'][1]*100:.1f}]", "0.04% / 20.5% [5.8, 44.2]"),
-        ("HGS (Rec r=10) gain / NL-XEB", f"{(hgs['support_hit_gain'] or 0):.1f}x / {hgs['recovered']['nlxeb']*100:.1f}% [{hgs['recovered']['robbins_95'][0]*100:.1f}, {hgs['recovered']['robbins_95'][1]*100:.1f}]", "12x / 6.8% [4.6, 9.6]"),
-        ("HGS 6LQ marginal NL-XEB (S/R)", f"{hgs['pair_avg_nlxeb_strict']*100:.1f}% / {hgs['pair_avg_nlxeb_recovered']*100:.1f}%", "69.3(5)% / 53.7(4)%"),
-        ("HGS 1-blk pass (all-80 alive)", f"{hgs['correlations']['single_block_pass_cond_block']*100:.1f}%", "57.8(1)%"),
-        ("HGS 10-blk joint vs indep", f"{hgs['correlations']['joint_pass_all80']*100:.2f}% vs {hgs['correlations']['indep_joint_product']*100:.2f}%", "1.17% vs 0.65%"),
+    ]
+    if hgs is not None:
+        rows += [
+            ("HGS (Strict r=0) yield / NL-XEB", f"{hgs['strict']['yield']*100:.3f}% / {hgs['strict']['nlxeb']*100:.1f}% [{hgs['strict']['robbins_95'][0]*100:.1f}, {hgs['strict']['robbins_95'][1]*100:.1f}]", "0.04% / 20.5% [5.8, 44.2]"),
+            ("HGS (Rec r=10) gain / NL-XEB", f"{(hgs['support_hit_gain'] or 0):.1f}x / {hgs['recovered']['nlxeb']*100:.1f}% [{hgs['recovered']['robbins_95'][0]*100:.1f}, {hgs['recovered']['robbins_95'][1]*100:.1f}]", "12x / 6.8% [4.6, 9.6]"),
+            ("HGS 6LQ marginal NL-XEB (S/R)", f"{hgs['pair_avg_nlxeb_strict']*100:.1f}% / {hgs['pair_avg_nlxeb_recovered']*100:.1f}%", "69.3(5)% / 53.7(4)%"),
+            ("HGS 1-blk pass (all-80 alive)", f"{hgs['correlations']['single_block_pass_cond_block']*100:.1f}%", "57.8(1)%"),
+            ("HGS 10-blk joint vs indep", f"{hgs['correlations']['joint_pass_all80']*100:.2f}% vs {hgs['correlations']['indep_joint_product']*100:.2f}%", "1.17% vs 0.65%"),
+        ]
+    rows += [
         ("Mortgage QUBO yield / NL-XEB", f"{qubo['strict']['yield']*100:.2f}% / {qubo['strict']['nlxeb']*100:.1f}%", "1.15% / 64.3%"),
         ("Mortgage QUBO feas gain / opt%", f"+{(qubo['feasible_gain_fraction'] or 0)*100:.0f}% / {qubo['recovered']['best_payoff_ratio']*100:.1f}%", "+69% / 89.7%"),
     ]
@@ -3262,7 +3276,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             print(json.dumps(res, indent=2))
         else:
             print(
-                f"Sqale80 HGS compute benchmark ({args.shots} shots, {res['window_qubits']}q window, "
+                f"Sqale80 {res.get('mode', 'hgs').upper()} compute benchmark ({args.shots} shots, {res['window_qubits']}q window, "
                 f"{res['cpu_cores']} vCPUs, GPUs={res['gpus']})"
             )
             print(f"{'Config':22s} | {'GPU':>3s} | {'CPU':>3s} | {'Pure':>4s} | {'Init (s)':>8s} | {'Wall (s)':>8s} | {'g/c':>9s} | {'shots/s':>9s}")
@@ -3300,7 +3314,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     }
 
     if args.cmd == "validate":
-        validate_window_qubits(w_q, mode="hgs")
+        run_hgs = bool(w_q >= MIN_HGS_WINDOW_QUBITS and args.hgs_shots > 0)
         sep_cpus = args.workers if args.workers > 0 else max(1, os.cpu_count() or 1)
         sep_kw = {
             **common_kw,
@@ -3311,13 +3325,17 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             "force_gpu": False,
         }
         sp_top = (0, sep_cpus, [])
-        h_top = resolve_worker_topology(
-            "hgs", workers=args.workers, is_gpu=is_gpu, gpus=gpu_list,
-            gpu_workers=args.gpu_workers, cpu_workers=args.cpu_workers,
-            force_gpu=bool(args.force_gpu), window_qubits=w_q,
-        )
+        if run_hgs:
+            h_top = resolve_worker_topology(
+                "hgs", workers=args.workers, is_gpu=is_gpu, gpus=gpu_list,
+                gpu_workers=args.gpu_workers, cpu_workers=args.cpu_workers,
+                force_gpu=bool(args.force_gpu), window_qubits=w_q,
+            )
+        else:
+            h_top = (0, 0, [])
         print(
             f"Running Sqale 80q validation (fppow={get_qrack_fppow()} | window={w_q}q | "
+            f"mode={'full' if run_hgs else 'separable_only'} | "
             f"separable: {sp_top[0]} GPU + {sp_top[1]} CPU | HGS: {h_top[0]} GPU + {h_top[1]} CPU | "
             f"force_gpu={bool(args.force_gpu)})...",
             flush=True,
@@ -3331,18 +3349,32 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         q_res = analyze_qubo_dataset(q_rec)
         q_theory = mp_ideal_summary()
 
-        h_rec, h_ls, h_w = simulate_batch("hgs", args.hgs_shots, noise=noise, seed=args.seed + 2, **common_kw)
-        print(f"  HGS ({w_q}q window): {args.hgs_shots:,} shots in {h_w:.2f}s ({args.hgs_shots/max(h_w,1e-9):.1f} shots/s)", flush=True)
-        h_res = analyze_hgs_dataset(h_rec)
-        de_res = analyze_delayed_erasure(h_rec, h_ls)
+        h_rec: Optional[np.ndarray] = None
+        h_ls: Optional[np.ndarray] = None
+        h_res: Optional[Dict[str, Any]] = None
+        de_res: Optional[Dict[str, Any]] = None
+        h_rate: Optional[float] = None
+        if run_hgs:
+            h_rec, h_ls, h_w = simulate_batch("hgs", args.hgs_shots, noise=noise, seed=args.seed + 2, **common_kw)
+            h_rate = args.hgs_shots / max(h_w, 1e-9)
+            print(f"  HGS ({w_q}q window): {args.hgs_shots:,} shots in {h_w:.2f}s ({h_rate:.1f} shots/s)", flush=True)
+            h_res = analyze_hgs_dataset(h_rec)
+            de_res = analyze_delayed_erasure(h_rec, h_ls)
+        else:
+            print(
+                f"  Skipping HGS ({w_q}q window: separable-only; exact physical HGS requires >= {MIN_HGS_WINDOW_QUBITS}q)",
+                flush=True,
+            )
 
         if not args.no_npz:
             save_dataset_npz(out_dir / "stateprep_raw.npz", sp_rec, sp_ls, {"mode": "stateprep", "noise": noise.to_dict()})
             save_dataset_npz(out_dir / "qubo_raw.npz", q_rec, q_ls, {"mode": "qubo", "noise": noise.to_dict()})
-            save_dataset_npz(out_dir / "hgs_raw.npz", h_rec, h_ls, {"mode": "hgs", "window_qubits": w_q, "noise": noise.to_dict()})
+            if h_rec is not None and h_ls is not None:
+                save_dataset_npz(out_dir / "hgs_raw.npz", h_rec, h_ls, {"mode": "hgs", "window_qubits": w_q, "noise": noise.to_dict()})
 
         summary = {
             "noise": noise.to_dict(),
+            "mode": "full" if run_hgs else "separable_only",
             "window_qubits": w_q,
             "precision": precision_info(window_qubits=w_q),
             "targets": SQALE_TARGETS,
@@ -3354,7 +3386,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             "throughput": {
                 "stateprep_shots_per_s": args.stateprep_shots / max(sp_w, 1e-9),
                 "qubo_shots_per_s": args.qubo_shots / max(q_w, 1e-9),
-                "hgs_shots_per_s": args.hgs_shots / max(h_w, 1e-9),
+                "hgs_shots_per_s": h_rate,
             },
             "stateprep": sp_res,
             "qubo": q_res,

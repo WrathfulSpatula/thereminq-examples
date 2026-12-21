@@ -368,7 +368,11 @@ def test_colab_notebook_valid_json_and_python_syntax():
     for i, cell in enumerate(code_cells):
         src = "".join(cell["source"])
         compile(src, f"squale80_colab_cell_{i}.py", "exec")
-    assert 'WINDOW_SWEEP = "12,16,24"' in "".join(code_cells[1]["source"])
+    assert 'WINDOW_SWEEP = "8,12,16,20,24,28"' in "".join(code_cells[1]["source"])
+    cell3_src = "".join(code_cells[2]["source"])
+    assert "STATEPREP_SHOTS = 10000" in cell3_src
+    assert "QUBO_SHOTS = 10000" in cell3_src
+    assert "HGS_SHOTS = 10000" in cell3_src
     assert "fig_window_sweep.png" in "".join(code_cells[4]["source"])
 
 
@@ -551,6 +555,20 @@ def test_hardware_plan_caps_workers_for_large_windows(monkeypatch):
     assert p12["precision"]["window_kb"] == 32.0
     assert p12["recommended_gpu_workers"] == 12
 
+    p20 = sq.build_hardware_plan(window_qubits=20)
+    assert p20["precision"]["window_mb"] == 8.0
+    assert p20["recommended_gpu_workers"] == 12
+
+    p24 = sq.build_hardware_plan(window_qubits=24)
+    assert p24["precision"]["window_mb"] == 128.0
+    assert "QPager" in (p24["window_note"] or "")
+    assert p24["recommended_gpu_workers"] == 12
+
+    p28 = sq.build_hardware_plan(window_qubits=28)
+    assert p28["precision"]["window_mb"] == 2048.0
+    assert "QPager" in (p28["window_note"] or "")
+    assert 1 <= p28["recommended_gpu_workers"] <= 12
+
     p32 = sq.build_hardware_plan(window_qubits=32)
     assert p32["precision"]["window_mb"] == 32768.0
     assert p32["recommended_gpu_workers"] == 1
@@ -619,10 +637,41 @@ def test_graph_dynamic_window_and_precision_labels(tmp_path):
     assert poster_png.exists() and poster_png.stat().st_size > 1000
 
 
-def test_plot_window_sweep_renders_12_16_24(tmp_path, monkeypatch):
+def test_bench_and_validate_at_8q_separable(tmp_path):
+    import squale80_graph as sg
+
+    b8 = sq.run_compute_benchmark(n_shots=16, is_gpu=False, seed=808, window_qubits=8)
+    assert b8["window_qubits"] == 8
+    assert b8["mode"] == "stateprep"
+    assert b8["best"]["shots_per_s"] > 0.0
+    assert b8["best"]["error"] is None
+
+    val_dir = tmp_path / "val_8q"
+    rc = sq.main([
+        "validate", "--cpu", "--window-qubits", "8",
+        "--stateprep-shots", "16", "--qubo-shots", "16", "--hgs-shots", "0",
+        "--no-npz", "--out-dir", str(val_dir),
+    ])
+    assert rc == 0
+    v_sum = json.loads((val_dir / "validation_summary.json").read_text(encoding="utf-8"))
+    assert v_sum["mode"] == "separable_only"
+    assert v_sum["window_qubits"] == 8
+    assert v_sum["hgs"] is None
+    assert v_sum["delayed_erasure"] is None
+    assert v_sum["throughput"]["hgs_shots_per_s"] is None
+    assert v_sum["throughput"]["stateprep_shots_per_s"] > 0.0
+
+    # Ensure graph CLI skips HGS-only figures cleanly for separable-only summary
+    out_dir = tmp_path / "figs_8q"
+    assert sg.plot_tesseract(v_sum, out_dir / "fig_tesseract.png") is None
+    assert (out_dir / "fig_tesseract.png").exists()
+
+
+def test_plot_window_sweep_renders_8_to_28(tmp_path, monkeypatch):
     import squale80_graph as sg
 
     def _entry(w, sv_kb, cpu_r, hyb_r, gpu_r, with_val=True):
+        mode = "stateprep" if w < 12 else "hgs"
         cands = [
             {"name": "all_cpu_12w", "gpu_workers": 0, "cpu_workers": 12, "shots_per_s": cpu_r, "init_s": 2.0, "steady_s": 4.0, "error": None},
             {"name": "hybrid_2g_10c", "gpu_workers": 2, "cpu_workers": 10, "shots_per_s": hyb_r, "init_s": 3.0, "steady_s": 4.5, "error": None},
@@ -631,24 +680,41 @@ def test_plot_window_sweep_renders_12_16_24(tmp_path, monkeypatch):
         best = max(cands, key=lambda c: c["shots_per_s"])
         e = {
             "window_qubits": w,
+            "bench_mode": mode,
             "precision": {"fppow": 5, "window_qubits": w, "window_kb": sv_kb},
-            "bench": {"candidates": cands, "best": best},
+            "bench": {"mode": mode, "candidates": cands, "best": best},
         }
         if with_val:
-            e["validation"] = {
-                "pair_avg_nlxeb_strict": 0.72,
-                "pair_avg_nlxeb_recovered": 0.58,
-                "single_block_pass": 0.585,
-            }
+            if w < 12:
+                e["validation"] = {
+                    "mode": "separable_only",
+                    "hgs_shots": 0,
+                    "stateprep_shots": 10000,
+                    "qubo_shots": 10000,
+                    "stateprep_shots_per_s": cpu_r,
+                    "qubo_shots_per_s": cpu_r * 0.95,
+                    "hgs_shots_per_s": None,
+                }
+            else:
+                e["validation"] = {
+                    "mode": "full",
+                    "hgs_shots": 10000,
+                    "pair_avg_nlxeb_strict": 0.72,
+                    "pair_avg_nlxeb_recovered": 0.58,
+                    "single_block_pass": 0.585,
+                }
         return e
 
-    # Bench + validation
+    # Bench + validation across all 6 windows (8q separable + 12..28q exact HGS)
     sweep_full = {
         "precision": {"fppow": 5},
         "windows": [
+            _entry(8, 2.0, 540.0, 310.0, 45.0, True),
             _entry(12, 32.0, 210.0, 180.0, 20.0, True),
             _entry(16, 512.0, 84.2, 84.0, 16.9, True),
-            _entry(24, 131072.0, 3.2, 2.8, 1.1, True),
+            _entry(20, 8192.0, 18.5, 22.0, 14.0, True),
+            _entry(24, 131072.0, 3.2, 4.8, 6.5, True),
+            _entry(28, 2097152.0, 0.3, 0.8, 1.9, True),
         ],
     }
     full_png = tmp_path / "full_sweep.png"
@@ -661,9 +727,12 @@ def test_plot_window_sweep_renders_12_16_24(tmp_path, monkeypatch):
     sweep_bench = {
         "precision": {"fppow": 5},
         "windows": [
+            _entry(8, 2.0, 540.0, 310.0, 45.0, False),
             _entry(12, 32.0, 210.0, 180.0, 20.0, False),
             _entry(16, 512.0, 84.2, 84.0, 16.9, False),
-            _entry(24, 131072.0, 3.2, 2.8, 1.1, False),
+            _entry(20, 8192.0, 18.5, 22.0, 14.0, False),
+            _entry(24, 131072.0, 3.2, 4.8, 6.5, False),
+            _entry(28, 2097152.0, 0.3, 0.8, 1.9, False),
         ],
     }
     (sweep_only_dir / "window_sweep.json").write_text(json.dumps(sweep_bench), encoding="utf-8")

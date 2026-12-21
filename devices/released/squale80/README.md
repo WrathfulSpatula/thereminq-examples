@@ -26,8 +26,8 @@ A monolithic 80-qubit statevector is infeasible once non-Clifford physical `T` /
 | :--- | :--- |
 | [`squale80_qrack.py`](./squale80_qrack.py) | Core engine covering Phases 1–7 (`plan`, `selftest`, `validate`, `deconvolve`, `ft-prep`, `delayed-erasure`, `scale`) |
 | [`squale80_graph.py`](./squale80_graph.py) | Plotting suite rendering Figs. 4, 7, 9, Phase 7 extensions, `fig_window_sweep.png`, and `squale80_poster.png` |
-| [`squale80_colab.ipynb`](./squale80_colab.ipynb) | Google Colab CPU / OpenCL GPU runner (default **`12, 16, 24q`** sliding-window sweep, `10^5–10^6` HGS shots & Phase 7 campaigns) |
-| [`test_squale80.py`](./test_squale80.py) | 30-test `pytest` suite verifying code identities, double-CZs, exact supports, Tesseract decoding, Robbins CIs, calibration, configurable `8–32q` windows, window-sweep/dynamic graph labels, worker crash handling, `bench --out`, and 800q scaling |
+| [`squale80_colab.ipynb`](./squale80_colab.ipynb) | Google Colab CPU / OpenCL GPU runner (default **`8, 12, 16, 20, 24, 28q`** sliding-window sweep at **`10,000` shots/window**, plus Phase 7 campaigns) |
+| [`test_squale80.py`](./test_squale80.py) | 31-test `pytest` suite verifying code identities, double-CZs, exact supports, Tesseract decoding, Robbins CIs, calibration, configurable `8–32q` windows, `8q` separable bench/validate, 6-window sweep/dynamic graph labels, worker crash handling, `bench --out`, and 800q scaling |
 | [`squale80_poster.png`](./squale80_poster.png) | One-page validation scorecard and overview poster rendered from the full-scale 100,000-shot Colab campaign (`squale80_colab.ipynb`, commit `fdebc5e`) |
 | [`records/local_validation/`](./records/local_validation/) | Compact JSON records and rendered PNG figures from the verified local 4-vCPU validation run |
 | [`Sqale_80-Qubit_Digital_Twin_Engineering_Plan_(PyQrack).pdf`](./Sqale_80-Qubit_Digital_Twin_Engineering_Plan_(PyQrack).pdf) | Attached architecture & simulation blueprint |
