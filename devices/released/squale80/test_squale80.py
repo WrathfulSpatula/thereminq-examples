@@ -368,11 +368,15 @@ def test_colab_notebook_valid_json_and_python_syntax():
     for i, cell in enumerate(code_cells):
         src = "".join(cell["source"])
         compile(src, f"squale80_colab_cell_{i}.py", "exec")
-    assert 'WINDOW_SWEEP = "8,12,16,20,24,28"' in "".join(code_cells[1]["source"])
+    cell2_src = "".join(code_cells[1]["source"])
+    assert 'WINDOW_SWEEP = "8,12,16,20,24,28"' in cell2_src
+    assert "INCLUDE_30Q = False" in cell2_src
+    assert "INCLUDE_32Q = False" in cell2_src
     cell3_src = "".join(code_cells[2]["source"])
     assert "STATEPREP_SHOTS = 10000" in cell3_src
     assert "QUBO_SHOTS = 10000" in cell3_src
     assert "HGS_SHOTS = 10000" in cell3_src
+    assert '"30", "32"' in cell3_src
     assert "fig_window_sweep.png" in "".join(code_cells[4]["source"])
 
 
@@ -569,6 +573,11 @@ def test_hardware_plan_caps_workers_for_large_windows(monkeypatch):
     assert "QPager" in (p28["window_note"] or "")
     assert 1 <= p28["recommended_gpu_workers"] <= 12
 
+    p30 = sq.build_hardware_plan(window_qubits=30)
+    assert p30["precision"]["window_mb"] == 8192.0
+    assert "QPager" in (p30["window_note"] or "")
+    assert 1 <= p30["recommended_gpu_workers"] <= 4
+
     p32 = sq.build_hardware_plan(window_qubits=32)
     assert p32["precision"]["window_mb"] == 32768.0
     assert p32["recommended_gpu_workers"] == 1
@@ -740,3 +749,15 @@ def test_plot_window_sweep_renders_8_to_28(tmp_path, monkeypatch):
     assert sg.main() == 0
     out_png = sweep_only_dir / "fig_window_sweep.png"
     assert out_png.exists() and out_png.stat().st_size > 1000
+
+    # Opt-in 8-window sweep including 30q (8 GB) and 32q (32 GB)
+    sweep_8 = {
+        "precision": {"fppow": 5},
+        "windows": list(sweep_full["windows"]) + [
+            _entry(30, 8388608.0, 0.08, 0.25, 0.55, True),
+            _entry(32, 33554432.0, 0.02, 0.06, 0.14, True),
+        ],
+    }
+    ultra_png = tmp_path / "full_sweep_8w.png"
+    sg.plot_window_sweep(sweep_8, ultra_png)
+    assert ultra_png.exists() and ultra_png.stat().st_size > 1000

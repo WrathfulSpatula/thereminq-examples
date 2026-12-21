@@ -647,7 +647,9 @@ def plot_window_sweep(sweep: Dict[str, Any], out_path: Path) -> None:
         return
 
     wide = len(entries) >= 5
-    fig, axes = plt.subplots(1, 3, figsize=(16.5, 5.0) if wide else (15.0, 4.8), dpi=180, facecolor="white")
+    ultra_wide = len(entries) >= 7
+    fig_sz = (18.0, 5.2) if ultra_wide else ((16.5, 5.0) if wide else (15.0, 4.8))
+    fig, axes = plt.subplots(1, 3, figsize=fig_sz, dpi=180, facecolor="white")
     fig.subplots_adjust(wspace=0.33, top=0.80, bottom=0.21)
 
     ws = [int(e["window_qubits"]) for e in entries]
@@ -685,7 +687,7 @@ def plot_window_sweep(sweep: Dict[str, Any], out_path: Path) -> None:
     if series:
         bw = min(0.26, 0.72 / len(series))
         offsets = np.linspace(-0.5 * (len(series) - 1) * bw, 0.5 * (len(series) - 1) * bw, len(series))
-        val_fs = 6.5 if wide else 7.0
+        val_fs = 5.8 if ultra_wide else (6.5 if wide else 7.0)
         for off, (lbl, vals, col) in zip(offsets, series):
             bars = ax.bar(x + off, vals, width=bw * 0.92, color=col, alpha=0.88, label=lbl)
             for b, v in zip(bars, vals):
@@ -701,7 +703,7 @@ def plot_window_sweep(sweep: Dict[str, Any], out_path: Path) -> None:
     else:
         ax.text(0.5, 0.5, "No benchmark data", ha="center", va="center", transform=ax.transAxes)
     ax.set_xticks(x)
-    ax.set_xticklabels(x_labels, fontsize=8.5 if wide else 9.0)
+    ax.set_xticklabels(x_labels, fontsize=7.8 if ultra_wide else (8.5 if wide else 9.0))
     ax.set_ylabel("Steady throughput (shots / s)")
     ax.set_title("a  Throughput by backend", loc="left", fontweight="bold", fontsize=10.5, color=NAVY)
     ax.grid(axis="y", alpha=0.25, which="both")
@@ -730,7 +732,7 @@ def plot_window_sweep(sweep: Dict[str, Any], out_path: Path) -> None:
                 continue
             suffix = "\nsep." if sep else ("\nQPager" if w > 20 else "")
             tag = _format_sv_size(kb) + suffix
-            ax.annotate(tag, xy=(xi, r), xytext=(0, 8), textcoords="offset points", ha="center", fontsize=6.8 if wide else 7.5, color=NAVY)
+            ax.annotate(tag, xy=(xi, r), xytext=(0, 8), textcoords="offset points", ha="center", fontsize=6.2 if ultra_wide else (6.8 if wide else 7.5), color=NAVY)
         if use_log_b:
             ax.set_yscale("log")
             ax.set_ylim(min(pos_best) * 0.45, max(pos_best) * 3.0)
@@ -752,7 +754,7 @@ def plot_window_sweep(sweep: Dict[str, Any], out_path: Path) -> None:
     else:
         ax.text(0.5, 0.5, "No winning rate data", ha="center", va="center", transform=ax.transAxes)
     ax.set_xticks(x)
-    ax.set_xticklabels(short_labels, fontsize=9.0 if wide else 9.5)
+    ax.set_xticklabels(short_labels, fontsize=7.8 if ultra_wide else (9.0 if wide else 9.5))
     ax.set_xlabel("Sliding-window width")
     ax.set_title("b  Best throughput & latency vs. window", loc="left", fontweight="bold", fontsize=10.5, color=NAVY)
     ax.grid(True, alpha=0.25, which="both")
@@ -777,7 +779,7 @@ def plot_window_sweep(sweep: Dict[str, Any], out_path: Path) -> None:
         ax.axhline(53.7, color=BLUE, ls="--", lw=0.9, alpha=0.7)
         ax.axhline(57.8, color=PURPLE, ls="--", lw=0.9, alpha=0.7)
         ax.set_xticks(vx)
-        ax.set_xticklabels([f"{w}q" for w in v_ws], fontsize=9.0 if wide else 9.5)
+        ax.set_xticklabels([f"{w}q" for w in v_ws], fontsize=7.8 if ultra_wide else (9.0 if wide else 9.5))
         ax.set_ylim(0, 100)
         ax.set_ylabel("Observable (%)")
         ax.legend(fontsize=7.5, loc="upper right")
@@ -789,7 +791,7 @@ def plot_window_sweep(sweep: Dict[str, Any], out_path: Path) -> None:
         ax.bar(x, inits, width=0.52, color=SLATE, alpha=0.85, label="Init (s)")
         ax.bar(x, steadies, width=0.52, bottom=inits, color=TEAL, alpha=0.88, label="Steady (s)")
         ax.set_xticks(x)
-        ax.set_xticklabels(short_labels, fontsize=9.0 if wide else 9.5)
+        ax.set_xticklabels(short_labels, fontsize=7.8 if ultra_wide else (9.0 if wide else 9.5))
         ax.set_ylabel("Wall time (s)")
         ax.legend(fontsize=8, loc="upper left")
         ax.set_title("c  Winning init vs. steady time", loc="left", fontweight="bold", fontsize=10.5, color=NAVY)

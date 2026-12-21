@@ -1575,7 +1575,11 @@ def _simulate_batch_with_stats(
         csize = int(chunk_size)
     else:
         target_chunks = max(total_workers * 6, min(256, max(1, n_shots // 64)))
-        if w >= 28:
+        if w >= 32:
+            min_csize, max_csize = 1, 1
+        elif w >= 30:
+            min_csize, max_csize = 1, 2
+        elif w >= 28:
             min_csize, max_csize = 1, 4
         elif w >= 24:
             min_csize, max_csize = 1, 16
@@ -3061,7 +3065,7 @@ def run_selftest(
 
     # 2. Noiseless 80q HGS sliding window -> 100% exact support |S|=2^18 (inline single worker)
     if w >= MIN_HGS_WINDOW_QUBITS:
-        hgs_shots_st = 2 if w >= 28 else (8 if w >= 24 else 40)
+        hgs_shots_st = 1 if w >= 30 else (2 if w >= 28 else (8 if w >= 24 else 40))
         rec_hgs, _, dt_hgs = simulate_batch(
             "hgs", hgs_shots_st, n_blocks=10, noise=z_noise, seed=2,
             is_gpu=is_gpu, workers=1, window_qubits=w,
