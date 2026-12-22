@@ -14,7 +14,7 @@ docker run --gpus all --device=/dev/dri:/dev/dri -d twobombs/thereminq-tensors:j
 
 | Path | Domain | Detailed documentation |
 | :--- | :--- | :--- |
-| [`algorithms/`](./algorithms/) | Quantum algorithm prototypes, verification pipelines and classical simulation methods (19 modules) | [`algorithms/README.md`](./algorithms/README.md) |
+| [`algorithms/`](./algorithms/) | Quantum algorithm prototypes, verification pipelines and classical simulation methods (21 modules) | [`algorithms/README.md`](./algorithms/README.md) |
 | [`applications/`](./applications/) | Domain applications and benchmarks: factoring, HPC, Ising models, peaked circuits, holographic tensors | per-subdirectory READMEs |
 | [`architecture/`](./architecture/) | Distributed patch architectures: Cloverleaf/Cloverfield ACE engines and SKQD pipelines | per-subdirectory READMEs |
 | [`devices/`](./devices/) | Exact-reference studies of published hardware experiments (IBM Nighthawk, Google Sycamore, Willow) | per-subdirectory READMEs |
@@ -30,6 +30,7 @@ Full specifications, backends and a verified bibliography are in [`algorithms/RE
 
 | Module | Content |
 | :--- | :--- |
+| [`aqft`](./algorithms/aqft/) | Block-wise Approximate Quantum Fourier Transform (AQFT) on PyQrack v2.33.0+ ACE (`QrackAceBackend`), exact `QrackSimulator` & `QStabilizerHybrid` export, Choi-state $|\tilde{F}_{5,2}\rangle$ syndrome prototype, and reproducible 10-cell Colab/Jupyter notebook |
 | [`er-epr`](./algorithms/er-epr/) | Traversable wormhole teleportation (ER=EPR) with a thermofield-double state and Ising scrambling in PyQrack |
 | [`hhl`](./algorithms/hhl/) | Harrow–Hassidim–Lloyd linear system solver via `qiskit_algorithms` |
 | [`noisy-shors`](./algorithms/noisy-shors/) | Shor factoring at small and large register widths with an explicit permutation oracle |

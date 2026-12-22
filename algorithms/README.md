@@ -8,10 +8,11 @@ The `algorithms/` domain of the **ThereminQ-examples** repository houses referen
 
 ## 1. Taxonomic Overview & Directory Index
 
-The twenty modules within `algorithms/` are organized into five thematic pillars according to their computational paradigm and physical domain:
+The twenty-one modules within `algorithms/` are organized into five thematic pillars according to their computational paradigm and physical domain:
 
 | Directory | Algorithmic Domain | Primary Simulation Backend(s) | Key Theoretical & Verified References |
 | :--- | :--- | :--- | :--- |
+| [`aqft/`](./aqft/) | Block-wise Approximate Quantum Fourier Transform (PyQrack ACE) | `pyqrack` (`QrackSimulator`, `QrackAceBackend`, `QStabilizerHybrid`), `numpy`, `matplotlib` | [[60]](#ref-60) `2612.05861v1`, [[22]](#ref-22) `2304.14969` |
 | [`er-epr/`](./er-epr/) | Holographic Traversable Wormhole Teleportation | `pyqrack` | [[1]](#ref-1) `1306.0533`, [[2]](#ref-2) `1608.05687`, [[3]](#ref-3) `1911.06314` |
 | [`hhl/`](./hhl/) | Harrow–Hassidim–Lloyd Linear System Solver | `qiskit`, `qiskit_algorithms` | [[4]](#ref-4) `0811.3171`, [[5]](#ref-5) `1301.2340`, [[6]](#ref-6) `1802.08227` |
 | [`noisy-shors/`](./noisy-shors/) | Integer Factorization in Resource-Scaled Regimes | `pyqrack` (optional, illustrative fallback) | [[7]](#ref-7) `quant-ph/9508027`, [[8]](#ref-8) `quant-ph/9605011`, [[9]](#ref-9) `1905.09749` |
@@ -38,6 +39,14 @@ The twenty modules within `algorithms/` are organized into five thematic pillars
 ## 2. Detailed Module Specifications
 
 ### 2.1 Fault-Tolerant & Semiclassical Primitives
+
+#### `aqft/`: Block-Wise Approximate Quantum Fourier Transform on PyQrack ACE
+*   **Files:** [`aqft_engine.py`](./aqft/aqft_engine.py), [`pyqrack_ace_aqft.ipynb`](./aqft/pyqrack_ace_aqft.ipynb), [`launch_aqft_jupyter.sh`](./aqft/launch_aqft_jupyter.sh), [`test_aqft.py`](./aqft/test_aqft.py); specification PDFs in [`aqft/Docs/`](./aqft/Docs/)
+*   **Methodology:** Translates the block-wise Approximate Quantum Fourier Transform (AQFT) of Mele, Eisert, and Bittel [[60]](#ref-60) onto **PyQrack v2.33.0+ & ACE** [[22]](#ref-22). An $n$-qubit register is partitioned into $L = \lceil n/b \rceil$ MSB-to-LSB blocks $A_1, \dots, A_L$ coupled only between adjacent blocks via overlapping pairs $W_i \widehat{F}_i^\dagger$ (Eq. B2) or direct neighbor couplings $\widehat{C}_i$ (Eq. 7), meeting the Lemma III.1 operator-norm bound $2\pi \max\{L - 2, 0\}\, 2^{-b}$.
+    *   Enforces pre-import `QRACK_*` configuration via `launch_aqft_jupyter.sh` and strict lazy `pyqrack` import with `inspect.signature` runtime adaptation across v1.x camelCase and v2.x snake_case APIs.
+    *   Maps blocks onto `QrackAceBackend` 1D patch chains (`is_1d_chain=True`, `is_torus=False`, `is_error_detection=False`, `use_crossbars=False`), restricting `out_ket()`/`in_ket()` to $n \le 18$ and verifying wide registers ($n = 20 \dots 64+$) via analytical product-state uncomputation to $|0^n\rangle$ and periodic dyadic peak overlap (`measure_shots()`, `prob()`).
+    *   Includes an adaptive Fourier-Choi state prototype ($|\tilde{F}_{5,2}\rangle$ with 1 syndrome round), `QStabilizerHybrid` Clifford+$R_Z$ export (`QUnit` disabled) via `out_to_file()` and `file_to_qiskit_circuit()`, dark-mode ASCII-only matplotlib telemetry figures, and structured JSON/CSV benchmark artifacts.
+*   **Verified References:** [[60]](#ref-60) `hexagon:2612.05861v1` (copy in [`aqft/Docs/2612.05861v1.pdf`](./aqft/Docs/2612.05861v1.pdf)), [[22]](#ref-22) [arXiv:2304.14969](https://arxiv.org/abs/2304.14969).
 
 #### `qft/`: Semiclassical Quantum Fourier Transform & QFT Condensates
 *   **Scripts:** [`qft-condensate-semiclassical.py`](./qft/qft-condensate-semiclassical.py), [`qft-cosmos-classical-condensate.py`](./qft/qft-cosmos-classical-condensate.py)
@@ -397,3 +406,5 @@ Every arXiv identifier below was checked against its official arXiv record (titl
 <a id="ref-58"></a>**[58]** T. Sedrakyan, Y. Zhang, H. Karapetyan, J. D. Baktay, H. Gharibyan *et al.*, "Quantum computational advantage in random-circuit sampling on IBM superconducting quantum computers," (2026), [arXiv:2609.28657](https://arxiv.org/abs/2609.28657).
 
 <a id="ref-59"></a>**[59]** N. M. Sundaresan *et al.*, "Meter-scale quantum interconnects between large quantum processors," (2026), [arXiv:2610.29986](https://arxiv.org/abs/2610.29986).
+
+<a id="ref-60"></a>**[60]** A. A. Mele, J. Eisert, and L. Bittel, "Optimal Approximate Quantum Fourier Transform," (Dec 22, 2026), `hexagon:2612.05861v1`; copy in [`aqft/Docs/2612.05861v1.pdf`](./aqft/Docs/2612.05861v1.pdf).

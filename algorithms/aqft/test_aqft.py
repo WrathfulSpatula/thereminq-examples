@@ -1,0 +1,273 @@
+#!/usr/bin/env python3
+"""Unit and integration tests for algorithms/aqft (lightweight CPU runs)."""
+
+from __future__ import annotations
+
+import ast
+import csv
+import json
+import math
+import os
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+import numpy as np
+
+AQFT_DIR = Path(__file__).resolve().parent
+if str(AQFT_DIR) not in sys.path:
+    sys.path.insert(0, str(AQFT_DIR))
+
+import aqft_engine  # noqa: E402
+
+
+class TestPreImportEnvAndLauncher(unittest.TestCase):
+    def test_audit_fails_when_qrack_env_missing(self) -> None:
+        code = (
+            "import os, sys\n"
+            f"sys.path.insert(0, {str(AQFT_DIR)!r})\n"
+            "for k in list(os.environ):\n"
+            "    if k.startswith('QRACK_'):\n"
+            "        os.environ.pop(k)\n"
+            "import aqft_engine\n"
+            "try:\n"
+            "    aqft_engine.audit_pre_import_env(strict=True)\n"
+            "    sys.exit(2)\n"
+            "except AssertionError:\n"
+            "    sys.exit(0)\n"
+        )
+        res = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True)
+        self.assertEqual(res.returncode, 0, f"stderr={res.stderr} stdout={res.stdout}")
+
+    def test_launch_wrapper_env_only_writes_valid_json(self) -> None:
+        wrapper = AQFT_DIR / "launch_aqft_jupyter.sh"
+        self.assertTrue(wrapper.exists())
+        self.assertTrue(os.access(wrapper, os.X_OK))
+        with tempfile.TemporaryDirectory() as td:
+            out_json = Path(td) / "env_audit.json"
+            res = subprocess.run(
+                [str(wrapper), "--env-only", "--cpu", "--out-json", str(out_json)],
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(res.returncode, 0, f"stderr={res.stderr} stdout={res.stdout}")
+            self.assertTrue(out_json.exists())
+            data = json.loads(out_json.read_text(encoding="utf-8"))
+            self.assertIn("qrack_env", data)
+            self.assertEqual(data["qrack_env"]["QRACK_DEFAULT_DEVICE"], "-1")
+            self.assertEqual(data["qrack_env"]["AQFT_USE_CPU"], "1")
+            for k in ("QRACK_MAX_PAGING_QB", "QRACK_MAX_CPU_QB", "QRACK_MAX_ALLOC_MB"):
+                self.assertIn(k, data["qrack_env"])
+
+    def test_aqft_engine_import_is_lazy(self) -> None:
+        code = (
+            f"import sys; sys.path.insert(0, {str(AQFT_DIR)!r}); "
+            "import aqft_engine; "
+            "assert 'pyqrack' not in sys.modules"
+        )
+        res = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True)
+        self.assertEqual(res.returncode, 0, res.stderr)
+
+
+class TestExactMathAndBlockAQFT(unittest.TestCase):
+    def test_partition_blocks_convention(self) -> None:
+        self.assertEqual(aqft_engine.partition_blocks(10, 4), [[6, 7, 8, 9], [2, 3, 4, 5], [0, 1]])
+        self.assertEqual(aqft_engine.partition_blocks(8, 4), [[4, 5, 6, 7], [0, 1, 2, 3]])
+        self.assertEqual(aqft_engine.partition_blocks(4, 8), [[0, 1, 2, 3]])
+
+    def test_exact_qft_and_block_eq7_eqb2_identity(self) -> None:
+        # Include non-divisible (n=7, b=3) and (n=10, b=4) plus divisible (n=8, b=4)
+        for n, b in ((4, 2), (6, 3), (7, 3), (8, 4), (10, 4)):
+            rng = np.random.default_rng(100 + n)
+            psi = rng.normal(size=1 << n) + 1j * rng.normal(size=1 << n)
+            psi /= np.linalg.norm(psi)
+
+            s_dir = aqft_engine.StatevectorRef(n, psi)
+            gp_d = [0.0]
+            aqft_engine.apply_block_aqft(s_dir, n, b, mode="direct_couplings", global_phase_acc=gp_d)
+            v_dir = np.asarray(s_dir.out_ket()) * np.exp(1j * gp_d[0])
+
+            s_ov = aqft_engine.StatevectorRef(n, psi)
+            gp_o = [0.0]
+            aqft_engine.apply_block_aqft(s_ov, n, b, mode="overlapping_pairs", global_phase_acc=gp_o)
+            v_ov = np.asarray(s_ov.out_ket()) * np.exp(1j * gp_o[0])
+
+            _, err_eq = aqft_engine._align_global_phase(v_dir, v_ov)
+            self.assertLess(err_eq, 1e-11, f"Eq.(7) != Eq.(B2) for n={n}, b={b}: {err_eq}")
+
+            # Check Lemma III.1 upper bound against exact QFT
+            s_ref = aqft_engine.StatevectorRef(n, psi)
+            gp_r = [0.0]
+            aqft_engine.apply_exact_qft(s_ref, n, global_phase_acc=gp_r)
+            v_ref = np.asarray(s_ref.out_ket()) * np.exp(1j * gp_r[0])
+
+            _, err_ref = aqft_engine._align_global_phase(v_ov, v_ref)
+            bound = aqft_engine.lemma_iii1_bound(n, b)
+            self.assertLessEqual(err_ref, max(bound, 1e-11), f"n={n}, b={b}: {err_ref} > {bound}")
+
+    def test_appendix_n_vectors_and_bit_order_numpy(self) -> None:
+        bo = aqft_engine.bit_order_self_test(use_pyqrack=False)
+        self.assertTrue(bo["all_passed"], json.dumps(bo, indent=2))
+
+    def test_analytical_product_state_uncompute(self) -> None:
+        n = 8
+        for x in (0, 1, 13, 1 << (n - 4), 173):
+            sim = aqft_engine.StatevectorRef(n)
+            aqft_engine._prepare_basis(sim, n, x)
+            aqft_engine.apply_exact_qft(sim, n)
+            phases = aqft_engine.exact_qft_basis_phases(n, x)
+            for k in range(n):
+                if abs(phases[k]) > 1e-12:
+                    sim.r(aqft_engine._LocalPauli.PauliZ, -phases[k], k)
+                sim.h(k)
+            p0 = sim.prob_perm(list(range(n)), [False] * n)
+            self.assertAlmostEqual(p0, 1.0, places=11)
+
+    def test_choi_syndrome_prototype_gain(self) -> None:
+        res = aqft_engine.run_choi_syndrome_prototype(p=5, w=2, use_pyqrack=False)
+        self.assertAlmostEqual(sum(res["syndrome_probs"]), 1.0, places=10)
+        self.assertAlmostEqual(res["ideal_control_s0_prob"], 1.0, places=10)
+        self.assertAlmostEqual(res["ideal_control_s0_fidelity"], 1.0, places=10)
+        self.assertGreater(res["imperfect_s0_fidelity"], res["raw_fidelity"])
+        self.assertGreaterEqual(
+            res["avg_fidelity_after_1_round_with_ff"],
+            res["avg_fidelity_after_1_round_no_ff"],
+        )
+        # Since w=2 preserves pi and pi/2 phases, nonzero syndromes occur on multiples of 4
+        off_support = sum(p for s, p in enumerate(res["syndrome_probs"]) if (s % 4) != 0)
+        self.assertAlmostEqual(off_support, 0.0, places=10)
+
+
+class TestPyQrackIntegration(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        if "pyqrack" not in sys.modules:
+            aqft_engine.bootstrap_colab_env(use_cpu=True, max_paging_qb=24, max_cpu_qb=24, max_alloc_mb=2048)
+        os.environ["AQFT_USE_CPU"] = "1"
+        os.environ["QRACK_DEFAULT_DEVICE"] = "-1"
+        os.environ["QRACK_OCL_DEFAULT_DEVICE"] = "-1"
+        cls.api = aqft_engine.introspect_pyqrack_api()
+
+    def test_api_introspection_contract(self) -> None:
+        self.assertTrue(self.api["has_QrackAceBackend"])
+        self.assertIn(self.api["param_convention"], ("camelCase", "snake_case"))
+        self.assertIsNotNone(self.api["QrackSimulator_methods"]["out_to_file"])
+        self.assertIsNotNone(self.api["QrackAceBackend_methods"]["measure_shots"])
+
+    def test_bit_order_self_test_pyqrack(self) -> None:
+        bo = aqft_engine.bit_order_self_test(use_pyqrack=True, is_gpu=False)
+        self.assertTrue(bo["all_passed"], json.dumps(bo, indent=2))
+
+    def test_ace_engine_n12_and_n20_guards(self) -> None:
+        eng12 = aqft_engine.AQFTAceEngine(n=12, b=4, is_gpu=False)
+        self.assertEqual(len(eng12.blocks), 3)
+        self.assertTrue(len(eng12.seam_qubits) > 0)
+        with self.assertRaises(ValueError):
+            eng12.out_ket()
+        eng12.prepare_basis_state(1)
+        eng12.run_block_aqft(mode="overlapping_pairs")
+        cl = eng12.clone()
+        self.assertEqual(cl.seam_qubits, eng12.seam_qubits)
+        ver = eng12.analytical_uncompute_and_verify(1, shots=256)
+        self.assertGreaterEqual(ver["global_p0_shots"], 0.0)
+        self.assertLessEqual(ver["global_p0_shots"], 1.0)
+
+        # Wide register n=20, b=4 (no out_ket allowed)
+        eng20 = aqft_engine.AQFTAceEngine(n=20, b=4, is_gpu=False)
+        with self.assertRaises(ValueError):
+            eng20.out_ket()
+        eng20.prepare_basis_state(1)
+        eng20.run_block_aqft(mode="overlapping_pairs")
+        ver20 = eng20.analytical_uncompute_and_verify(1, shots=128)
+        self.assertEqual(len(ver20["per_qubit_p_err"]), 20)
+
+    def test_ace_paging_guard(self) -> None:
+        with self.assertRaises(ValueError):
+            aqft_engine.AQFTAceEngine(n=32, b=16, is_gpu=False, enforce_paging_guard=True)
+
+    def test_exact_validation_suite_n8_n12(self) -> None:
+        res = aqft_engine.run_exact_validation_suite(
+            n_values=(8, 12),
+            b_map={8: [4, 8], 12: [4, 6]},
+            seed=42,
+            use_pyqrack=True,
+            is_gpu=False,
+        )
+        self.assertTrue(res["all_passed"], json.dumps(res["records"], indent=2))
+
+    def test_stabilizer_hybrid_export(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            res = aqft_engine.run_stabilizer_hybrid_export(
+                n=8,
+                b=4,
+                out_dir=td,
+                run_measurement_if_small=True,
+                shots=128,
+            )
+            self.assertTrue(res["export_ok"], f"export failed: {res['export_error']}")
+            self.assertTrue(res["file_check"]["non_empty"])
+            self.assertIsNotNone(res["t_build_ms"])
+            self.assertIsNotNone(res["t_export_ms"])
+            self.assertIn(
+                res["qiskit_roundtrip_status"],
+                ("ok", "skipped_qiskit_unavailable"),
+            )
+
+    def test_plots_and_artifacts_export(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            val_res = aqft_engine.run_exact_validation_suite(
+                n_values=(8,),
+                b_map={8: [2, 4, 8]},
+                use_pyqrack=True,
+                is_gpu=False,
+            )
+            scale_res = aqft_engine.run_scaling_benchmark(
+                n_list=(12, 16),
+                b_list=(4,),
+                shots=128,
+                is_gpu=False,
+            )
+            plots = aqft_engine.generate_telemetry_plots(val_res, scale_res, td)
+            self.assertEqual(len(plots), 3)
+            for p in plots:
+                self.assertTrue(Path(p).exists())
+                self.assertGreater(Path(p).stat().st_size, 1000)
+
+            env_audit = aqft_engine.audit_pre_import_env(strict=False)
+            bo = aqft_engine.bit_order_self_test(use_pyqrack=False)
+            choi = aqft_engine.run_choi_syndrome_prototype(p=5, w=2, use_pyqrack=False)
+            stab = aqft_engine.run_stabilizer_hybrid_export(n=8, b=4, out_dir=td, shots=64)
+            arts = aqft_engine.export_benchmark_artifacts(
+                td, env_audit, self.api, bo, choi, val_res, scale_res, stab, plots, seed=42
+            )
+            self.assertTrue(Path(arts["json"]).exists())
+            self.assertTrue(Path(arts["csv"]).exists())
+            loaded = json.loads(Path(arts["json"]).read_text(encoding="utf-8"))
+            self.assertEqual(loaded["schema_version"], "1.0")
+            with open(arts["csv"], "r", encoding="utf-8") as fh:
+                rows = list(csv.DictReader(fh))
+            self.assertEqual(len(rows), 2)
+
+
+class TestNotebookIntegrity(unittest.TestCase):
+    def test_notebook_structure_and_python_syntax(self) -> None:
+        nb_path = AQFT_DIR / "pyqrack_ace_aqft.ipynb"
+        self.assertTrue(nb_path.exists())
+        nb = json.loads(nb_path.read_text(encoding="utf-8"))
+        self.assertEqual(nb["nbformat"], 4)
+        code_cells = [c for c in nb["cells"] if c["cell_type"] == "code"]
+        self.assertEqual(len(code_cells), 10, "Expected Cells 0 through 9 (10 code cells).")
+        for idx, cell in enumerate(code_cells):
+            src = "".join(cell["source"])
+            filtered = "\n".join(
+                ln for ln in src.splitlines() if not ln.lstrip().startswith(("%", "!"))
+            )
+            ast.parse(filtered, filename=f"cell_{idx}.py")
+            # Confirm Cell numbering header
+            self.assertIn(f"Cell {idx}:", src)
+
+
+if __name__ == "__main__":
+    unittest.main()
