@@ -299,10 +299,108 @@ class TestPyQrackIntegration(unittest.TestCase):
             self.assertTrue(Path(arts["json"]).exists())
             self.assertTrue(Path(arts["csv"]).exists())
             loaded = json.loads(Path(arts["json"]).read_text(encoding="utf-8"))
-            self.assertEqual(loaded["schema_version"], "1.0")
+            self.assertEqual(loaded["schema_version"], "1.1")
             with open(arts["csv"], "r", encoding="utf-8") as fh:
                 rows = list(csv.DictReader(fh))
             self.assertEqual(len(rows), 2)
+
+    def test_ghost_loom_guards_and_clone(self) -> None:
+        eng = aqft_engine.AQFTGhostLoomEngine(n=12, b=4, ghost_max_width=8, is_gpu=False)
+        self.assertEqual(len(eng.blocks), 3)
+        self.assertTrue(len(eng.seam_qubits) > 0)
+        with self.assertRaises(ValueError):
+            eng.out_ket()
+        with self.assertRaises(ValueError):
+            eng.in_ket(np.zeros(1 << 12, dtype=np.complex128))
+        max_paging_qb = int(os.environ.get("QRACK_MAX_PAGING_QB", "24"))
+        with self.assertRaises(ValueError):
+            aqft_engine.AQFTGhostLoomEngine(
+                n=32, b=4, ghost_max_width=max_paging_qb + 2, is_gpu=False, enforce_paging_guard=True
+            )
+        eng.prepare_basis_state(1)
+        eng.run_block_aqft(mode="direct_couplings")
+        cl = eng.clone()
+        self.assertEqual(cl.chip_widths, eng.chip_widths)
+        self.assertEqual(cl.seam_qubits, eng.seam_qubits)
+        for q in eng.out_phys:
+            self.assertAlmostEqual(cl.prob(q), eng.prob(q), places=9)
+
+    def test_ghost_loom_wide_accuracy_and_periodic(self) -> None:
+        for n in (20, 32):
+            x = (1 << (n - 1)) | (1 << (n // 2)) | 1
+            eng = aqft_engine.AQFTGhostLoomEngine(n=n, b=4, ghost_max_width=8, is_gpu=False)
+            eng.prepare_basis_state(x)
+            eng.run_block_aqft(mode="direct_couplings")
+            ver = eng.analytical_uncompute_and_verify(x, shots=256)
+            self.assertGreaterEqual(ver["global_p0_shots"], 0.99, ver)
+            self.assertLess(ver["mean_p_err"], 1e-3, ver)
+
+            eng_p = aqft_engine.AQFTGhostLoomEngine(n=n, b=4, ghost_max_width=8, is_gpu=False)
+            eng_p.prepare_periodic_dyadic(3)
+            eng_p.run_block_aqft(mode="direct_couplings")
+            per = eng_p.periodic_peak_verify(3, shots=256)
+            self.assertAlmostEqual(per["peak_overlap"], 1.0, places=9, msg=str(per))
+
+    def test_ghost_loom_vs_ace_entangled_hierarchy(self) -> None:
+        ent = aqft_engine.run_ace_vs_ghost_loom_entangled_audit(n=12, b=4, is_gpu=False)
+        self.assertTrue(ent["hierarchy_passed"], json.dumps(ent, indent=2))
+
+    def test_ace_vs_ghost_loom_benchmark_and_4th_plot(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            val_res = aqft_engine.run_exact_validation_suite(
+                n_values=(8,),
+                b_map={8: [4]},
+                use_pyqrack=True,
+                is_gpu=False,
+            )
+            comp_res = aqft_engine.run_ace_vs_ghost_loom_benchmark(
+                n_list=(12, 16),
+                b_list=(4,),
+                shots=128,
+                is_gpu=False,
+            )
+            backends = {r["backend"] for r in comp_res["rows"]}
+            self.assertEqual(backends, {"ace", "ghost_loom"})
+            self.assertEqual(len(comp_res["rows"]), 4)
+            ent_res = aqft_engine.run_ace_vs_ghost_loom_entangled_audit(n=12, b=4, is_gpu=False)
+            scale_res = {
+                "rows": [r for r in comp_res["rows"] if r["backend"] == "ace"],
+                "log_log_slopes_vs_n": {},
+            }
+            plots = aqft_engine.generate_telemetry_plots(
+                val_res,
+                scale_res,
+                td,
+                comparison_result=comp_res,
+                entangled_result=ent_res,
+            )
+            self.assertEqual(len(plots), 4)
+            for p in plots:
+                self.assertTrue(Path(p).exists())
+                self.assertGreater(Path(p).stat().st_size, 1000)
+            env_audit = aqft_engine.audit_pre_import_env(strict=False)
+            bo = aqft_engine.bit_order_self_test(use_pyqrack=False)
+            choi = aqft_engine.run_choi_syndrome_prototype(p=5, w=2, use_pyqrack=False)
+            stab = aqft_engine.run_stabilizer_hybrid_export(n=8, b=4, out_dir=td, shots=64)
+            arts = aqft_engine.export_benchmark_artifacts(
+                td,
+                env_audit,
+                self.api,
+                bo,
+                choi,
+                val_res,
+                scale_res,
+                stab,
+                plots,
+                seed=42,
+                comparison_res=comp_res,
+                entangled_res=ent_res,
+            )
+            self.assertIn("comparison_csv", arts)
+            self.assertTrue(Path(arts["comparison_csv"]).exists())
+            with open(arts["comparison_csv"], "r", encoding="utf-8") as fh:
+                comp_rows = list(csv.DictReader(fh))
+            self.assertEqual(len(comp_rows), 4)
 
 
 class TestNotebookIntegrity(unittest.TestCase):

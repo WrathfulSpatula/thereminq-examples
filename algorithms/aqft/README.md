@@ -23,6 +23,7 @@ $$\|U_{n,b} - F_{2^n}\|_{\mathrm{op}} \le 2\pi \max\{L - 2, 0\}\, 2^{-b}.$$
 | Paper / Blueprint Concept | Implementation |
 | :--- | :--- |
 | Block partition $A_1, \dots, A_L$ of width $b$ | `partition_blocks(n, b)` & `AQFTAceEngine` (`is_1d_chain=True`, `is_torus=False`, `long_range_columns=b-1`) |
+| Ghost Loom multi-tile alternative (`ghost` / `mean` / `cut`) | `AQFTGhostLoomEngine` (exact `QrackSimulator` tiles, `is_tensor_network=False`, weight-ranked halo up to `ghost_max_width`, `virtual_pi=True`, `ghost_coverage` & `mean_ghost_drift` telemetry) |
 | Overlapping pairs $W_i \widehat{F}_i^\dagger$ (Eq. B2) & direct couplings (Eq. 7) | `apply_block_aqft(..., mode="overlapping_pairs" \| "direct_couplings")` |
 | Optimal $\{H, T, \mathrm{CNOT}\}$ / Clifford+$R_Z$ decomposition (Theorems I.1 & I.2) | `apply_cp()` + `run_stabilizer_hybrid_export()` (`QStabilizerHybrid`, `QUnit` disabled) |
 | Imperfect Fourier-Choi state $|\tilde{F}_{5,2}\rangle$ & syndrome extraction | `run_choi_syndrome_prototype(p=5, w=2)` (`+R_d` on `R_c`, `-S_c` on `S_d`, `s=(t-r) mod 32`) |
@@ -39,10 +40,20 @@ $$\|U_{n,b} - F_{2^n}\|_{\mathrm{op}} \le 2\pi \max\{L - 2, 0\}\, 2^{-b}.$$
 - **Pre-import env vars**: `launch_aqft_jupyter.sh` exports `QRACK_DEFAULT_DEVICE`, `QRACK_OCL_DEFAULT_DEVICE`, `QRACK_MAX_PAGING_QB`, `QRACK_MAX_CPU_QB`, and `QRACK_MAX_ALLOC_MB` before Python loads `libqrack_pinvoke.so`, writing `aqft_env_audit.json`. `aqft_engine.py` imports `pyqrack` lazily.
 - **v1.x / v2.x signature adapter**: `introspect_pyqrack_api()` inspects `QrackSimulator` and `QrackAceBackend` with `inspect.signature` and transparently maps camelCase (v1.x) and snake_case (v2.33.0+) constructor arguments.
 - **`QUnit` disabled on export**: `run_stabilizer_hybrid_export()` uses `is_near_clifford_tableau_writer=True` (v2.33.0+) or disables `isSchmidtDecompose` / `isTensorNetwork` (v1.x) so `out_to_file()` succeeds, and separates timing of unitary build, export, and measurement.
-- **Statevector guard**: `out_ket()` and `in_ket()` are strictly forbidden on `QrackAceBackend` and for `n > 18`.
+- **Statevector guard**: `out_ket()` and `in_ket()` are strictly forbidden on `QrackAceBackend`, `AQFTGhostLoomEngine`, and for `n > 18`.
 - **Exact dense validation (`QTensorNetwork` off)**: `bit_order_self_test()` and `run_exact_validation_suite()` construct `QrackSimulator` with `is_tensor_network=False` to avoid silent ~`3.3e-4` small-angle pruning by `QTensorNetwork` on 16-qubit QFT blocks (`b >= 8`).
-- **Virtual block reversal $\Pi$ (`virtual_pi=True`)**: `AQFTAceEngine` defaults to patch-aligned `ace_aligned_blocks(n, b)`, placing MSB-to-LSB blocks directly on contiguous `QrackAceBackend` patches `[i*b, min(n, (i+1)*b))` and realizing the final block reversal $\Pi$ purely by classical wire relabeling (`in_phys` / `out_phys`) with zero physical cross-patch SWAPs.
+- **Virtual block reversal $\Pi$ (`virtual_pi=True`)**: Both `AQFTAceEngine` and `AQFTGhostLoomEngine` default to patch-aligned `ace_aligned_blocks(n, b)`, placing MSB-to-LSB blocks directly on contiguous patches `[i*b, min(n, (i+1)*b))` and realizing the final block reversal $\Pi$ purely by classical wire relabeling (`in_phys` / `out_phys`) with zero physical cross-patch SWAPs.
 - **ACE defaults**: `is_error_detection=False` (avoids upstream NaN issue past ~4 cycles) and `use_crossbars=False` (preserves $O(L \cdot 2^b)$ memory scaling).
+
+### Ghost Loom Alternative (`AQFTGhostLoomEngine`)
+
+`AQFTGhostLoomEngine` provides a pure, self-contained multi-tile alternative to `QrackAceBackend` modeled on the Ghost Loom pattern used elsewhere in this repo (`algorithms/qecho/`, `architecture/squal/`). It partitions the $n$-qubit register into $L = \lceil n/b \rceil$ exact `QrackSimulator` tiles (`is_tensor_network=False`) and supports three seam modes:
+
+- **`loom_mode="ghost"` (default):** Expands each tile with a weight-ranked halo of neighboring qubits (from the Eq. (7) adjacent-block coupling graph plus any `extra_coupling_edges`) up to `ghost_max_width` (defaults to `min(2*b, QRACK_MAX_PAGING_QB)`), running cross-seam two-qubit gates exactly when endpoints share a tile and falling back to mean-field rotations with `mean_ghost_drift` tracking at the halo frontier.
+- **`loom_mode="mean"`:** No ghost qubits (`w = b`); mean-field $Z$/$X$ rotations across seams.
+- **`loom_mode="cut"`:** No ghost qubits (`w = b`); cross-seam two-qubit gates dropped entirely.
+
+It defaults to `mode="direct_couplings"` (Eq. 7, zero cross-tile SWAPs), also supports `mode="overlapping_pairs"` (Eq. B2), enforces the same `QRACK_MAX_PAGING_QB` and `out_ket()`/`in_ket()` guards as `AQFTAceEngine`, and reports `ghost_coverage` and `mean_ghost_drift` telemetry.
 
 ---
 
@@ -88,7 +99,37 @@ Log-log runtime slopes vs $O(n)$: `b=4: 1.43`, `b=6: 1.311`, `b=8: 1.668`, `b=10
 > **Note on virtual $\Pi$ & ACE seam modes:** In the pre-virtual-$\Pi$ `4ce4008` baseline above, physical cross-patch `swap()` gates scrambled `periodic_peak_overlap` to `0.0000` and induced a single-seam $\pi$-flip at $L=2$ (`n=2b`, e.g. `0.06257 ≈ 1/16` at `n=16, b=8`). Enabling `virtual_pi=True` (now the default on `AQFTAceEngine`) eliminates physical cross-patch block-reversal SWAPs:
 > - Pure Eq. (B2) `overlapping_pairs` removes the $L=2$ seam flip (`n=16, b=8`: `mean_p_err ~ 2e-5`, `p0 = 1.0`; `n=20, b=10`: `mean_p_err ~ 5e-7`, `p0 = 1.0`).
 > - Pure Eq. (7) `direct_couplings` avoids overlapping-pair cross-seam permutations and recovers periodic dyadic peaks (`peak_overlap = 1.0` deterministically on `n=16, b=8`, and `0.16–1.0` stochastically across 3 seams on `n=16, b=4` vs `0.0000` pre-virtual-$\Pi$).
-> Cell 6 exposes `ACE_MODE` (`"overlapping_pairs"` or `"direct_couplings"`) so both pure constructions can be compared cleanly.
+> Cell 6 exposes `ACE_MODE` (`"overlapping_pairs"` or `"direct_couplings"`) and `GHOST_MAX_MULT` so both pure ACE constructions and Ghost Loom can be compared cleanly.
+
+---
+
+## Verified CPU Comparison: `AQFTAceEngine` vs `AQFTGhostLoomEngine`
+
+Measured with `run_ace_vs_ghost_loom_benchmark()` (`b=4`, `shots=256`, `virtual_pi=True`, `ace_mode="overlapping_pairs"`, `loom_mode="direct_couplings"`, `ghost_max_width=8`) on CPU (`pyqrack-cpu`):
+
+| `n` | `b` | ACE (ms) | Ghost Loom (ms) | Speedup | ACE `mean_p_err` | Ghost `mean_p_err` | Peak Overlap (ACE / Ghost) | Ghost Cov |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: | :---: | ---: |
+| 12 | 4 | 52.69 | 11.06 | `4.76x` | `1.133e-01` | `4.167e-06` | `0.00` / `1.00` | `0.46` |
+| 16 | 4 | 50.14 | 14.79 | `3.39x` | `1.284e-02` | `3.137e-06` | `0.00` / `1.00` | `0.40` |
+| 20 | 4 | 70.58 | 17.59 | `4.01x` | `8.029e-02` | `4.258e-05` | `0.00` / `1.00` | `0.37` |
+| 32 | 4 | 136.44 | 28.71 | `4.75x` | `1.587e-01` | `3.137e-06` | `0.00` / `1.00` | `0.33` |
+| 64 | 4 | 339.83 | 56.32 | `6.03x` | `8.259e-02` | `1.568e-06` | `0.00` / `1.00` | `0.31` |
+
+Log-log runtime slopes vs $O(n)$: `ace_b=4: 1.205`, `ghost_loom_b=4: 0.973`.
+
+### Cross-Seam Entangled Bell-Pair Audit (`n=12, b=4`, `direct_couplings`, `virtual_pi=True`)
+
+Evaluated against an exact FP64 `StatevectorRef` baseline with Bell pairs straddling every block seam `[(k*b - 1, k*b)]` (`hierarchy_passed=True`):
+
+| Engine | Widest Tile `w` | Ghosts | Coverage | `MAE(pZ)` | `MAE(pX)` | Mean Drift | Wall (ms) |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `ace` | 4 | 0 | `0.00` | `6.245e-02` | `2.221e-01` | `0.00e+00` | 35.84 |
+| `loom_cut` | 4 | 0 | `0.00` | `7.958e-02` | `1.440e-01` | `0.00e+00` | 1.95 |
+| `loom_mean` | 4 | 0 | `0.00` | `9.732e-02` | `7.551e-02` | `0.00e+00` | 3.52 |
+| `loom_ghost_2b` | 8 | 12 | `0.47` | `3.291e-03` | `2.915e-03` | `1.94e-07` | 13.81 |
+| `loom_ghost_3b` | 12 | 16 | `0.67` | `1.080e-04` | `9.013e-08` | `8.29e-08` | 23.82 |
+
+For full GPU sweeps across `b in {4, 6, 8, 10}` and `n = 20..64`, run Cell 6 on Colab; Cell 8 generates a 4th dark-mode ASCII-only comparison figure (`aqft_ace_vs_ghost_loom.png`), and Cell 9 exports `aqft_ace_vs_ghost_loom.csv` alongside `aqft_benchmark_artifact.json` (`schema_version="1.1"`).
 
 ---
 
@@ -97,9 +138,9 @@ Log-log runtime slopes vs $O(n)$: `b=4: 1.43`, `b=6: 1.311`, `b=8: 1.668`, `b=10
 | File | Description |
 | :--- | :--- |
 | [`launch_aqft_jupyter.sh`](./launch_aqft_jupyter.sh) | Pre-launch Bash wrapper setting `QRACK_*` env vars, writing `aqft_env_audit.json`, and launching Jupyter Lab |
-| [`aqft_engine.py`](./aqft_engine.py) | Core engine, exact `StatevectorRef`, `AQFTAceEngine`, Choi-state prototype, validation/scaling suites, `QStabilizerHybrid` export, dark-mode ASCII plots, JSON/CSV artifact export, and CLI |
-| [`pyqrack_ace_aqft.ipynb`](./pyqrack_ace_aqft.ipynb) | 10-cell (Cells 0–9) reproducible Jupyter/Colab notebook matching the implementation plan |
-| [`test_aqft.py`](./test_aqft.py) | Lightweight CPU `unittest` suite validating math, guards, PyQrack ACE/stabilizer integration, plotting, artifacts, and notebook syntax |
+| [`aqft_engine.py`](./aqft_engine.py) | Core engine, exact `StatevectorRef`, `AQFTAceEngine`, `AQFTGhostLoomEngine`, Choi-state prototype, validation/scaling/comparison suites, `QStabilizerHybrid` export, 4 dark-mode ASCII plots, JSON/CSV artifact export, and CLI |
+| [`pyqrack_ace_aqft.ipynb`](./pyqrack_ace_aqft.ipynb) | 10-cell (Cells 0–9) reproducible Jupyter/Colab notebook with ACE vs Ghost Loom comparison |
+| [`test_aqft.py`](./test_aqft.py) | Lightweight CPU `unittest` suite (23 tests) validating math, guards, PyQrack ACE, Ghost Loom, stabilizer integration, plotting, artifacts, and notebook syntax |
 | [`Docs/`](./Docs/) | Attached specification PDFs (`2612.05861v1.pdf` and `PyQrack_ACE_Implementatieplan_AQFT.pdf`) |
 
 ---
@@ -119,13 +160,16 @@ Click **Open in Colab** at the top of this README. Cell 0 handles repository che
 
 ### 3. CLI & Tests
 ```bash
-# Quick smoke test (auto-bootstraps env vars)
+# Quick smoke test (ACE + Ghost Loom, auto-bootstraps env vars)
 python3 aqft_engine.py --mode smoke --cpu --bootstrap-env
 
-# Exact validation + stabilizer export + plots + JSON/CSV artifacts
+# Head-to-head ACE vs Ghost Loom scaling & entangled Bell-pair audit
+python3 aqft_engine.py --mode compare --cpu --bootstrap-env --n-list 12,16,20,32 --b-list 4 --shots 256 --ghost-max-mult 2
+
+# Exact validation + ACE vs Ghost Loom + stabilizer export + 4 plots + JSON/CSV artifacts
 python3 aqft_engine.py --mode all --cpu --bootstrap-env --n-list 12,16,20 --b-list 4,6 --out-dir ./aqft_outputs
 
-# Run unit tests
+# Run unit tests (23 tests)
 python3 -m unittest -v test_aqft.py
 ```
 

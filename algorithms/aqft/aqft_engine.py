@@ -1503,6 +1503,486 @@ class AQFTAceEngine:
 
 
 # ---------------------------------------------------------------------------
+# Ghost Loom Multi-Tile Engine (alternative to QrackAceBackend)
+# ---------------------------------------------------------------------------
+
+
+@dataclass
+class AQFTGhostLoomEngine:
+    """Multi-tile Ghost Loom / Mean-Field / Cut engine for block-wise AQFT.
+
+    Partitions the ``n``-qubit register across ``L = ceil(n / b)`` exact
+    ``QrackSimulator`` tiles (``is_tensor_network=False``), optionally
+    expanding each tile with a weight-ranked ``ghost`` halo of neighboring
+    qubits up to ``ghost_max_width``:
+      - ``"ghost"``: exact 2-qubit gates on shared tiles + mean-field fallback
+        at the halo frontier with drift tracking.
+      - ``"mean"`` : no ghost qubits (``w = b``); mean-field Z/X rotations across seams.
+      - ``"cut"``  : no ghost qubits; cross-seam 2-qubit gates dropped entirely.
+    """
+
+    n: int
+    b: int
+    loom_mode: str = "ghost"
+    ghost_hops: int = 1
+    ghost_max_width: Optional[int] = None
+    is_gpu: Optional[bool] = None
+    enforce_paging_guard: bool = True
+    virtual_pi: bool = True
+    extra_coupling_edges: Sequence[Tuple[int, int, float]] = ()
+    blocks: List[List[int]] = field(init=False)
+    in_phys: List[int] = field(init=False)
+    out_phys: List[int] = field(init=False)
+    L: int = field(init=False)
+    chip_of: List[int] = field(init=False)
+    local_of: List[int] = field(init=False)
+    chip_members: List[List[int]] = field(init=False)
+    chip_widths: List[int] = field(init=False)
+    ghost_of: Dict[int, List[Tuple[int, int]]] = field(init=False)
+    widest_tile: int = field(init=False)
+    total_ghosts: int = field(init=False)
+    seam_qubits: List[int] = field(init=False)
+    sims: List[Any] = field(init=False)
+    rss_before_mb: float = field(init=False)
+    rss_after_init_mb: float = field(init=False)
+    cross_cp: int = field(default=0, init=False)
+    ghosted_cp: int = field(default=0, init=False)
+    meanfield_cp: int = field(default=0, init=False)
+    drifts: List[float] = field(default_factory=list, init=False)
+    gate_counts: Dict[str, int] = field(default_factory=dict, init=False)
+
+    def __post_init__(self) -> None:
+        if self.loom_mode not in ("ghost", "mean", "cut"):
+            raise ValueError(
+                f"loom_mode must be 'ghost', 'mean', or 'cut'; got {self.loom_mode!r}"
+            )
+        self.rss_before_mb = _get_rss_mb()
+        max_paging_qb = int(os.environ.get("QRACK_MAX_PAGING_QB", "24"))
+        if self.ghost_max_width is None:
+            if self.loom_mode == "ghost":
+                self.ghost_max_width = min(2 * self.b, max_paging_qb)
+            else:
+                self.ghost_max_width = self.b
+        else:
+            self.ghost_max_width = int(self.ghost_max_width)
+        if self.enforce_paging_guard and self.ghost_max_width > max_paging_qb:
+            raise ValueError(
+                f"ghost_max_width={self.ghost_max_width} exceeds "
+                f"QRACK_MAX_PAGING_QB={max_paging_qb}."
+            )
+        if self.ghost_max_width < self.b:
+            self.ghost_max_width = self.b
+
+        if self.virtual_pi:
+            self.blocks, self.in_phys, self.out_phys = ace_aligned_blocks(self.n, self.b)
+        else:
+            self.blocks = partition_blocks(self.n, self.b)
+            self.in_phys = list(range(self.n))
+            self.out_phys = list(range(self.n))
+        self.L = len(self.blocks)
+
+        self.chip_of = [0] * self.n
+        self.local_of = [0] * self.n
+        self.chip_members = [list(blk) for blk in self.blocks]
+        for c, blk in enumerate(self.blocks):
+            for idx, q in enumerate(blk):
+                self.chip_of[q] = c
+                self.local_of[q] = idx
+
+        # Build Eq. (7) adjacent-block coupling weight graph + any extra edges
+        adj_w: List[Dict[int, float]] = [{} for _ in range(self.n)]
+        for i in range(self.L - 1):
+            bi, bn = self.blocks[i], self.blocks[i + 1]
+            tot = len(bi) + len(bn)
+            for p, qp in enumerate(bi):
+                for r, qr in enumerate(bn):
+                    ep = tot - (p + r)
+                    if ep > 0:
+                        w = 2.0 * math.pi / float(1 << ep)
+                        adj_w[qp][qr] = adj_w[qp].get(qr, 0.0) + w
+                        adj_w[qr][qp] = adj_w[qr].get(qp, 0.0) + w
+        for u, v, w in self.extra_coupling_edges:
+            ui, vi, wf = int(u), int(v), float(w)
+            if ui != vi:
+                adj_w[ui][vi] = adj_w[ui].get(vi, 0.0) + wf
+                adj_w[vi][ui] = adj_w[vi].get(ui, 0.0) + wf
+
+        # Assign ghost halo per tile sorted by descending coupling weight
+        self.chip_widths = [len(m) for m in self.chip_members]
+        self.ghost_of = {}
+        if self.loom_mode == "ghost" and int(self.ghost_hops) >= 1:
+            for c in range(self.L):
+                held = set(self.chip_members[c])
+                for _hop in range(int(self.ghost_hops)):
+                    scores: Dict[int, float] = {}
+                    for q in held:
+                        for nb, w in adj_w[q].items():
+                            if nb not in held:
+                                scores[nb] = scores.get(nb, 0.0) + w
+                    for nb, _ in sorted(scores.items(), key=lambda kv: (-kv[1], kv[0])):
+                        if self.chip_widths[c] >= self.ghost_max_width:
+                            break
+                        self.ghost_of.setdefault(nb, []).append((c, self.chip_widths[c]))
+                        self.chip_widths[c] += 1
+                        held.add(nb)
+
+        self.widest_tile = max(self.chip_widths) if self.chip_widths else 0
+        self.total_ghosts = sum(
+            w - len(m) for w, m in zip(self.chip_widths, self.chip_members)
+        )
+        # Boundary qubits that touch another tile (either via ghost replica or cross-tile edge)
+        seam_set = set(self.ghost_of.keys())
+        for i in range(self.L - 1):
+            seam_set.add(self.blocks[i][-1])
+            seam_set.add(self.blocks[i + 1][0])
+        self.seam_qubits = sorted(seam_set)
+
+        self.sims = [
+            make_qrack_simulator(
+                qubit_count=w,
+                is_gpu=self.is_gpu,
+                is_tensor_network=False,
+            )
+            for w in self.chip_widths
+        ]
+        self.rss_after_init_mb = _get_rss_mb()
+
+    def clone(self) -> "AQFTGhostLoomEngine":
+        """Safely clone every tile ``QrackSimulator`` via ``clone_sid``."""
+        obj = AQFTGhostLoomEngine.__new__(AQFTGhostLoomEngine)
+        obj.n = self.n
+        obj.b = self.b
+        obj.loom_mode = self.loom_mode
+        obj.ghost_hops = self.ghost_hops
+        obj.ghost_max_width = self.ghost_max_width
+        obj.is_gpu = self.is_gpu
+        obj.enforce_paging_guard = self.enforce_paging_guard
+        obj.virtual_pi = self.virtual_pi
+        obj.extra_coupling_edges = tuple(self.extra_coupling_edges)
+        obj.blocks = [list(blk) for blk in self.blocks]
+        obj.in_phys = list(self.in_phys)
+        obj.out_phys = list(self.out_phys)
+        obj.L = self.L
+        obj.chip_of = list(self.chip_of)
+        obj.local_of = list(self.local_of)
+        obj.chip_members = [list(m) for m in self.chip_members]
+        obj.chip_widths = list(self.chip_widths)
+        obj.ghost_of = {k: list(v) for k, v in self.ghost_of.items()}
+        obj.widest_tile = self.widest_tile
+        obj.total_ghosts = self.total_ghosts
+        obj.seam_qubits = list(self.seam_qubits)
+        obj.rss_before_mb = _get_rss_mb()
+        obj.sims = [clone_qrack_simulator(s) for s in self.sims]
+        obj.rss_after_init_mb = _get_rss_mb()
+        obj.cross_cp = self.cross_cp
+        obj.ghosted_cp = self.ghosted_cp
+        obj.meanfield_cp = self.meanfield_cp
+        obj.drifts = list(self.drifts)
+        obj.gate_counts = dict(self.gate_counts)
+        return obj
+
+    def out_ket(self) -> Any:
+        """Guard preventing exponential statevector extraction on tiled registers."""
+        raise ValueError(
+            "out_ket() is forbidden on AQFTGhostLoomEngine. "
+            "Use measure_shots_global(), prob(), or QrackSimulator with n <= 18."
+        )
+
+    def in_ket(self, _ket: Any) -> Any:
+        """Guard preventing exponential statevector injection on tiled registers."""
+        raise ValueError("in_ket() is forbidden on AQFTGhostLoomEngine.")
+
+    def _reps(self, q: int) -> List[Tuple[int, int]]:
+        return [(self.chip_of[q], self.local_of[q])] + self.ghost_of.get(q, [])
+
+    def _apply_1q(self, fn_name: str, q: int, *args: Any) -> None:
+        for c, lq in self._reps(q):
+            getattr(self.sims[c], fn_name)(lq, *args)
+
+    def _apply_rz(self, q: int, theta: float) -> None:
+        for c, lq in self._reps(q):
+            _apply_rz_exact(self.sims[c], lq, theta, gate_counts=self.gate_counts)
+
+    def _apply_cp(self, u: int, v: int, theta: float) -> None:
+        cu, cv = self.chip_of[u], self.chip_of[v]
+        is_cross = cu != cv
+        if is_cross:
+            self.cross_cp += 1
+            if self.loom_mode == "cut":
+                return
+        ra = dict(self._reps(u))
+        rb = dict(self._reps(v))
+        p_u: Optional[float] = None
+        p_v: Optional[float] = None
+        for c in sorted(set(ra) | set(rb)):
+            if c in ra and c in rb:
+                if is_cross:
+                    self.ghosted_cp += 1
+                apply_cp(self.sims[c], ra[c], rb[c], theta, gate_counts=self.gate_counts)
+            elif c in ra:
+                if p_v is None:
+                    p_v = float(self.sims[cv].prob(self.local_of[v]))
+                    for gc, glq in self.ghost_of.get(v, ()):
+                        self.drifts.append(abs(float(self.sims[gc].prob(glq)) - p_v))
+                self.meanfield_cp += 1
+                if abs(p_v * theta) > 1e-12:
+                    _apply_rz_exact(self.sims[c], ra[c], p_v * theta, gate_counts=self.gate_counts)
+            else:
+                if p_u is None:
+                    p_u = float(self.sims[cu].prob(self.local_of[u]))
+                    for gc, glq in self.ghost_of.get(u, ()):
+                        self.drifts.append(abs(float(self.sims[gc].prob(glq)) - p_u))
+                self.meanfield_cp += 1
+                if abs(p_u * theta) > 1e-12:
+                    _apply_rz_exact(self.sims[c], rb[c], p_u * theta, gate_counts=self.gate_counts)
+
+    def _apply_mcx(self, u: int, v: int) -> None:
+        cu, cv = self.chip_of[u], self.chip_of[v]
+        if cu != cv and self.loom_mode == "cut":
+            return
+        ra = dict(self._reps(u))
+        rb = dict(self._reps(v))
+        p_u: Optional[float] = None
+        for c in sorted(set(ra) | set(rb)):
+            if c in ra and c in rb:
+                self.sims[c].mcx([ra[c]], rb[c])
+                self.gate_counts["cnot"] = self.gate_counts.get("cnot", 0) + 1
+            elif c in rb:
+                if p_u is None:
+                    p_u = float(self.sims[cu].prob(self.local_of[u]))
+                    for gc, glq in self.ghost_of.get(u, ()):
+                        self.drifts.append(abs(float(self.sims[gc].prob(glq)) - p_u))
+                if p_u > 1e-12:
+                    pq = import_pyqrack()
+                    self.sims[c].r(pq.Pauli.PauliX, p_u * math.pi, rb[c])
+
+    def _apply_swap(self, u: int, v: int) -> None:
+        if u == v:
+            return
+        ra = dict(self._reps(u))
+        rb = dict(self._reps(v))
+        for c in sorted(set(ra) & set(rb)):
+            self.sims[c].swap(ra[c], rb[c])
+            self.gate_counts["swap"] = self.gate_counts.get("swap", 0) + 1
+
+    def _apply_qft_block(self, qubits: Sequence[int], inverse: bool = False) -> None:
+        qs = [int(q) for q in qubits]
+        s = len(qs)
+        sign = -1.0 if inverse else 1.0
+        if not inverse:
+            for j in range(s - 1, -1, -1):
+                self._apply_1q("h", qs[j])
+                self.gate_counts["h"] = self.gate_counts.get("h", 0) + 1
+                for m in range(j - 1, -1, -1):
+                    theta = sign * 2.0 * math.pi / float(1 << (j - m + 1))
+                    self._apply_cp(qs[m], qs[j], theta)
+            for k in range(s // 2):
+                self._apply_swap(qs[k], qs[s - 1 - k])
+        else:
+            for k in range(s // 2):
+                self._apply_swap(qs[k], qs[s - 1 - k])
+            for j in range(s):
+                for m in range(j):
+                    theta = sign * 2.0 * math.pi / float(1 << (j - m + 1))
+                    self._apply_cp(qs[m], qs[j], theta)
+                self._apply_1q("h", qs[j])
+                self.gate_counts["h"] = self.gate_counts.get("h", 0) + 1
+
+    def _apply_permutation(self, src_order: Sequence[int], dst_order: Sequence[int]) -> None:
+        phys_to_label = {int(q): k for k, q in enumerate(src_order)}
+        label_to_phys = {k: int(q) for k, q in enumerate(src_order)}
+        for k, target_phys in enumerate(dst_order):
+            target_phys = int(target_phys)
+            cur_phys = label_to_phys[k]
+            if cur_phys == target_phys:
+                continue
+            other_label = phys_to_label[target_phys]
+            self._apply_swap(cur_phys, target_phys)
+            phys_to_label[target_phys] = k
+            phys_to_label[cur_phys] = other_label
+            label_to_phys[k] = target_phys
+            label_to_phys[other_label] = cur_phys
+
+    def prepare_basis_state(self, x: int) -> None:
+        for q in range(self.n):
+            if (int(x) >> q) & 1:
+                self._apply_1q("x", self.in_phys[q])
+
+    def prepare_periodic_dyadic(self, period_power: int) -> int:
+        if not (0 <= period_power < self.n):
+            raise ValueError(f"period_power must be in [0, {self.n - 1}]")
+        for q in range(period_power, self.n):
+            self._apply_1q("h", self.in_phys[q])
+        return 1 << period_power
+
+    def prepare_seam_bell_pairs(self, logical_pairs: Sequence[Tuple[int, int]]) -> None:
+        for a, c in logical_pairs:
+            pa, pc = self.in_phys[int(a)], self.in_phys[int(c)]
+            self._apply_1q("h", pa)
+            self._apply_mcx(pa, pc)
+
+    def run_block_aqft(
+        self,
+        mode: str = "direct_couplings",
+        with_block_reversal: Optional[bool] = None,
+        strict_clifford_rz: bool = False,
+    ) -> Dict[str, int]:
+        del strict_clifford_rz  # Ghost Loom uses native swap on shared tiles
+        if with_block_reversal is None:
+            with_block_reversal = not self.virtual_pi
+        self.gate_counts = {}
+        self.cross_cp = 0
+        self.ghosted_cp = 0
+        self.meanfield_cp = 0
+        self.drifts = []
+
+        if self.L == 1:
+            self._apply_qft_block(self.blocks[0], inverse=False)
+            return dict(self.gate_counts)
+
+        if mode == "direct_couplings":
+            for i in range(self.L):
+                self._apply_qft_block(self.blocks[i], inverse=False)
+                if i < self.L - 1:
+                    bi, bn = self.blocks[i], self.blocks[i + 1]
+                    tot = len(bi) + len(bn)
+                    for p, qp in enumerate(bi):
+                        for r, qr in enumerate(bn):
+                            ep = tot - (p + r)
+                            if ep > 0:
+                                self._apply_cp(qp, qr, 2.0 * math.pi / float(1 << ep))
+        elif mode == "overlapping_pairs":
+            for i in range(self.L - 1):
+                if i > 0:
+                    self._apply_qft_block(self.blocks[i], inverse=True)
+                pair_qubits = self.blocks[i + 1] + self.blocks[i]
+                self._apply_qft_block(pair_qubits, inverse=False)
+                self._apply_permutation(pair_qubits, self.blocks[i] + self.blocks[i + 1])
+        else:
+            raise ValueError(f"Unknown mode: {mode!r}")
+
+        if with_block_reversal:
+            src_order = [q for blk in self.blocks for q in blk]
+            self._apply_permutation(src_order, sorted(src_order))
+        return dict(self.gate_counts)
+
+    def prob(self, q: int) -> float:
+        qi = int(q)
+        return float(self.sims[self.chip_of[qi]].prob(self.local_of[qi]))
+
+    def measure_shots_global(self, qubits: Sequence[int], shots: int) -> List[int]:
+        """Sample each tile's home qubits once and stitch into global integers."""
+        q_list = [int(q) for q in qubits]
+        n_shots = int(shots)
+        per_tile_reqs: Dict[int, List[Tuple[int, int]]] = {}
+        for out_pos, q in enumerate(q_list):
+            c = self.chip_of[q]
+            per_tile_reqs.setdefault(c, []).append((out_pos, self.local_of[q]))
+
+        out = [0] * n_shots
+        for c, reqs in per_tile_reqs.items():
+            local_qs = [lq for _, lq in reqs]
+            tile_samples = self.sims[c].measure_shots(local_qs, n_shots)
+            for s_idx, val in enumerate(tile_samples):
+                v = int(val)
+                if v == 0:
+                    continue
+                acc = out[s_idx]
+                for local_bit, (out_pos, _) in enumerate(reqs):
+                    if (v >> local_bit) & 1:
+                        acc |= 1 << out_pos
+                out[s_idx] = acc
+        return out
+
+    def ghost_telemetry(self) -> Dict[str, Any]:
+        cov = (
+            1.0
+            if self.cross_cp == 0
+            else self.ghosted_cp / float(max(1, self.ghosted_cp + self.meanfield_cp))
+        )
+        return {
+            "loom_mode": self.loom_mode,
+            "ghost_hops": int(self.ghost_hops) if self.loom_mode == "ghost" else 0,
+            "ghost_max_width": int(self.ghost_max_width or 0),
+            "widest_tile": int(self.widest_tile),
+            "total_ghosts": int(self.total_ghosts),
+            "chip_widths": [int(w) for w in self.chip_widths],
+            "cross_cp": int(self.cross_cp),
+            "ghosted_cp": int(self.ghosted_cp),
+            "meanfield_cp": int(self.meanfield_cp),
+            "ghost_coverage": round(float(cov), 4),
+            "mean_ghost_drift": float(np.mean(self.drifts)) if self.drifts else 0.0,
+        }
+
+    def measure_per_qubit_phase_errors(self, x: int) -> Dict[str, Any]:
+        ideal_phases = exact_qft_basis_phases(self.n, x)
+        cl = self.clone()
+        for k in range(self.n):
+            phys = cl.out_phys[k]
+            if abs(ideal_phases[k]) > 1e-12:
+                cl._apply_rz(phys, -ideal_phases[k])
+            cl._apply_1q("h", phys)
+        errors = [cl.prob(cl.out_phys[k]) for k in range(self.n)]
+        return {
+            "per_qubit_p_err": errors,
+            "mean_p_err": float(np.mean(errors)),
+            "max_p_err": float(np.max(errors)),
+            "seam_qubits": self.seam_qubits,
+            **self.ghost_telemetry(),
+        }
+
+    def analytical_uncompute_and_verify(
+        self,
+        x: int,
+        shots: int = 4096,
+    ) -> Dict[str, Any]:
+        ideal_phases = exact_qft_basis_phases(self.n, x)
+        for k in range(self.n):
+            phys = self.out_phys[k]
+            if abs(ideal_phases[k]) > 1e-12:
+                self._apply_rz(phys, -ideal_phases[k])
+            self._apply_1q("h", phys)
+        per_qubit_err = [self.prob(self.out_phys[k]) for k in range(self.n)]
+        samples = self.measure_shots_global(self.out_phys, int(shots))
+        p0_shots = sum(1 for s in samples if s == 0) / float(len(samples))
+        seam_set = set(self.seam_qubits)
+        seam_errs = [per_qubit_err[k] for k in range(self.n) if self.out_phys[k] in seam_set]
+        bulk_errs = [per_qubit_err[k] for k in range(self.n) if self.out_phys[k] not in seam_set]
+        return {
+            "x": int(x),
+            "shots": int(shots),
+            "global_p0_shots": p0_shots,
+            "per_qubit_p_err": per_qubit_err,
+            "mean_p_err": float(np.mean(per_qubit_err)),
+            "max_p_err": float(np.max(per_qubit_err)),
+            "mean_seam_err": float(np.mean(seam_errs)) if seam_errs else 0.0,
+            "mean_bulk_err": float(np.mean(bulk_errs)) if bulk_errs else 0.0,
+            **self.ghost_telemetry(),
+        }
+
+    def periodic_peak_verify(
+        self,
+        period_power: int,
+        shots: int = 2048,
+    ) -> Dict[str, Any]:
+        r = 1 << period_power
+        step = 1 << (self.n - period_power)
+        samples = self.measure_shots_global(self.out_phys, int(shots))
+        hits = sum(1 for s in samples if (s % step) == 0)
+        peak_overlap = hits / float(len(samples))
+        ratio = float(1 << (self.n - period_power))
+        xeb_norm = (ratio * peak_overlap - 1.0) / max(ratio - 1.0, 1.0)
+        return {
+            "period_r": r,
+            "peak_step": step,
+            "shots": int(shots),
+            "peak_overlap": peak_overlap,
+            "xeb_normalized": float(xeb_norm),
+            **self.ghost_telemetry(),
+        }
+
+
+# ---------------------------------------------------------------------------
 # Adaptive Fourier-Choi State & Syndrome Extraction Prototype (Cell 4)
 # ---------------------------------------------------------------------------
 
@@ -1951,6 +2431,298 @@ def run_scaling_benchmark(
     return {"rows": rows, "log_log_slopes_vs_n": slopes}
 
 
+def run_ace_vs_ghost_loom_entangled_audit(
+    n: int = 12,
+    b: int = 4,
+    is_gpu: bool = False,
+) -> Dict[str, Any]:
+    """Compare ACE vs Ghost Loom (cut / mean / ghost 2b / ghost 3b) on cross-seam Bell pairs.
+
+    Prepares Bell pairs straddling every block seam ``(k*b - 1, k*b)``, runs
+    pure Eq. (7) ``direct_couplings`` with virtual block reversal ``Pi``, and
+    measures ``MAE(pZ)`` and ``MAE(pX)`` against exact fp64 ``StatevectorRef``.
+    """
+    blocks, in_phys, out_phys = ace_aligned_blocks(n, b)
+    L = len(blocks)
+    seam_pairs = [(k * b - 1, k * b) for k in range(1, L)]
+    extra_edges = [(in_phys[a], in_phys[c], 10.0) for a, c in seam_pairs]
+
+    # Exact fp64 StatevectorRef baseline
+    sv = StatevectorRef(n)
+    for a, c in seam_pairs:
+        sv.h(in_phys[a])
+        sv.mcx([in_phys[a]], in_phys[c])
+    apply_block_aqft_on_blocks(sv, blocks, mode="direct_couplings", with_block_reversal=False)
+    ref_pz = np.array([sv.prob(q) for q in out_phys], dtype=np.float64)
+    sv_x = sv.clone()
+    for q in out_phys:
+        sv_x.h(q)
+    ref_px = np.array([sv_x.prob(q) for q in out_phys], dtype=np.float64)
+
+    rows: List[Dict[str, Any]] = []
+
+    # 1. QrackAceBackend (virtual_pi=True, direct_couplings)
+    t0 = time.perf_counter()
+    eng_ace = AQFTAceEngine(n=n, b=b, is_gpu=is_gpu, virtual_pi=True)
+    for a, c in seam_pairs:
+        eng_ace.backend.h(eng_ace.in_phys[a])
+        eng_ace.backend.mcx([eng_ace.in_phys[a]], eng_ace.in_phys[c])
+    eng_ace.run_block_aqft(mode="direct_couplings")
+    ace_wall_ms = (time.perf_counter() - t0) * 1000.0
+    ace_pz = np.array([float(eng_ace.backend.prob(q)) for q in eng_ace.out_phys], dtype=np.float64)
+    ace_x = eng_ace.clone()
+    for q in ace_x.out_phys:
+        ace_x.backend.h(q)
+    ace_px = np.array([float(ace_x.backend.prob(q)) for q in ace_x.out_phys], dtype=np.float64)
+    rows.append(
+        {
+            "engine": "ace",
+            "widest_tile": int(b),
+            "total_ghosts": 0,
+            "ghost_coverage": 0.0,
+            "mean_ghost_drift": 0.0,
+            "mae_pz": float(np.mean(np.abs(ace_pz - ref_pz))),
+            "mae_px": float(np.mean(np.abs(ace_px - ref_px))),
+            "wall_ms": round(ace_wall_ms, 3),
+        }
+    )
+
+    # 2. Ghost Loom variants: cut, mean, ghost (2b), ghost (3b)
+    max_paging_qb = int(os.environ.get("QRACK_MAX_PAGING_QB", "24"))
+    specs = [
+        ("loom_cut", "cut", 0, b),
+        ("loom_mean", "mean", 0, b),
+        ("loom_ghost_2b", "ghost", 1, min(2 * b, n, max_paging_qb)),
+        ("loom_ghost_3b", "ghost", 1, min(3 * b, n, max_paging_qb)),
+    ]
+    for label, lm, hops, wmax in specs:
+        t0 = time.perf_counter()
+        eng_l = AQFTGhostLoomEngine(
+            n=n,
+            b=b,
+            loom_mode=lm,
+            ghost_hops=hops,
+            ghost_max_width=wmax,
+            is_gpu=is_gpu,
+            virtual_pi=True,
+            extra_coupling_edges=extra_edges,
+        )
+        eng_l.prepare_seam_bell_pairs(seam_pairs)
+        eng_l.run_block_aqft(mode="direct_couplings")
+        wall_ms = (time.perf_counter() - t0) * 1000.0
+        pz = np.array([eng_l.prob(q) for q in eng_l.out_phys], dtype=np.float64)
+        eng_lx = eng_l.clone()
+        for q in eng_lx.out_phys:
+            eng_lx._apply_1q("h", q)
+        px = np.array([eng_lx.prob(q) for q in eng_lx.out_phys], dtype=np.float64)
+        tel = eng_l.ghost_telemetry()
+        rows.append(
+            {
+                "engine": label,
+                "widest_tile": tel["widest_tile"],
+                "total_ghosts": tel["total_ghosts"],
+                "ghost_coverage": tel["ghost_coverage"],
+                "mean_ghost_drift": tel["mean_ghost_drift"],
+                "mae_pz": float(np.mean(np.abs(pz - ref_pz))),
+                "mae_px": float(np.mean(np.abs(px - ref_px))),
+                "wall_ms": round(wall_ms, 3),
+            }
+        )
+
+    by_name = {r["engine"]: r for r in rows}
+    hierarchy_ok = bool(
+        by_name["loom_ghost_3b"]["mae_px"] <= by_name["loom_ghost_2b"]["mae_px"] + 1e-9
+        and by_name["loom_ghost_2b"]["mae_px"] < by_name["loom_mean"]["mae_px"]
+        and by_name["loom_ghost_2b"]["mae_px"] < by_name["ace"]["mae_px"]
+    )
+    return {
+        "n": int(n),
+        "b": int(b),
+        "seam_pairs": seam_pairs,
+        "rows": rows,
+        "hierarchy_passed": hierarchy_ok,
+    }
+
+
+def run_ace_vs_ghost_loom_benchmark(
+    n_list: Sequence[int] = (20, 24, 32, 48, 64),
+    b_list: Sequence[int] = (4, 6, 8, 10),
+    shots: int = 1024,
+    is_gpu: Optional[bool] = None,
+    ace_mode: str = "overlapping_pairs",
+    loom_mode: str = "direct_couplings",
+    ghost_max_mult: int = 2,
+    include_mean_cut: bool = False,
+) -> Dict[str, Any]:
+    """Head-to-head scaling benchmark comparing ``AQFTAceEngine`` vs ``AQFTGhostLoomEngine``."""
+    rows: List[Dict[str, Any]] = []
+    max_paging_qb = int(os.environ.get("QRACK_MAX_PAGING_QB", "24"))
+
+    for b in b_list:
+        if 2 * b > max_paging_qb:
+            continue
+        w_ghost = min(int(ghost_max_mult) * int(b), max_paging_qb)
+        for n in n_list:
+            L = math.ceil(n / b)
+            n_layers = max(1, 2 * L - 3)
+            x_test = ((1 << (n - 1)) | (1 << (n // 2)) | 1) & ((1 << n) - 1)
+            period_k = min(3, n - 2)
+
+            # 1. QrackAceBackend
+            rss0 = _get_rss_mb()
+            t0 = time.perf_counter()
+            eng_ace = AQFTAceEngine(n=n, b=b, is_gpu=is_gpu, virtual_pi=True)
+            eng_ace.prepare_basis_state(x_test)
+            counts_ace = eng_ace.run_block_aqft(mode=ace_mode)
+            wall_ace = (time.perf_counter() - t0) * 1000.0
+            ver_ace = eng_ace.analytical_uncompute_and_verify(x_test, shots=shots)
+            rss1 = _get_rss_mb()
+            eng_ace_p = AQFTAceEngine(n=n, b=b, is_gpu=is_gpu, virtual_pi=True)
+            eng_ace_p.prepare_periodic_dyadic(period_k)
+            eng_ace_p.run_block_aqft(mode=ace_mode)
+            per_ace = eng_ace_p.periodic_peak_verify(period_k, shots=shots)
+            rows.append(
+                {
+                    "backend": "ace",
+                    "mode": ace_mode,
+                    "n": int(n),
+                    "b": int(b),
+                    "L": int(L),
+                    "n_layers": int(n_layers),
+                    "total_gates": int(sum(counts_ace.values())),
+                    "widest_tile": int(b),
+                    "total_ghosts": 0,
+                    "ghost_coverage": 0.0,
+                    "mean_ghost_drift": 0.0,
+                    "wall_ms": round(wall_ace, 3),
+                    "ms_per_layer": round(wall_ace / float(n_layers), 3),
+                    "rss_before_mb": rss0,
+                    "rss_after_mb": rss1,
+                    "rss_delta_mb": round(rss1 - rss0, 3),
+                    "global_p0_shots": float(ver_ace["global_p0_shots"]),
+                    "mean_p_err": float(ver_ace["mean_p_err"]),
+                    "max_p_err": float(ver_ace["max_p_err"]),
+                    "mean_seam_err": float(ver_ace["mean_seam_err"]),
+                    "mean_bulk_err": float(ver_ace["mean_bulk_err"]),
+                    "periodic_peak_overlap": float(per_ace["peak_overlap"]),
+                    "periodic_xeb_norm": float(per_ace["xeb_normalized"]),
+                }
+            )
+
+            # 2. Ghost Loom (plus optional mean-field and cut baselines)
+            loom_variants: List[Tuple[str, str, int, int]] = [
+                ("ghost_loom", "ghost", 1, w_ghost),
+            ]
+            if include_mean_cut:
+                loom_variants.extend(
+                    [
+                        ("loom_mean", "mean", 0, b),
+                        ("loom_cut", "cut", 0, b),
+                    ]
+                )
+            for label, lm, hops, wmax in loom_variants:
+                rss0 = _get_rss_mb()
+                t0 = time.perf_counter()
+                eng_l = AQFTGhostLoomEngine(
+                    n=n,
+                    b=b,
+                    loom_mode=lm,
+                    ghost_hops=hops,
+                    ghost_max_width=min(wmax, n),
+                    is_gpu=is_gpu,
+                    virtual_pi=True,
+                )
+                eng_l.prepare_basis_state(x_test)
+                counts_l = eng_l.run_block_aqft(mode=loom_mode)
+                wall_l = (time.perf_counter() - t0) * 1000.0
+                ver_l = eng_l.analytical_uncompute_and_verify(x_test, shots=shots)
+                rss1 = _get_rss_mb()
+                eng_lp = AQFTGhostLoomEngine(
+                    n=n,
+                    b=b,
+                    loom_mode=lm,
+                    ghost_hops=hops,
+                    ghost_max_width=min(wmax, n),
+                    is_gpu=is_gpu,
+                    virtual_pi=True,
+                )
+                eng_lp.prepare_periodic_dyadic(period_k)
+                eng_lp.run_block_aqft(mode=loom_mode)
+                per_l = eng_lp.periodic_peak_verify(period_k, shots=shots)
+                tel = eng_l.ghost_telemetry()
+                rows.append(
+                    {
+                        "backend": label,
+                        "mode": loom_mode,
+                        "n": int(n),
+                        "b": int(b),
+                        "L": int(L),
+                        "n_layers": int(n_layers),
+                        "total_gates": int(sum(counts_l.values())),
+                        "widest_tile": tel["widest_tile"],
+                        "total_ghosts": tel["total_ghosts"],
+                        "ghost_coverage": tel["ghost_coverage"],
+                        "mean_ghost_drift": tel["mean_ghost_drift"],
+                        "wall_ms": round(wall_l, 3),
+                        "ms_per_layer": round(wall_l / float(n_layers), 3),
+                        "rss_before_mb": rss0,
+                        "rss_after_mb": rss1,
+                        "rss_delta_mb": round(rss1 - rss0, 3),
+                        "global_p0_shots": float(ver_l["global_p0_shots"]),
+                        "mean_p_err": float(ver_l["mean_p_err"]),
+                        "max_p_err": float(ver_l["max_p_err"]),
+                        "mean_seam_err": float(ver_l["mean_seam_err"]),
+                        "mean_bulk_err": float(ver_l["mean_bulk_err"]),
+                        "periodic_peak_overlap": float(per_l["peak_overlap"]),
+                        "periodic_xeb_norm": float(per_l["xeb_normalized"]),
+                    }
+                )
+
+    # Fit log-log runtime slopes vs O(n) per (backend, b)
+    slopes: Dict[str, float] = {}
+    backends = sorted({r["backend"] for r in rows})
+    for bk in backends:
+        for b in b_list:
+            sub = [r for r in rows if r["backend"] == bk and r["b"] == b and r["wall_ms"] > 0]
+            if len(sub) >= 2:
+                xs = np.log([r["n"] for r in sub])
+                ys = np.log([r["wall_ms"] for r in sub])
+                slopes[f"{bk}_b={b}"] = round(float(np.polyfit(xs, ys, 1)[0]), 3)
+
+    # Pairwise speedup & error ratios per (n, b)
+    pair_summary: List[Dict[str, Any]] = []
+    ace_map = {(r["n"], r["b"]): r for r in rows if r["backend"] == "ace"}
+    ghost_map = {(r["n"], r["b"]): r for r in rows if r["backend"] == "ghost_loom"}
+    for key in sorted(set(ace_map) & set(ghost_map)):
+        ra, rg = ace_map[key], ghost_map[key]
+        speedup = ra["wall_ms"] / max(rg["wall_ms"], 1e-9)
+        err_ratio = ra["mean_p_err"] / max(rg["mean_p_err"], 1e-16)
+        pair_summary.append(
+            {
+                "n": key[0],
+                "b": key[1],
+                "ace_wall_ms": ra["wall_ms"],
+                "ghost_wall_ms": rg["wall_ms"],
+                "ghost_speedup_vs_ace": round(float(speedup), 3),
+                "ace_mean_p_err": ra["mean_p_err"],
+                "ghost_mean_p_err": rg["mean_p_err"],
+                "ace_to_ghost_err_ratio": round(float(err_ratio), 2),
+                "ace_peak_overlap": ra["periodic_peak_overlap"],
+                "ghost_peak_overlap": rg["periodic_peak_overlap"],
+                "ghost_coverage": rg["ghost_coverage"],
+            }
+        )
+
+    return {
+        "rows": rows,
+        "log_log_slopes_vs_n": slopes,
+        "pair_summary": pair_summary,
+        "ace_mode": ace_mode,
+        "loom_mode": loom_mode,
+        "ghost_max_mult": int(ghost_max_mult),
+    }
+
+
 # ---------------------------------------------------------------------------
 # Clifford+RZ & QStabilizerHybrid Export (Cell 7)
 # ---------------------------------------------------------------------------
@@ -2091,8 +2863,10 @@ def generate_telemetry_plots(
     validation_result: Dict[str, Any],
     scaling_result: Dict[str, Any],
     out_dir: Union[str, Path],
+    comparison_result: Optional[Dict[str, Any]] = None,
+    entangled_result: Optional[Dict[str, Any]] = None,
 ) -> List[str]:
-    """Generate the 3 dark-mode, strictly ASCII-only matplotlib PNG figures."""
+    """Generate dark-mode, strictly ASCII-only matplotlib PNG telemetry figures."""
     import matplotlib  # noqa: PLC0415
 
     matplotlib.use("Agg")
@@ -2228,6 +3002,79 @@ def generate_telemetry_plots(
     plt.close(fig3)
     saved.append(str(p3))
 
+    # Figure 4 (optional): Head-to-head ACE vs Ghost Loom comparison (3 panels)
+    comp_rows = (comparison_result or {}).get("rows", [])
+    ent_rows = (entangled_result or {}).get("rows", [])
+    if comp_rows or ent_rows:
+        fig4, (ax4a, ax4b, ax4c) = plt.subplots(1, 3, figsize=(15.5, 4.6), dpi=130)
+
+        # Panel A: Wall-clock runtime vs n (ACE vs Ghost Loom)
+        by_bk_b: Dict[Tuple[str, int], List[Dict[str, Any]]] = {}
+        for r in comp_rows:
+            by_bk_b.setdefault((r["backend"], r["b"]), []).append(r)
+        for idx, ((bk, b_val), rows) in enumerate(sorted(by_bk_b.items())):
+            rows = sorted(rows, key=lambda d: d["n"])
+            ns = [d["n"] for d in rows]
+            ts = [d["wall_ms"] for d in rows]
+            es = [max(d["mean_p_err"], 1e-12) for d in rows]
+            ls = "-" if bk == "ghost_loom" else "--"
+            mk = "o" if bk == "ghost_loom" else "s"
+            c = palette[idx % len(palette)]
+            ax4a.plot(ns, ts, linestyle=ls, marker=mk, linewidth=2.0, color=c, label=f"{bk} (b={b_val})")
+            ax4b.semilogy(ns, es, linestyle=ls, marker=mk, linewidth=2.0, color=c, label=f"{bk} (b={b_val})")
+        ax4a.set_title("Runtime vs n: ACE vs Ghost Loom")
+        ax4a.set_xlabel("Register width n (qubits)")
+        ax4a.set_ylabel("Wall-clock runtime (ms)")
+        ax4a.grid(True)
+        if by_bk_b:
+            ax4a.legend(fontsize=7)
+
+        ax4b.set_title("Uncompute mean_p_err vs n (log)")
+        ax4b.set_xlabel("Register width n (qubits)")
+        ax4b.set_ylabel("Mean per-qubit error prob")
+        ax4b.grid(True)
+        if by_bk_b:
+            ax4b.legend(fontsize=7)
+
+        # Panel C: Cross-seam entangled MAE(pX) bar chart
+        if ent_rows:
+            labels = [r["engine"] for r in ent_rows]
+            maes = [r["mae_px"] for r in ent_rows]
+            bar_colors = [
+                "#3fb950" if "ghost" in lbl else ("#58a6ff" if lbl == "ace" else "#f78166")
+                for lbl in labels
+            ]
+            bars = ax4c.bar(range(len(labels)), maes, color=bar_colors, edgecolor="#30363d")
+            ax4c.set_xticks(range(len(labels)))
+            ax4c.set_xticklabels(labels, rotation=22, ha="right", fontsize=8)
+            for bar, val in zip(bars, maes):
+                ax4c.text(
+                    bar.get_x() + bar.get_width() / 2.0,
+                    val,
+                    f"{val:.1e}" if val < 0.01 else f"{val:.3f}",
+                    ha="center",
+                    va="bottom",
+                    fontsize=7,
+                )
+            ax4c.set_ylabel("MAE(pX) vs exact FP64 ref")
+        else:
+            ax4c.text(
+                0.5,
+                0.5,
+                "No entangled audit data",
+                ha="center",
+                va="center",
+                transform=ax4c.transAxes,
+            )
+        ax4c.set_title("Cross-Seam Entangled MAE(pX)")
+        ax4c.grid(True, axis="y")
+
+        fig4.tight_layout()
+        p4 = out_path / "aqft_ace_vs_ghost_loom.png"
+        fig4.savefig(p4)
+        plt.close(fig4)
+        saved.append(str(p4))
+
     return saved
 
 
@@ -2247,13 +3094,15 @@ def export_benchmark_artifacts(
     stabilizer_res: Dict[str, Any],
     plot_paths: Sequence[str],
     seed: int = 42,
+    comparison_res: Optional[Dict[str, Any]] = None,
+    entangled_res: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, str]:
     """Export all structured metrics and metadata as JSON + CSV artifacts."""
     out_path = Path(out_dir)
     out_path.mkdir(parents=True, exist_ok=True)
 
-    artifact = {
-        "schema_version": "1.0",
+    artifact: Dict[str, Any] = {
+        "schema_version": "1.1",
         "generated_utc": datetime.datetime.now(datetime.timezone.utc).isoformat(),
         "seed": seed,
         "env_audit": env_audit,
@@ -2265,6 +3114,10 @@ def export_benchmark_artifacts(
         "stabilizer_hybrid_export": stabilizer_res,
         "plot_paths": list(plot_paths),
     }
+    if comparison_res is not None:
+        artifact["ace_vs_ghost_loom_benchmark"] = comparison_res
+    if entangled_res is not None:
+        artifact["ace_vs_ghost_loom_entangled_audit"] = entangled_res
 
     json_path = out_path / "aqft_benchmark_artifact.json"
     with open(json_path, "w", encoding="utf-8") as fh:
@@ -2301,7 +3154,18 @@ def export_benchmark_artifacts(
         for row in rows:
             writer.writerow(row)
 
-    return {"json": str(json_path), "csv": str(csv_path)}
+    result_paths: Dict[str, str] = {"json": str(json_path), "csv": str(csv_path)}
+    comp_rows = (comparison_res or {}).get("rows", [])
+    if comp_rows:
+        comp_csv_path = out_path / "aqft_ace_vs_ghost_loom.csv"
+        with open(comp_csv_path, "w", encoding="utf-8", newline="") as fh:
+            writer = csv.DictWriter(fh, fieldnames=list(comp_rows[0].keys()))
+            writer.writeheader()
+            for row in comp_rows:
+                writer.writerow(row)
+        result_paths["comparison_csv"] = str(comp_csv_path)
+
+    return result_paths
 
 
 # ---------------------------------------------------------------------------
@@ -2315,11 +3179,11 @@ def _parse_int_list(s: str) -> List[int]:
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
     parser = argparse.ArgumentParser(
-        description="PyQrack ACE block-wise AQFT runner and verifier."
+        description="PyQrack ACE & Ghost Loom block-wise AQFT runner and verifier."
     )
     parser.add_argument(
         "--mode",
-        choices=("smoke", "validate", "scale", "export", "all"),
+        choices=("smoke", "validate", "scale", "compare", "export", "all"),
         default="smoke",
     )
     parser.add_argument("--cpu", action="store_true", help="Force CPU fallback.")
@@ -2328,6 +3192,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     parser.add_argument("--b-list", default="4,6", help="Comma-separated block widths for scaling.")
     parser.add_argument("--shots", type=int, default=1024)
     parser.add_argument("--seed", type=int, default=42)
+    parser.add_argument("--ghost-max-mult", type=int, default=2, help="Max Ghost Loom tile width multiplier * b.")
     parser.add_argument("--bootstrap-env", action="store_true", help="Set default QRACK_* env vars if missing.")
     args = parser.parse_args(argv)
 
@@ -2353,6 +3218,14 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             f"[smoke] ACE n=12, b=4 seams={eng.seam_qubits} "
             f"p0={ver['global_p0_shots']:.4f} mean_p_err={ver['mean_p_err']:.3e}"
         )
+        gl = AQFTGhostLoomEngine(n=12, b=4, ghost_max_width=8, is_gpu=is_gpu)
+        gl.prepare_basis_state(1)
+        gl.run_block_aqft()
+        ver_gl = gl.analytical_uncompute_and_verify(1, shots=min(args.shots, 512))
+        print(
+            f"[smoke] GhostLoom n=12, b=4 tiles={gl.chip_widths} cov={ver_gl['ghost_coverage']:.2f} "
+            f"p0={ver_gl['global_p0_shots']:.4f} mean_p_err={ver_gl['mean_p_err']:.3e}"
+        )
     else:
         bo = {}
 
@@ -2367,7 +3240,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         print(f"[validate] all_passed={val_res['all_passed']} ({len(val_res['records'])} configs)")
 
     scale_res: Dict[str, Any] = {"rows": [], "log_log_slopes_vs_n": {}}
-    if args.mode in ("scale", "all"):
+    if args.mode == "scale":
         scale_res = run_scaling_benchmark(
             n_list=_parse_int_list(args.n_list),
             b_list=_parse_int_list(args.b_list),
@@ -2375,6 +3248,36 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             is_gpu=is_gpu,
         )
         print(f"[scale] rows={len(scale_res['rows'])} slopes={scale_res['log_log_slopes_vs_n']}")
+
+    comp_res: Optional[Dict[str, Any]] = None
+    ent_res: Optional[Dict[str, Any]] = None
+    if args.mode in ("compare", "all"):
+        comp_res = run_ace_vs_ghost_loom_benchmark(
+            n_list=_parse_int_list(args.n_list),
+            b_list=_parse_int_list(args.b_list),
+            shots=args.shots,
+            is_gpu=is_gpu,
+            ghost_max_mult=args.ghost_max_mult,
+        )
+        scale_res = {
+            "rows": [r for r in comp_res["rows"] if r["backend"] == "ace"],
+            "log_log_slopes_vs_n": {
+                k.replace("ace_", ""): v
+                for k, v in comp_res["log_log_slopes_vs_n"].items()
+                if k.startswith("ace_")
+            },
+        }
+        ent_res = run_ace_vs_ghost_loom_entangled_audit(n=12, b=4, is_gpu=is_gpu)
+        print(
+            f"[compare] rows={len(comp_res['rows'])} slopes={comp_res['log_log_slopes_vs_n']} "
+            f"entangled_hierarchy_passed={ent_res['hierarchy_passed']}"
+        )
+        for ps in comp_res["pair_summary"]:
+            print(
+                f"  n={ps['n']:2d} b={ps['b']:2d}: ace={ps['ace_wall_ms']:7.2f}ms ghost={ps['ghost_wall_ms']:7.2f}ms "
+                f"({ps['ghost_speedup_vs_ace']:.2f}x) ace_err={ps['ace_mean_p_err']:.2e} "
+                f"ghost_err={ps['ghost_mean_p_err']:.2e} peak=({ps['ace_peak_overlap']:.2f}/{ps['ghost_peak_overlap']:.2f})"
+            )
 
     stab_res: Dict[str, Any] = {}
     if args.mode in ("export", "all"):
@@ -2387,7 +3290,13 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
     if args.mode == "all":
         choi_res = run_choi_syndrome_prototype(p=5, w=2, use_pyqrack=False)
-        plots = generate_telemetry_plots(val_res, scale_res, args.out_dir)
+        plots = generate_telemetry_plots(
+            val_res,
+            scale_res,
+            args.out_dir,
+            comparison_result=comp_res,
+            entangled_result=ent_res,
+        )
         artifacts = export_benchmark_artifacts(
             args.out_dir,
             env_audit,
@@ -2399,6 +3308,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             stab_res,
             plots,
             seed=args.seed,
+            comparison_res=comp_res,
+            entangled_res=ent_res,
         )
         print(f"[all] exported artifacts: {artifacts}")
 
