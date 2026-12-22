@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import json
 import math
+import traceback
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
@@ -391,12 +392,12 @@ def render_topology_and_patching_figure(
     xs_all = [p[0] for p in pos.values()]
     ys_all = [p[1] for p in pos.values()]
     dx = max(1.0, max(xs_all) - min(xs_all))
-    dy = max(1.0, max(ys_all) - min(ys_all))
+    y_span = max(ys_all) - min(ys_all)
     ax_topo.set_xlim(min(xs_all) - 0.85, max(xs_all) + 0.85)
     ax_topo.set_ylim(min(ys_all) - 0.85, max(ys_all) + 0.85)
-    if dy < 0.5:
-        ax_topo.set_ylim(-1.2, 1.2)
-    ax_topo.set_aspect("equal", adjustable="datalim")
+    if y_span < 0.5:
+        ax_topo.set_ylim(-2.2, 2.2)
+    ax_topo.set_aspect("equal", adjustable="box")
     ax_topo.set_xticks([])
     ax_topo.set_yticks([])
     for spine in ax_topo.spines.values():
@@ -910,6 +911,93 @@ def render_precision_diff_dashboard(report: Dict[str, Any]) -> Figure:
     return fig
 
 
+def format_report_summary(report: Dict[str, Any]) -> str:
+    """Format a concise multi-line KPI summary for any workbench run mode."""
+    mode = str(report.get("mode", "unknown"))
+    if mode == "single_run":
+        ginfo = report.get("graph", {})
+        meta = report.get("metadata", {})
+        metrics = report.get("metrics", {})
+        eb = metrics.get("error_budget", {})
+        ly = metrics.get("log_yield_budget", {})
+        wit = metrics.get("local_hgs_witnesses", {})
+        mem_val = eb.get("peak_worker_memory_mb")
+        mem_str = _format_mem_mb(float(mem_val)) if mem_val is not None else "n/a"
+        surv = ly.get("per_block_survival_rate")
+        if surv is None:
+            surv = ly.get("mean_block_survival_rate")
+        surv_str = f"{float(surv) * 100.0:.2f}%" if surv is not None else "n/a"
+        ppass = ly.get("conditioned_per_block_parity_pass")
+        ppass_str = f"{float(ppass) * 100.0:.2f}%" if ppass is not None else "n/a"
+        mw = wit.get("mean_witness")
+        mw_str = f"{float(mw):.4f}" if mw is not None else "n/a"
+        y_log = ly.get("log10_clean_yield")
+        y_str = f"{float(y_log):.2f}" if y_log is not None else "n/a"
+        dev = "GPU/hybrid" if meta.get("effective_is_gpu") else "CPU-pinned"
+        shots = meta.get("n_shots", report.get("shots", "?"))
+        return "\n".join([
+            f"[single_run] {ginfo.get('name', '?')} ({ginfo.get('num_physical_qubits', '?')}q phys / {ginfo.get('num_logical_qubits', '?')}q log)",
+            f"  Backend   : {meta.get('backend', '?')} ({meta.get('window_qubits', '?')}q, {dev}) | shots={shots}",
+            f"  Perf      : wall={float(eb.get('wall_s', 0.0)):.3f} s | {float(eb.get('shots_per_s', 0.0)):.2f} shots/s | {float(eb.get('ms_per_shot_per_block', 0.0)):.3f} ms/shot/blk | RAM={mem_str}",
+            f"  Physics   : survival={surv_str} | cond_parity_pass={ppass_str} | mean <K_v>={mw_str} | log10(Y)={y_str}",
+        ])
+
+    if mode == "seam_compare":
+        ginfo = report.get("graph", {})
+        rows = report.get("rows", [])
+        lines = [
+            f"[seam_compare] {ginfo.get('name', '?')} ({ginfo.get('num_physical_qubits', '?')}q phys | bond_dim={report.get('bond_dim', '?')} | shots={report.get('shots', '?')})",
+        ]
+        for r in rows:
+            eb = r.get("metrics", {}).get("error_budget", {})
+            wit = r.get("metrics", {}).get("local_hgs_witnesses", {}).get("non_ccz_witness_mean")
+            tvd = r.get("metrics", {}).get("sliding_pair_6lq", {}).get("mean_tvd")
+            wit_s = f"{float(wit):.4f}" if wit is not None else "n/a"
+            tvd_s = f"{float(tvd):.4f}" if tvd is not None else "n/a"
+            lines.append(
+                f"  {r.get('noise', '?'):18s} | {r.get('backend', '?'):16s} | "
+                f"<K_v>={wit_s} | TVD={tvd_s} | {float(eb.get('ms_per_shot_per_block', 0.0)):.3f} ms/shot/blk"
+            )
+        return "\n".join(lines)
+
+    if mode == "ablate":
+        rows = report.get("rows", [])
+        profs = list(dict.fromkeys(r.get("profile", "?") for r in rows))
+        blks = sorted(set(int(r.get("blocks", 0)) for r in rows))
+        lines = [
+            f"[ablate] topology={report.get('topology', '?')} | fppow={report.get('fppow', 5)} | shots={report.get('shots', '?')} | blocks={blks} | profiles={profs}",
+        ]
+        if blks:
+            max_b = max(blks)
+            for r in rows:
+                if int(r.get("blocks", 0)) == max_b:
+                    ly = r.get("metrics", {}).get("log_yield_budget", {})
+                    eb = r.get("metrics", {}).get("error_budget", {})
+                    lines.append(
+                        f"  B={max_b} ({r.get('physical_qubits', '?')}q) | {r.get('profile', '?'):18s} | "
+                        f"log10(Y)={float(ly.get('log10_clean_yield', 0.0)):.2f} | "
+                        f"{float(eb.get('ms_per_shot_per_block', 0.0)):.3f} ms/shot/blk"
+                    )
+        return "\n".join(lines)
+
+    if mode == "precision_diff":
+        rows = report.get("rows", [])
+        audit = report.get("deterministic_amplitude_audit", {})
+        lines = [
+            f"[precision_diff] topology={report.get('topology', '?')} | noise={report.get('noise_profile', '?')} | seed={report.get('seed', '?')}",
+            f"  2-block audit: overlap={float(audit.get('state_overlap', 0.0)):.8f} | max_phase_drift={float(audit.get('max_amplitude_phase_drift_rad', 0.0)):.3e} rad",
+        ]
+        for r in rows:
+            lines.append(
+                f"  B={r.get('blocks', '?')} | mean lnP={float(r.get('mean_log_prob_fp64', 0.0)):.2f} | "
+                f"fp32 UF={float(r.get('fp32_underflow_fraction', 0.0)) * 100.0:.1f}% | "
+                f"fp64 UF={int(r.get('fp64_underflow_count', 0))}"
+            )
+        return "\n".join(lines)
+
+    return f"[{mode}] completed ({len(report)} keys)"
+
+
 # ---------------------------------------------------------------------------
 # 3. Interactive ipywidgets Workbench (SqualWorkbench)
 # ---------------------------------------------------------------------------
@@ -923,6 +1011,7 @@ class SqualWorkbench:
 
         self._W = W
         self._updating = False
+        self._displayed = False
         self.last_result: Optional[Dict[str, Any]] = None
         self.last_figure: Optional[Figure] = None
         self.last_topology_figure: Optional[Figure] = None
@@ -1187,6 +1276,8 @@ class SqualWorkbench:
             return
         self._sync_visibility()
         self._update_status_banner()
+        if self._displayed:
+            self.refresh_topology_view()
 
     def apply_preset(self, name: str, *, refresh: bool = True) -> None:
         """Apply a named configuration preset coherently."""
@@ -1312,6 +1403,7 @@ class SqualWorkbench:
             is_gpu=bool(self.w_gpu.value),
             primitive=self.w_primitive.value,
         )
+        plt.close(fig)
         self.last_topology_figure = fig
         with self.out_topo:
             clear_output(wait=True)
@@ -1414,6 +1506,7 @@ class SqualWorkbench:
 
         if self.last_figure is not None:
             plt.close(self.last_figure)
+        plt.close(fig)
         self.last_result = report
         self.last_figure = fig
 
@@ -1436,11 +1529,11 @@ class SqualWorkbench:
             report, _ = self.run_current(display_output=True)
             with self.out_log:
                 clear_output(wait=True)
-                print(f"Completed mode='{report.get('mode')}' successfully.")
-        except Exception as exc:  # noqa: BLE001
+                print(format_report_summary(report))
+        except Exception:  # noqa: BLE001
             with self.out_log:
                 clear_output(wait=True)
-                print(f"ERROR: {exc}")
+                print(traceback.format_exc())
         finally:
             self.btn_run.disabled = False
 
@@ -1485,5 +1578,6 @@ class SqualWorkbench:
         """Render the full interactive workbench UI in Jupyter / Google Colab."""
         from IPython.display import display
 
+        self._displayed = True
         display(self.root)
         self.refresh_topology_view()

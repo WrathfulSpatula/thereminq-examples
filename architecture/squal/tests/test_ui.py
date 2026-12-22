@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import subprocess
 import sys
 from pathlib import Path
@@ -11,6 +12,7 @@ import matplotlib
 
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt  # noqa: E402
+from matplotlib._pylab_helpers import Gcf  # noqa: E402
 import pytest  # noqa: E402
 
 from architecture.squal.backends import get_backend, route_backend_and_device  # noqa: E402
@@ -20,6 +22,7 @@ from architecture.squal.runner import run_batch_parallel  # noqa: E402
 from architecture.squal.squal_ui import (  # noqa: E402
     PRESETS,
     SqualWorkbench,
+    format_report_summary,
     render_ablation_dashboard,
     render_precision_diff_dashboard,
     render_run_dashboard,
@@ -158,3 +161,74 @@ def test_squal_workbench_presets_run_and_export(tmp_path):
     for key in ("topology_png", "results_png", "results_json"):
         assert key in saved and Path(saved[key]).exists() and Path(saved[key]).stat().st_size > 100
     plt.close("all")
+
+
+def test_topology_renderer_emits_no_matplotlib_warnings(caplog):
+    cases = [
+        (chain_1d(10), "exact_12q"),
+        (ring_1d(10), "exact_24q"),
+        (ladder_2xN(10), "ghost_loom"),
+        (grid_2d(10, 10), "qrack_bridge"),
+    ]
+    with caplog.at_level(logging.WARNING, logger="matplotlib"):
+        for graph, backend in cases:
+            fig = render_topology_and_patching_figure(graph, backend)
+            fig.canvas.draw()
+            plt.close(fig)
+    warnings = [r.getMessage() for r in caplog.records if r.levelno >= logging.WARNING]
+    assert not warnings, f"Unexpected matplotlib warnings: {warnings}"
+
+
+def test_workbench_closes_figures_to_prevent_duplicate_display(tmp_path):
+    pytest.importorskip("ipywidgets")
+    plt.close("all")
+    wb = SqualWorkbench()
+    wb.w_shots.value = 4
+    wb.w_workers.value = 1
+
+    wb.refresh_topology_view()
+    assert len(Gcf.get_all_fig_managers()) == 0
+
+    report, fig = wb.run_current(display_output=False)
+    assert report["mode"] == "single_run"
+    assert fig is not None
+    assert len(Gcf.get_all_fig_managers()) == 0
+
+    saved = wb.export_outputs(str(tmp_path / "closed_export"))
+    for key in ("topology_png", "results_png", "results_json"):
+        assert key in saved and Path(saved[key]).exists() and Path(saved[key]).stat().st_size > 100
+
+
+def test_format_report_summary_single_and_seam_compare():
+    g = chain_1d(6)
+    noise = make_noise_profile("zero_loss")
+    batch = run_batch_parallel(g, "exact_12q", noise, 4, workers=1, seed=5)
+    metrics = evaluate_all_metrics(batch, g, noise)
+
+    single_report = {
+        "mode": "single_run",
+        "graph": g.to_dict(),
+        "metadata": batch.metadata,
+        "metrics": metrics,
+    }
+    txt_single = format_report_summary(single_report)
+    assert "[single_run]" in txt_single
+    assert "exact_12q" in txt_single
+    assert "shots/s" in txt_single
+    assert "log10(Y)=" in txt_single
+
+    seam_report = {
+        "mode": "seam_compare",
+        "graph": ladder_2xN(6).to_dict(),
+        "bond_dim": 4,
+        "shots": 4,
+        "rows": [
+            {"noise": "noiseless", "backend": "exact_24q", "metrics": metrics},
+            {"noise": "zero_loss", "backend": "qrack_bridge", "metrics": metrics},
+        ],
+    }
+    txt_seam = format_report_summary(seam_report)
+    assert "[seam_compare]" in txt_seam
+    assert "exact_24q" in txt_seam
+    assert "qrack_bridge" in txt_seam
+
