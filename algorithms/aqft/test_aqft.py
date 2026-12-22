@@ -197,6 +197,19 @@ class TestPyQrackIntegration(unittest.TestCase):
         )
         self.assertTrue(res["all_passed"], json.dumps(res["records"], indent=2))
 
+    def test_exact_validation_n16_b8_b10_no_qtn_artifact(self) -> None:
+        res = aqft_engine.run_exact_validation_suite(
+            n_values=(16,),
+            b_map={16: [8, 10]},
+            seed=42,
+            use_pyqrack=True,
+            is_gpu=False,
+        )
+        self.assertTrue(res["all_passed"], json.dumps(res["records"], indent=2))
+        for rec in res["records"]:
+            self.assertLess(rec["test1_zero_l2_err"], 1e-5, rec)
+            self.assertLess(rec["test2_2nm4_l2_err"], 1e-5, rec)
+
     def test_stabilizer_hybrid_export(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             res = aqft_engine.run_stabilizer_hybrid_export(

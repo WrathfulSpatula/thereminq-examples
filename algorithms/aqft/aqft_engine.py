@@ -296,12 +296,16 @@ def make_qrack_simulator(
     is_schmidt_decompose_multi: bool = False,
     near_clifford_export: bool = False,
     is_binary_decision_tree: bool = False,
+    is_tensor_network: bool = True,
 ) -> Any:
     """Create a ``QrackSimulator`` supporting both v1.x camelCase and v2.x snake_case.
 
     When ``near_clifford_export=True``, configures ``QStabilizerHybrid`` with
     ``QUnit`` (Schmidt decomposition) explicitly disabled so ``out_to_file()``
     succeeds per PyQrack v2.33.0 specification.
+
+    When ``is_tensor_network=False``, disables ``QTensorNetwork`` so exact dense
+    validation runs do not silently prune small long-range controlled phases.
     """
     pq = import_pyqrack()
     sim_cls = pq.QrackSimulator
@@ -322,6 +326,7 @@ def make_qrack_simulator(
             "isSchmidtDecompose": bool(is_schmidt_decompose),
             "isSchmidtDecomposeMulti": bool(is_schmidt_decompose_multi),
             "isBinaryDecisionTree": bool(is_binary_decision_tree),
+            "isTensorNetwork": bool(is_tensor_network),
         }
         if clone_sid > -1:
             kw["cloneSid"] = int(clone_sid)
@@ -371,6 +376,28 @@ def make_qrack_simulator(
                 False,  # is_host_pointer
                 False,  # is_sparse
             )
+        sim._throw_if_error()
+        return sim
+
+    if not is_tensor_network and clone_sid < 0:
+        from pyqrack.qrack_system import Qrack  # noqa: PLC0415
+
+        sim = sim_cls.__new__(sim_cls)
+        sim.is_pure_stabilizer = False
+        sim.sid = Qrack.qrack_lib.init_count_type(
+            int(qubit_count),
+            False,  # is_tensor_network OFF
+            bool(is_schmidt_decompose_multi),
+            bool(is_schmidt_decompose),
+            bool(is_stabilizer_hybrid),
+            bool(is_binary_decision_tree),
+            True,   # is_paged
+            False,  # is_noisy
+            True,   # is_cpu_gpu_hybrid
+            bool(is_gpu),
+            bool(os.environ.get("PYQRACK_HOST_POINTER_DEFAULT_ON")),
+            False,  # is_sparse
+        )
         sim._throw_if_error()
         return sim
 
@@ -1164,7 +1191,7 @@ def bit_order_self_test(
         pq_res: Dict[str, Any] = {}
         n = 4
         for x in (1, 1 << (n - 4)):
-            qsim = make_qrack_simulator(qubit_count=n, is_gpu=is_gpu)
+            qsim = make_qrack_simulator(qubit_count=n, is_gpu=is_gpu, is_tensor_network=False)
             _prepare_basis(qsim, n, x)
             gp = [0.0]
             apply_block_aqft(qsim, n, b=n, global_phase_acc=gp)
@@ -1175,12 +1202,12 @@ def bit_order_self_test(
 
         # Audit Qrack's native qft() vs iqft() bit-reversal + sign convention
         x_test = 1
-        q_nat = make_qrack_simulator(qubit_count=n, is_gpu=is_gpu)
+        q_nat = make_qrack_simulator(qubit_count=n, is_gpu=is_gpu, is_tensor_network=False)
         _prepare_basis(q_nat, n, x_test)
         q_nat.qft(list(range(n)))
         vec_qft = np.asarray(q_nat.out_ket(), dtype=np.complex128)
 
-        q_inat = make_qrack_simulator(qubit_count=n, is_gpu=is_gpu)
+        q_inat = make_qrack_simulator(qubit_count=n, is_gpu=is_gpu, is_tensor_network=False)
         _prepare_basis(q_inat, n, x_test)
         q_inat.iqft(list(range(n)))
         vec_iqft = np.asarray(q_inat.out_ket(), dtype=np.complex128)
@@ -1676,7 +1703,7 @@ def run_exact_validation_suite(
 
         # Exact Haar output via QrackSimulator (fast even at n=16) or StatevectorRef
         if use_pyqrack:
-            q_ref = make_qrack_simulator(qubit_count=n, is_gpu=is_gpu)
+            q_ref = make_qrack_simulator(qubit_count=n, is_gpu=is_gpu, is_tensor_network=False)
             q_ref.in_ket(haar.tolist())
             gp_ref = [0.0]
             apply_exact_qft(q_ref, n, global_phase_acc=gp_ref)
@@ -1696,7 +1723,7 @@ def run_exact_validation_suite(
 
             def _run_sv(init_ket: Optional[np.ndarray], init_x: Optional[int]) -> np.ndarray:
                 if use_pyqrack:
-                    sim = make_qrack_simulator(qubit_count=n, is_gpu=is_gpu)
+                    sim = make_qrack_simulator(qubit_count=n, is_gpu=is_gpu, is_tensor_network=False)
                     if init_ket is not None:
                         sim.in_ket(init_ket.tolist())
                     elif init_x is not None:
