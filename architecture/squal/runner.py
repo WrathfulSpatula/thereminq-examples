@@ -43,6 +43,7 @@ def _worker_loop(
     is_gpu: bool,
     bond_dim: int,
     window_qubits: Optional[int],
+    max_patch_blocks: int,
     track_log_probs: bool,
 ) -> None:
     os.environ["OMP_NUM_THREADS"] = "1"
@@ -58,6 +59,7 @@ def _worker_loop(
             is_gpu=is_gpu,
             bond_dim=bond_dim,
             window_qubits=window_qubits,
+            max_patch_blocks=max_patch_blocks,
         )
         result_q.put((-2, None, None, None, None, None, None, None, kind))
         while True:
@@ -103,6 +105,7 @@ def run_batch_parallel(
     is_gpu: bool = False,
     bond_dim: int = 4,
     window_qubits: Optional[int] = None,
+    max_patch_blocks: int = 2,
     track_log_probs: bool = False,
 ) -> ShotBatchResult:
     """Execute ``n_shots`` with width-aware CPU/GPU routing and lazy-init worker pool."""
@@ -112,6 +115,7 @@ def run_batch_parallel(
         backend_name,
         is_gpu=(is_gpu or gpu_workers > 0),
         window_qubits=window_qubits,
+        max_patch_blocks=max_patch_blocks,
     )
     resolved_backend = route["backend"]
     eff_w = route["window_qubits"]
@@ -144,6 +148,7 @@ def run_batch_parallel(
             is_gpu=eff_gpu,
             bond_dim=bond_dim,
             window_qubits=window_qubits,
+            max_patch_blocks=max_patch_blocks,
         )
         res = engine.run_shots(graph, noise, n_shots, seed=seed, track_log_probs=track_log_probs)
         res.metadata.setdefault("routing_reason", route["routing_reason"])
@@ -172,14 +177,14 @@ def run_batch_parallel(
     for _ in range(w_gpu):
         p = ctx.Process(
             target=_worker_loop,
-            args=(task_q, result_q, graph, resolved_backend, noise_dict, fppow, True, bond_dim, window_qubits, track_log_probs),
+            args=(task_q, result_q, graph, resolved_backend, noise_dict, fppow, True, bond_dim, window_qubits, max_patch_blocks, track_log_probs),
             daemon=True,
         )
         procs.append((p, "gpu"))
     for _ in range(w_cpu):
         p = ctx.Process(
             target=_worker_loop,
-            args=(task_q, result_q, graph, resolved_backend, noise_dict, fppow, False, bond_dim, window_qubits, track_log_probs),
+            args=(task_q, result_q, graph, resolved_backend, noise_dict, fppow, False, bond_dim, window_qubits, max_patch_blocks, track_log_probs),
             daemon=True,
         )
         procs.append((p, "cpu"))

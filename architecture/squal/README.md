@@ -1,8 +1,10 @@
 # `architecture/squal`: Barebone Sqale Neutral-Atom IQP Scaling Harness (80–800+ Qubits)
 
+[Open in Colab](https://colab.research.google.com/github/twobombs/thereminq-examples/blob/main/architecture/squal/squal_colab.ipynb)
+
 Dependency-minimal, topology-general extraction of the validated Sqale `[[8,3,2]]` neutral-atom IQP simulation engine from [`devices/released/squale80/`](../../devices/released/squale80/) (`arXiv:2612.14493v1`). Designed for controlled scaling studies across `B = 10..100` blocks (`80..800` physical / `30..300` logical qubits), `fp32`/`fp64` precision audits, composable noise ablations, 2D block graphs, and pluggable seam-stitching backends — with **zero plotting dependencies** and **strict lazy PyQrack/OpenCL imports**.
 
-`devices/released/squale80/` remains frozen as the reproducible `arXiv:2612.14493v1` benchmark package.
+`devices/released/squale80/` remains frozen as the reproducible `arXiv:2612.14493v1` benchmark package. For an interactive Jupyter / Google Colab UI covering all topology, patching, noise, and precision tunables with live dashboards, open [`squal_colab.ipynb`](./squal_colab.ipynb) (backed by the optional [`squal_ui.py`](./squal_ui.py) module).
 
 ---
 
@@ -11,7 +13,7 @@ Dependency-minimal, topology-general extraction of the validated Sqale `[[8,3,2]
 ```text
 architecture/squal/
 ├── README.md                  # Scaling contract, backend matrix, scorecard, CLI
-├── __init__.py                # Lazy exports (zero pyqrack import on module load)
+├── __init__.py                # Lazy exports (zero pyqrack/matplotlib/ipywidgets import on load)
 ├── code_832.py                # Stateless [[8,3,2]] operators, Fig. 2 / FT prep, Appendix C double-CZs, O(B) transfer matrices
 ├── topology.py                # BlockGraph, SeamEdge, factories (1D chain/ring, 2xN ladder, 2D grid, custom), greedy window sizing
 ├── noise.py                   # Frozen SqaleNoiseParams + 6 composable ablation profiles + analytical log-survival
@@ -26,7 +28,9 @@ architecture/squal/
 ├── metrics.py                 # 5 scalable 800q observables + gated legacy NL-XEB
 ├── runner.py                  # Lazy-init spawn worker pool, OpenCL safety, fixed steady-rate & zero-GPU-shot bench
 ├── cli.py                     # Barebone JSON-first CLI (ablate, precision-diff, seam-compare, sweep, bench)
-└── tests/                     # 21-test pytest suite across 5 modules
+├── squal_ui.py                # Optional ipywidgets + matplotlib interactive workbench & dashboard renderers
+├── squal_colab.ipynb          # Interactive Jupyter / Google Colab UI notebook
+└── tests/                     # 6-module pytest suite (incl. test_ui.py)
 ```
 
 ---

@@ -34,9 +34,11 @@ def route_backend_and_device(
     *,
     is_gpu: bool = False,
     window_qubits: Optional[int] = None,
+    max_patch_blocks: int = 2,
 ) -> Dict[str, Any]:
     """Select backend and enforce hardware routing guard (<=16q CPU-pinned, >=24q GPU-eligible)."""
     sched = compute_elimination_schedule(graph)
+    mpb = max(1, min(2, int(max_patch_blocks)))
     if requested_backend is None or requested_backend == "auto":
         backend = sched.recommended_backend
     else:
@@ -61,9 +63,12 @@ def route_backend_and_device(
             eff_w = 24
         else:
             eff_w = max(12, sched.min_exact_window_qubits)
+    elif backend == "ghost_loom":
+        eff_w = 8 * mpb + 4
+    elif backend in ("hard_cut", "mean_field_loom"):
+        eff_w = 8 * mpb
     else:
-        # Seam stitchers operate on <=16q patches (ghost_loom adds 4 ghost qubits -> <=20q).
-        eff_w = 20 if backend == "ghost_loom" else 16
+        eff_w = 16
 
     if is_gpu and eff_w >= 24:
         eff_gpu = True
@@ -91,6 +96,7 @@ def get_backend(
     is_gpu: bool = False,
     bond_dim: int = 4,
     window_qubits: Optional[int] = None,
+    max_patch_blocks: int = 2,
     device_id: Optional[int] = None,
 ) -> BlockEngine:
     """Instantiate a backend adapter by name."""
@@ -106,11 +112,11 @@ def get_backend(
     if key == "sliding_window":
         return SlidingWindowBackend(window_qubits=window_qubits, fppow=fppow, is_gpu=is_gpu, device_id=device_id)
     if key == "hard_cut":
-        return HardCutStitcher(fppow=fppow, is_gpu=False, bond_dim=bond_dim)
+        return HardCutStitcher(fppow=fppow, is_gpu=False, bond_dim=bond_dim, max_patch_blocks=max_patch_blocks)
     if key == "mean_field_loom":
-        return MeanFieldLoomStitcher(fppow=fppow, is_gpu=False, bond_dim=bond_dim)
+        return MeanFieldLoomStitcher(fppow=fppow, is_gpu=False, bond_dim=bond_dim, max_patch_blocks=max_patch_blocks)
     if key == "ghost_loom":
-        return GhostLoomStitcher(fppow=fppow, is_gpu=False, bond_dim=bond_dim)
+        return GhostLoomStitcher(fppow=fppow, is_gpu=False, bond_dim=bond_dim, max_patch_blocks=max_patch_blocks)
     if key == "qrack_bridge":
         return QrackBridgeStitcher(bond_dim=bond_dim, fppow=fppow, is_gpu=False)
     raise ValueError(f"Unknown backend {name!r}. Valid: {BACKEND_NAMES}")

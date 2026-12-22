@@ -55,7 +55,7 @@ def partition_graph(graph: BlockGraph, *, max_patch_blocks: int = 2) -> GraphPar
     used: Set[int] = set()
     patches: List[Tuple[int, ...]] = []
 
-    if graph.topology_kind == "ladder_2xN" and graph.shape is not None:
+    if graph.topology_kind == "ladder_2xN" and graph.shape is not None and max_patch_blocks >= 2:
         # Pair each rung (2*c, 2*c+1) as one 16q patch
         for c in range(graph.shape[1]):
             patches.append((2 * c, 2 * c + 1))
@@ -200,10 +200,11 @@ def _run_patched_stitcher(
     mode: str,
     seed: int = 1001,
     fppow: int = 5,
+    max_patch_blocks: int = 2,
     track_log_probs: bool = False,
 ) -> ShotBatchResult:
     """Shared execution core for hard_cut, mean_field_loom, and ghost_loom (<=16q-20q CPU patches)."""
-    part = partition_graph(graph, max_patch_blocks=2)
+    part = partition_graph(graph, max_patch_blocks=max(1, min(2, int(max_patch_blocks))))
     n_blocks = graph.num_blocks
     phases_list = [spec.phases for spec in graph.block_gates]
     cdf = noise.cz_pauli_cdf()
@@ -363,9 +364,10 @@ class HardCutStitcher:
 
     name = "hard_cut"
 
-    def __init__(self, *, fppow: int = 5, is_gpu: bool = False, bond_dim: int = 0) -> None:
+    def __init__(self, *, fppow: int = 5, is_gpu: bool = False, bond_dim: int = 0, max_patch_blocks: int = 2) -> None:
         self.fppow = int(fppow)
         self.bond_dim = int(bond_dim)
+        self.max_patch_blocks = max(1, min(2, int(max_patch_blocks)))
 
     def couple_seam(self, physical_sites: Sequence[int], p_u: Sequence[float], p_v: Sequence[float]) -> Dict[str, Any]:
         return {"action": "drop", "sites": list(physical_sites), "discarded_weight": 0.5}
@@ -380,7 +382,14 @@ class HardCutStitcher:
         track_log_probs: bool = False,
     ) -> ShotBatchResult:
         return _run_patched_stitcher(
-            graph, noise, n_shots, mode=self.name, seed=seed, fppow=self.fppow, track_log_probs=track_log_probs
+            graph,
+            noise,
+            n_shots,
+            mode=self.name,
+            seed=seed,
+            fppow=self.fppow,
+            max_patch_blocks=self.max_patch_blocks,
+            track_log_probs=track_log_probs,
         )
 
 
@@ -389,9 +398,10 @@ class MeanFieldLoomStitcher:
 
     name = "mean_field_loom"
 
-    def __init__(self, *, fppow: int = 5, is_gpu: bool = False, bond_dim: int = 0) -> None:
+    def __init__(self, *, fppow: int = 5, is_gpu: bool = False, bond_dim: int = 0, max_patch_blocks: int = 2) -> None:
         self.fppow = int(fppow)
         self.bond_dim = int(bond_dim)
+        self.max_patch_blocks = max(1, min(2, int(max_patch_blocks)))
 
     def couple_seam(self, physical_sites: Sequence[int], p_u: Sequence[float], p_v: Sequence[float]) -> Dict[str, Any]:
         return {
@@ -411,7 +421,14 @@ class MeanFieldLoomStitcher:
         track_log_probs: bool = False,
     ) -> ShotBatchResult:
         return _run_patched_stitcher(
-            graph, noise, n_shots, mode=self.name, seed=seed, fppow=self.fppow, track_log_probs=track_log_probs
+            graph,
+            noise,
+            n_shots,
+            mode=self.name,
+            seed=seed,
+            fppow=self.fppow,
+            max_patch_blocks=self.max_patch_blocks,
+            track_log_probs=track_log_probs,
         )
 
 
@@ -420,9 +437,10 @@ class GhostLoomStitcher:
 
     name = "ghost_loom"
 
-    def __init__(self, *, fppow: int = 5, is_gpu: bool = False, bond_dim: int = 0) -> None:
+    def __init__(self, *, fppow: int = 5, is_gpu: bool = False, bond_dim: int = 0, max_patch_blocks: int = 2) -> None:
         self.fppow = int(fppow)
         self.bond_dim = int(bond_dim)
+        self.max_patch_blocks = max(1, min(2, int(max_patch_blocks)))
 
     def couple_seam(self, physical_sites: Sequence[int], p_u: Sequence[float], p_v: Sequence[float]) -> Dict[str, Any]:
         return {"action": "ghost_cz", "sites": list(physical_sites), "n_ghosts": len(physical_sites)}
@@ -437,7 +455,14 @@ class GhostLoomStitcher:
         track_log_probs: bool = False,
     ) -> ShotBatchResult:
         return _run_patched_stitcher(
-            graph, noise, n_shots, mode=self.name, seed=seed, fppow=self.fppow, track_log_probs=track_log_probs
+            graph,
+            noise,
+            n_shots,
+            mode=self.name,
+            seed=seed,
+            fppow=self.fppow,
+            max_patch_blocks=self.max_patch_blocks,
+            track_log_probs=track_log_probs,
         )
 
 
