@@ -761,3 +761,57 @@ def test_plot_window_sweep_renders_8_to_28(tmp_path, monkeypatch):
     ultra_png = tmp_path / "full_sweep_8w.png"
     sg.plot_window_sweep(sweep_8, ultra_png)
     assert ultra_png.exists() and ultra_png.stat().st_size > 1000
+
+
+def test_bench_excludes_zero_gpu_shot_hybrid(monkeypatch):
+    monkeypatch.setattr(
+        sq,
+        "detect_opencl_gpus",
+        lambda: [{"index": 0, "name": "FakeGPU", "vram_gb": 40.0, "max_workers": 16}],
+    )
+    monkeypatch.setattr(os, "cpu_count", lambda: 12)
+    monkeypatch.setattr(sq, "_host_ram_gb", lambda: 128.0)
+
+    def _fake_sim(mode, n_shots, **kwargs):
+        wg = int(kwargs.get("gpu_workers", 0))
+        wc = int(kwargs.get("cpu_workers", 0))
+        if wg == 0:
+            wall = 4.38
+            stats = {
+                "wall_s": wall,
+                "init_s": 3.07,
+                "steady_s": 1.31,
+                "steady_shots_per_s": 12.2,
+                "wall_shots_per_s": n_shots / wall,
+                "gpu_shots": 0,
+                "cpu_shots": n_shots,
+            }
+        elif wc > 0:
+            wall = 4.66
+            stats = {
+                "wall_s": wall,
+                "init_s": 3.71,
+                "steady_s": 0.95,
+                "steady_shots_per_s": 16.9,
+                "wall_shots_per_s": n_shots / wall,
+                "gpu_shots": 0,
+                "cpu_shots": n_shots,
+            }
+        else:
+            wall = 9.35
+            stats = {
+                "wall_s": wall,
+                "init_s": 6.63,
+                "steady_s": 2.72,
+                "steady_shots_per_s": 5.9,
+                "wall_shots_per_s": n_shots / wall,
+                "gpu_shots": n_shots,
+                "cpu_shots": 0,
+            }
+        return None, None, wall, stats
+
+    monkeypatch.setattr(sq, "_simulate_batch_with_stats", _fake_sim)
+    res = sq.run_compute_benchmark(n_shots=16, is_gpu=True, window_qubits=24)
+    assert res["best"]["gpu_workers"] == 0
+    assert res["best"]["name"].startswith("all_cpu_")
+

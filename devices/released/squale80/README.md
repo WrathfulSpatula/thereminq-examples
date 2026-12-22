@@ -27,8 +27,9 @@ A monolithic 80-qubit statevector is infeasible once non-Clifford physical `T` /
 | [`squale80_qrack.py`](./squale80_qrack.py) | Core engine covering Phases 1–7 (`plan`, `selftest`, `validate`, `deconvolve`, `ft-prep`, `delayed-erasure`, `scale`) |
 | [`squale80_graph.py`](./squale80_graph.py) | Plotting suite rendering Figs. 4, 7, 9, Phase 7 extensions, `fig_window_sweep.png`, and `squale80_poster.png` |
 | [`squale80_colab.ipynb`](./squale80_colab.ipynb) | Google Colab CPU / OpenCL GPU runner (default **`8, 12, 16, 20, 24, 28q`** sliding-window sweep at **`10,000` shots/window**, opt-in **`30q`/`32q`** via `INCLUDE_30Q`/`INCLUDE_32Q`, plus Phase 7 campaigns) |
-| [`test_squale80.py`](./test_squale80.py) | 31-test `pytest` suite verifying code identities, double-CZs, exact supports, Tesseract decoding, Robbins CIs, calibration, configurable `8–32q` windows, `8q` separable bench/validate, 6–8 window sweep/dynamic graph labels, worker crash handling, `bench --out`, and 800q scaling |
+| [`test_squale80.py`](./test_squale80.py) | 32-test `pytest` suite verifying code identities, double-CZs, exact supports, Tesseract decoding, Robbins CIs, calibration, configurable `8–32q` windows, `8q` separable bench/validate, 6–8 window sweep/dynamic graph labels, zero-GPU-shot bench filtering, worker crash handling, `bench --out`, and 800q scaling |
 | [`squale80_poster.png`](./squale80_poster.png) | One-page validation scorecard and overview poster rendered from the full-scale 100,000-shot Colab campaign (`squale80_colab.ipynb`, commit `fdebc5e`) |
+| [`fig_window_sweep.png`](./fig_window_sweep.png) | 6-window sliding-window sweep comparison figure (`8–28q`, `10,000` shots/window, Colab A100-40GB, commit `0dd3c1b`) |
 | [`records/local_validation/`](./records/local_validation/) | Compact JSON records and rendered PNG figures from the verified local 4-vCPU validation run |
 | [`Sqale_80-Qubit_Digital_Twin_Engineering_Plan_(PyQrack).pdf`](./Sqale_80-Qubit_Digital_Twin_Engineering_Plan_(PyQrack).pdf) | Attached architecture & simulation blueprint |
 
@@ -119,6 +120,29 @@ Executed via [`squale80_colab.ipynb`](./squale80_colab.ipynb) (commit `fdebc5e`)
 | `100` | `800 / 300` | `198` | `512 KB` | `100%` | `5.8` | `7.12` |
 
 *(Colab `scale` column shows aggregate 12-worker throughput over 64 noisy shots including ~3 s spawn overhead; local column shows steady per-block linear scaling from `records/local_validation/scaling.json`.)*
+
+---
+
+## Sliding-Window Sweep Results (8–28q, 10,000 Shots/Window, Colab A100-40GB)
+
+![Sliding-Window Sweep](./fig_window_sweep.png)
+
+Executed via [`squale80_colab.ipynb`](./squale80_colab.ipynb) (commit `0dd3c1b`) on **12 vCPUs + NVIDIA A100-SXM4-40GB** (`FPPOW=5` fp32), sweeping `8, 12, 16, 20, 24, 28q` at **`10,000` shots each** for State-Prep, Mortgage QUBO, and HGS (`W ≥ 12q`), plus Phase 7 extensions at the primary `12q` window.
+
+| Window | Mode / SV / Paging | Selftest (HGS ms/shot) | Bench All-CPU / Hyb / GPU (`shots/s`) | 10k Validate Config & HGS Rate | 6LQ Marginals (S / R) | 1-blk Pass / 10-blk Joint vs Indep | Rec `r=10` / Strict `r=0` NL-XEB | Tesseract `K_X` |
+| :---: | :--- | :--- | :--- | :--- | :---: | :---: | :---: | :---: |
+| `8q` | `sep` / `2 KB` / unpaged | PASS (HGS skipped) | `311.4` (wall `4.34s`) / `419.8`* (`g/c=0/400`) / `142.7` | SP `540.3/s`, QUBO `521.6/s` (HGS skipped) | — | QUBO NL-XEB `48.5%` | — | `37.9×` |
+| **`12q` (Primary)** | `hgs` / `32 KB` / unpaged | `40/40` (`25.12 ms`) | **`233.5`** (win) / `79.5` / `59.6` | `all_cpu_12w`: **`317.6 shots/s`** (`31.49 s`) | `73.1% / 59.0%` | `58.8%` / `1.78% vs 0.92%` | `6.6% [2.0, 15.0]` / `33.3% [4.2, 77.6]` | `38.2×` |
+| `16q` | `hgs` / `512 KB` / unpaged | `40/40` (`31.25 ms`) | **`87.0`** (win) / `86.7` / `16.4` | `all_cpu_12w`: **`108.2 shots/s`** (`92.39 s`) | `71.8% / 58.1%` | `58.7%` / `1.51% vs 0.95%` | `8.6% [3.1, 17.8]` / `28.6% [1.8, 78.3]` | `38.3×` |
+| `20q` | `hgs` / `8 MB` / unpaged | `40/40` (`28.04 ms`) | **`64.4`** (win) / `40.7` / `19.6` | `all_cpu_12w`: **`145.5 shots/s`** (`68.75 s`) | `71.7% / 57.8%` | `58.7%` / `0.85% vs 0.72%` | `10.8% [4.2, 21.4]` / `0.0% [0.0, 68.4]` (`0/4`) | `38.0×` |
+| `24q` | `hgs` / `128 MB` / `QPager` | `8/8` (`34.01 ms`) | `12.2` (wall `4.38s`) / `16.9`* (`g/c=0/16`) / `5.9` | `hybrid_2g_10c`: **`32.6 shots/s`** (`306.86 s`, `g/c=1,120/8,880`) | `73.2% / 58.4%` | `58.4%` / `0.82% vs 0.81%` | `4.7% [1.0, 12.8]` / `0.0% [0.0, 68.4]` (`0/4`) | `37.3×` |
+| `28q` | `hgs` / `2 GB` / `QPager` | `2/2` (`31.27 ms`) | **`6.6`** (win) / `5.3` / `3.7` | `all_cpu_12w`: **`29.7 shots/s`** (`337.05 s`) | `72.4% / 57.5%` | `58.6%` / `1.71% vs 0.82%` | `8.6% [3.0, 18.0]` / `25.0% [1.4, 73.2]` | `43.4×` |
+
+- **`12q` is the optimal exact HGS window**: At `32 KB` fp32 (L1-resident), `12q` sustained **`317.6 shots/s`** (`31.49 s` for 10,000 HGS shots) — **`2.9×` faster than `16q`**, **`2.2×` faster than `20q`**, **`9.7×` faster than `24q`**, and **`10.7×` faster than `28q`**.
+- **Exact physics invariance across `12–28q`**: Noiseless exact support passed `100%` at every HGS window; noisy 1-block pass (`58.4%–58.8%`) and 6LQ marginals (`71.7%–73.2%` strict / `57.5%–59.0%` recovered) are statistically identical across all five HGS windows.
+- **Why `20q` beat `16q` on 10k HGS shots (`145.5` vs `108.2 shots/s`)**: `20q` triggers early non-seam `{0,3,4,7}` recycling on `active[0]` (`len(free) >= 4`) while staying unpaged (`is_paged=False`), whereas `16q` retains full 16q two-block shards across seams and `24q`/`28q` incur `QPager` paging overhead.
+- **`12q` Phase 7 speedup**: `deconvolve` ran in `~31.5 s`/config (`ρ(d=1)` `+0.65% → +5.13%`), `ft-prep` suppressed `|-++⟩_L` **`11.4×`** (`4.62% → 0.41%`) and lifted `|+++⟩_L` `91.3% → 96.1%` (`31.3 s` / `39.0 s`), and `scale` (`B = 10..100` at constant `32 KB` fp32) sustained **`16.0 → 11.5 shots/s`** (`~2×` faster than `16q` at `B = 100`).
+- **`*` Note on the `8q`/`24q` microbench artifact**: In commit `0dd3c1b`, `hybrid_2g_10c` reported a higher steady rate than `all_cpu_12w` despite finishing `0` GPU shots while CPU workers drained all shots during OpenCL JIT (with slower total wall time: `4.67 s` vs `4.34 s` at `8q`, `4.66 s` vs `4.38 s` at `24q`). [`_simulate_batch_with_stats`](./squale80_qrack.py) and [`run_compute_benchmark`](./squale80_qrack.py) now exclude pre-`t_all_ready` shots from the post-ready rate and reject zero-GPU-shot hybrid winners.
 
 ---
 

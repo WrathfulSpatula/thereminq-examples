@@ -1635,6 +1635,7 @@ def _simulate_batch_with_stats(
     ready_workers = 0
     t_first_ready: Optional[float] = None
     t_all_ready: Optional[float] = None
+    shots_at_all_ready: Optional[int] = None
     failed = False
 
     def _check_worker_health() -> None:
@@ -1645,15 +1646,16 @@ def _simulate_batch_with_stats(
                 )
 
     def _handle_message(msg: Tuple[Any, Any, Any, str]) -> None:
-        nonlocal shots_done, gpu_shots, cpu_shots, last_print, ready_workers, t_first_ready, t_all_ready
+        nonlocal shots_done, gpu_shots, cpu_shots, last_print, ready_workers, t_first_ready, t_all_ready, shots_at_all_ready
         c_idx_r, rec_r, ls_r, kind_r = msg
         if c_idx_r == -2:
             ready_workers += 1
             now_r = time.perf_counter()
             if t_first_ready is None:
                 t_first_ready = now_r
-            if ready_workers >= len(proc_info):
+            if ready_workers >= len(proc_info) and t_all_ready is None:
                 t_all_ready = now_r
+                shots_at_all_ready = shots_done
             return
         if c_idx_r == -1:
             raise RuntimeError(f"Worker ({kind_r}) failed:\n{rec_r}")
@@ -1717,14 +1719,26 @@ def _simulate_batch_with_stats(
                 pass
 
     wall = time.perf_counter() - t0
-    init_ref = t_all_ready if t_all_ready is not None else (t_first_ready if t_first_ready is not None else t0)
-    init_s = max(0.0, init_ref - t0)
-    steady_s = max(1e-6, wall - init_s) if t_first_ready is not None else max(1e-6, wall)
+    all_ready_init_s = max(0.0, t_all_ready - t0) if t_all_ready is not None else None
+    first_ready_init_s = max(0.0, t_first_ready - t0) if t_first_ready is not None else None
+    shots_after_all = (n_shots - shots_at_all_ready) if shots_at_all_ready is not None else 0
+    if all_ready_init_s is not None and shots_after_all >= max(1, n_shots // 4) and (wall - all_ready_init_s) >= 0.05:
+        init_s = all_ready_init_s
+        steady_s = max(1e-6, wall - init_s)
+        steady_shots = shots_after_all
+    elif first_ready_init_s is not None:
+        init_s = first_ready_init_s
+        steady_s = max(1e-6, wall - init_s)
+        steady_shots = n_shots
+    else:
+        init_s = 0.0
+        steady_s = max(1e-6, wall)
+        steady_shots = n_shots
     stats = {
         "wall_s": wall,
         "init_s": init_s,
         "steady_s": steady_s,
-        "steady_shots_per_s": n_shots / steady_s,
+        "steady_shots_per_s": steady_shots / steady_s,
         "wall_shots_per_s": n_shots / max(wall, 1e-9),
         "gpu_workers": w_gpu,
         "cpu_workers": w_cpu,
@@ -3001,7 +3015,9 @@ def run_compute_benchmark(
             })
 
     ok = [r for r in results if r["error"] is None and r["shots_per_s"] > 0]
-    best = max(ok, key=lambda r: r["shots_per_s"]) if ok else results[0]
+    active_ok = [r for r in ok if r["gpu_workers"] == 0 or r["gpu_shots"] > 0]
+    pool = active_ok if active_ok else ok
+    best = max(pool, key=lambda r: r["shots_per_s"]) if pool else results[0]
     return {
         "cpu_cores": cpus,
         "cpu_worker_cap": cpu_cap,
