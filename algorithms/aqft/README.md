@@ -41,7 +41,54 @@ $$\|U_{n,b} - F_{2^n}\|_{\mathrm{op}} \le 2\pi \max\{L - 2, 0\}\, 2^{-b}.$$
 - **`QUnit` disabled on export**: `run_stabilizer_hybrid_export()` uses `is_near_clifford_tableau_writer=True` (v2.33.0+) or disables `isSchmidtDecompose` / `isTensorNetwork` (v1.x) so `out_to_file()` succeeds, and separates timing of unitary build, export, and measurement.
 - **Statevector guard**: `out_ket()` and `in_ket()` are strictly forbidden on `QrackAceBackend` and for `n > 18`.
 - **Exact dense validation (`QTensorNetwork` off)**: `bit_order_self_test()` and `run_exact_validation_suite()` construct `QrackSimulator` with `is_tensor_network=False` to avoid silent ~`3.3e-4` small-angle pruning by `QTensorNetwork` on 16-qubit QFT blocks (`b >= 8`).
+- **Virtual block reversal $\Pi$ (`virtual_pi=True`)**: `AQFTAceEngine` defaults to patch-aligned `ace_aligned_blocks(n, b)`, placing MSB-to-LSB blocks directly on contiguous `QrackAceBackend` patches `[i*b, min(n, (i+1)*b))` and realizing the final block reversal $\Pi$ purely by classical wire relabeling (`in_phys` / `out_phys`) with zero physical cross-patch SWAPs.
 - **ACE defaults**: `is_error_detection=False` (avoids upstream NaN issue past ~4 cycles) and `use_crossbars=False` (preserves $O(L \cdot 2^b)$ memory scaling).
+
+---
+
+## Verified Colab OpenCL GPU Benchmark (`4ce4008`)
+
+Executed in [`pyqrack_ace_aqft.ipynb`](./pyqrack_ace_aqft.ipynb) on Google Colab (OpenCL GPU, `PyQrack 2.34.2`, 12 CPU cores, 85 GB RAM, `QRACK_MAX_PAGING_QB=24`, `QRACK_MAX_ALLOC_MB=4096`):
+
+- **Bit-Order Self-Test (Cell 2):** Exact NumPy matrix errors `3.43e-15` (`n=4`), `1.40e-14` (`n=6`), `5.79e-14` (`n=8`); Appendix N LSB phase (`22.5000 deg` = $\pi/8$) error `6.01e-16`; PyQrack gate-level `2.31e-7`.
+- **Adaptive Choi $|\tilde{F}_{5,2}\rangle$ (Cell 4):** Ideal control `P(s=0)=1.000000`, `F(s=0)=1.000000`; raw fidelity `0.542354` → post-selected `s=0` fidelity `0.594264` (**`+0.051910` gain** at `P(s=0)=0.508773`).
+- **`QStabilizerHybrid` Export (Cell 7, `n=8, b=4`):** Unitary build `3.038 ms`, `out_to_file()` `0.561 ms` (`2,413 bytes`, `65 lines`, `export_ok=True`); `file_to_qiskit_circuit()` skipped when `qiskit` is not installed.
+
+### Exact Validation Suite (Cell 5, `QTensorNetwork` off — 10/10 PASS)
+
+| `n` | `b` | `L` | Lemma III.1 Bound | `T1 \|0>` | `T2 \|2^(n-4)>` | `T3 Haar` | `ACE mean` | PASS |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | :---: |
+| 8 | 2 | 4 | `3.142e+00` | `1.440e-07` | `1.965e-07` | `3.770e-01` | `2.975e-01` | True |
+| 8 | 4 | 2 | `0.000e+00` | `1.543e-07` | `3.789e-07` | `1.665e-16` | `1.556e-01` | True |
+| 8 | 8 | 1 | `0.000e+00` | `1.602e-07` | `2.692e-07` | `1.665e-16` | `0.000e+00` | True |
+| 12 | 4 | 3 | `3.927e-01` | `3.506e-07` | `2.604e-07` | `8.089e-02` | `1.503e-01` | True |
+| 12 | 6 | 2 | `0.000e+00` | `4.396e-08` | `7.344e-07` | `1.637e-16` | `8.410e-02` | True |
+| 12 | 12 | 1 | `0.000e+00` | `8.260e-09` | `5.562e-07` | `1.637e-16` | `0.000e+00` | True |
+| 16 | 4 | 4 | `7.854e-01` | `3.076e-07` | `4.837e-07` | `1.187e-01` | `1.339e-01` | True |
+| 16 | 6 | 3 | `9.817e-02` | `1.725e-07` | `1.290e-06` | `2.084e-02` | `2.115e-01` | True |
+| 16 | 8 | 2 | `0.000e+00` | `4.307e-07` | `5.210e-07` | `0.000e+00` | `6.257e-02` | True |
+| 16 | 10 | 2 | `0.000e+00` | `3.315e-07` | `3.788e-07` | `0.000e+00` | `2.543e-02` | True |
+
+### Wide-Register Scaling (Cell 6, pre-virtual-$\Pi$ physical SWAP baseline from `4ce4008`)
+
+| `n` | `b` | `L` | Gates | Wall (ms) | ms/layer | dRSS (MB) | `p0` | `mean_err` |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 20 | 4 | 5 | 740 | 47.52 | 6.79 | 0.01 | 0.2820 | `3.651e-02` |
+| 32 | 4 | 8 | 1324 | 95.88 | 7.38 | 0.00 | 0.0002 | `7.206e-02` |
+| 64 | 4 | 16 | 2876 | 237.96 | 8.21 | 0.00 | 0.0000 | `5.660e-02` |
+| 20 | 8 | 3 | 1156 | 51.03 | 17.01 | -0.02 | 0.9749 | `1.097e-03` |
+| 64 | 8 | 8 | 5368 | 364.61 | 28.05 | 0.00 | 0.0000 | `3.126e-02` |
+| 24 | 10 | 3 | 1740 | 86.13 | 28.71 | 0.00 | 0.6804 | `1.401e-02` |
+| 32 | 10 | 4 | 2846 | 196.70 | 39.34 | -0.01 | 0.5034 | `1.969e-02` |
+| 48 | 10 | 5 | 4542 | 200.72 | 28.67 | -0.01 | 0.4846 | `1.323e-02` |
+| 64 | 10 | 7 | 6696 | 394.31 | 35.85 | 0.04 | 0.3845 | `1.209e-02` |
+
+Log-log runtime slopes vs $O(n)$: `b=4: 1.43`, `b=6: 1.311`, `b=8: 1.668`, `b=10: 1.728`.
+
+> **Note on virtual $\Pi$ & ACE seam modes:** In the pre-virtual-$\Pi$ `4ce4008` baseline above, physical cross-patch `swap()` gates scrambled `periodic_peak_overlap` to `0.0000` and induced a single-seam $\pi$-flip at $L=2$ (`n=2b`, e.g. `0.06257 ≈ 1/16` at `n=16, b=8`). Enabling `virtual_pi=True` (now the default on `AQFTAceEngine`) eliminates physical cross-patch block-reversal SWAPs:
+> - Pure Eq. (B2) `overlapping_pairs` removes the $L=2$ seam flip (`n=16, b=8`: `mean_p_err ~ 2e-5`, `p0 = 1.0`; `n=20, b=10`: `mean_p_err ~ 5e-7`, `p0 = 1.0`).
+> - Pure Eq. (7) `direct_couplings` avoids overlapping-pair cross-seam permutations and recovers periodic dyadic peaks (`peak_overlap = 1.0` deterministically on `n=16, b=8`, and `0.16–1.0` stochastically across 3 seams on `n=16, b=4` vs `0.0000` pre-virtual-$\Pi$).
+> Cell 6 exposes `ACE_MODE` (`"overlapping_pairs"` or `"direct_couplings"`) so both pure constructions can be compared cleanly.
 
 ---
 

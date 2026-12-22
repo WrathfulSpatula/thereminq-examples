@@ -830,6 +830,26 @@ def partition_blocks(n: int, b: int) -> List[List[int]]:
     return blocks
 
 
+def ace_aligned_blocks(n: int, b: int) -> Tuple[List[List[int]], List[int], List[int]]:
+    """Return patch-aligned ``(blocks, in_phys, out_phys)`` for virtual block reversal ``Pi``.
+
+    Aligns blocks ``A_1, ..., A_L`` directly with ``QrackAceBackend`` 1D patch
+    boundaries ``[i*b, min(n, (i+1)*b))`` even when ``n % b != 0``.
+      - ``in_phys`` maps logical input bit ``k`` (``0`` = LSB in ``A_L``,
+        ``n-1`` = MSB in ``A_1``) to physical ACE qubit ``in_phys[k]``.
+      - ``out_phys`` maps logical output bit ``k`` (``0`` = LSB in ``A_1``,
+        ``n-1`` = MSB in ``A_L``) directly to physical ACE qubit ``k``,
+        realizing ``Pi`` purely by classical wire relabeling (zero SWAPs).
+    """
+    if n < 1 or b < 1:
+        raise ValueError(f"Expected n >= 1, b >= 1; got n={n}, b={b}.")
+    L = math.ceil(n / b)
+    blocks = [list(range(i * b, min(n, (i + 1) * b))) for i in range(L)]
+    in_phys = [q for blk in reversed(blocks) for q in blk]
+    out_phys = list(range(n))
+    return blocks, in_phys, out_phys
+
+
 def lemma_iii1_bound(n: int, b: int) -> float:
     """Lemma III.1 (Eq. 8) operator-norm upper bound: ``2*pi*max{L-2, 0}*2**(-b)``."""
     L = math.ceil(n / b)
@@ -1000,36 +1020,34 @@ def apply_exact_qft(
     return counts
 
 
-def apply_block_aqft(
+def apply_block_aqft_on_blocks(
     sim: Any,
-    n: int,
-    b: int,
+    blocks: Sequence[Sequence[int]],
     mode: str = "overlapping_pairs",
     with_block_reversal: bool = True,
     strict_clifford_rz: bool = False,
     gate_counts: Optional[Dict[str, int]] = None,
     global_phase_acc: Optional[List[float]] = None,
 ) -> Dict[str, int]:
-    """Apply block-wise AQFT ``U_{n,b}`` from Section III / Appendix B.
+    """Apply block-wise AQFT ``U_{n,b}`` directly on an ordered block list ``[A_1, ..., A_L]``.
 
     Args:
         sim: Target simulator (``QrackSimulator``, ``QrackAceBackend``, or ``StatevectorRef``).
-        n: Register width.
-        b: Block width.
+        blocks: MSB-to-LSB blocks ``[A_1, ..., A_L]``, each internally LSB-to-MSB.
         mode:
           - ``"overlapping_pairs"`` (Eq. B2): ``(prod W_i F_i^dagger) W_1``
           - ``"direct_couplings"`` (Eq. 7): ``F_L C_{L-1} F_{L-1} ... C_1 F_1``
-        with_block_reversal: If True, append final block-order reversal ``Pi``.
+        with_block_reversal: If True, append physical block-order reversal ``Pi``.
         strict_clifford_rz: If True, emit 3-CNOT swaps (for ``QStabilizerHybrid``).
     """
     counts = gate_counts if gate_counts is not None else {}
-    blocks = partition_blocks(n, b)
-    L = len(blocks)
+    blks = [[int(q) for q in blk] for blk in blocks]
+    L = len(blks)
 
     if L == 1:
         apply_qft_block(
             sim,
-            blocks[0],
+            blks[0],
             inverse=False,
             with_reversal=True,
             strict_clifford_rz=strict_clifford_rz,
@@ -1043,7 +1061,7 @@ def apply_block_aqft(
         for i in range(L):
             apply_qft_block(
                 sim,
-                blocks[i],
+                blks[i],
                 inverse=False,
                 with_reversal=True,
                 strict_clifford_rz=strict_clifford_rz,
@@ -1053,8 +1071,8 @@ def apply_block_aqft(
             if i < L - 1:
                 apply_block_coupling(
                     sim,
-                    blocks[i],
-                    blocks[i + 1],
+                    blks[i],
+                    blks[i + 1],
                     sign=1.0,
                     gate_counts=counts,
                     global_phase_acc=global_phase_acc,
@@ -1066,7 +1084,7 @@ def apply_block_aqft(
             if i > 0:
                 apply_qft_block(
                     sim,
-                    blocks[i],
+                    blks[i],
                     inverse=True,
                     with_reversal=True,
                     strict_clifford_rz=strict_clifford_rz,
@@ -1074,7 +1092,7 @@ def apply_block_aqft(
                     global_phase_acc=global_phase_acc,
                 )
             # Pair register in LSB-to-MSB order: A_{i+1} (LSB) + A_i (MSB)
-            pair_qubits = blocks[i + 1] + blocks[i]
+            pair_qubits = blks[i + 1] + blks[i]
             apply_qft_block(
                 sim,
                 pair_qubits,
@@ -1087,11 +1105,11 @@ def apply_block_aqft(
             # Undo pair block exchange Pi_{a_i, a_{i+1}}:
             # After F_{a_i+a_{i+1}}, output j (width a_i) sits at pair_qubits[:a_i]
             # and output k (width a_{i+1}) sits at pair_qubits[a_i:].
-            # Move j -> blocks[i] and k -> blocks[i+1] (handles unequal block widths).
+            # Move j -> blks[i] and k -> blks[i+1] (handles unequal block widths).
             apply_qubit_permutation(
                 sim,
                 pair_qubits,
-                blocks[i] + blocks[i + 1],
+                blks[i] + blks[i + 1],
                 strict_clifford_rz,
                 counts,
             )
@@ -1099,8 +1117,31 @@ def apply_block_aqft(
         raise ValueError(f"Unknown mode: {mode!r}")
 
     if with_block_reversal:
-        apply_block_reversal(sim, blocks, strict_clifford_rz, counts)
+        apply_block_reversal(sim, blks, strict_clifford_rz, counts)
     return counts
+
+
+def apply_block_aqft(
+    sim: Any,
+    n: int,
+    b: int,
+    mode: str = "overlapping_pairs",
+    with_block_reversal: bool = True,
+    strict_clifford_rz: bool = False,
+    gate_counts: Optional[Dict[str, int]] = None,
+    global_phase_acc: Optional[List[float]] = None,
+) -> Dict[str, int]:
+    """Apply block-wise AQFT ``U_{n,b}`` from Section III / Appendix B."""
+    blocks = partition_blocks(n, b)
+    return apply_block_aqft_on_blocks(
+        sim,
+        blocks,
+        mode=mode,
+        with_block_reversal=with_block_reversal,
+        strict_clifford_rz=strict_clifford_rz,
+        gate_counts=gate_counts,
+        global_phase_acc=global_phase_acc,
+    )
 
 
 def _prepare_basis(sim: Any, n: int, x: int) -> None:
@@ -1262,8 +1303,11 @@ class AQFTAceEngine:
     is_error_detection: bool = False
     use_crossbars: bool = False
     enforce_paging_guard: bool = True
+    virtual_pi: bool = True
     backend: Any = field(init=False)
     blocks: List[List[int]] = field(init=False)
+    in_phys: List[int] = field(init=False)
+    out_phys: List[int] = field(init=False)
     seam_qubits: List[int] = field(init=False)
     rss_before_mb: float = field(init=False)
     rss_after_init_mb: float = field(init=False)
@@ -1271,7 +1315,12 @@ class AQFTAceEngine:
 
     def __post_init__(self) -> None:
         self.rss_before_mb = _get_rss_mb()
-        self.blocks = partition_blocks(self.n, self.b)
+        if self.virtual_pi:
+            self.blocks, self.in_phys, self.out_phys = ace_aligned_blocks(self.n, self.b)
+        else:
+            self.blocks = partition_blocks(self.n, self.b)
+            self.in_phys = list(range(self.n))
+            self.out_phys = list(range(self.n))
         self.backend = make_qrack_ace(
             qubit_count=self.n,
             block_width=self.b,
@@ -1299,7 +1348,10 @@ class AQFTAceEngine:
         obj.is_error_detection = self.is_error_detection
         obj.use_crossbars = self.use_crossbars
         obj.enforce_paging_guard = self.enforce_paging_guard
+        obj.virtual_pi = self.virtual_pi
         obj.blocks = [list(blk) for blk in self.blocks]
+        obj.in_phys = list(self.in_phys)
+        obj.out_phys = list(self.out_phys)
         obj.seam_qubits = list(self.seam_qubits)
         obj.rss_before_mb = _get_rss_mb()
         obj.backend = self.backend.clone()
@@ -1321,12 +1373,14 @@ class AQFTAceEngine:
         )
 
     def prepare_basis_state(self, x: int) -> None:
-        _prepare_basis(self.backend, self.n, x)
+        for q in range(self.n):
+            if (int(x) >> q) & 1:
+                self.backend.x(self.in_phys[q])
 
     def prepare_periodic_dyadic(self, period_power: int) -> int:
         """Prepare uniform superposition over multiples of ``r = 2**period_power``.
 
-        On an ``n``-qubit register this is simply ``H`` on qubits
+        On an ``n``-qubit register this is simply ``H`` on logical qubits
         ``[period_power, ..., n - 1]`` (zero entanglement, exact at any ``n``).
         The exact QFT maps this to a uniform superposition over multiples of
         ``2**(n - period_power)`` (``r`` frequency peaks).
@@ -1334,20 +1388,21 @@ class AQFTAceEngine:
         if not (0 <= period_power < self.n):
             raise ValueError(f"period_power must be in [0, {self.n - 1}]")
         for q in range(period_power, self.n):
-            self.backend.h(q)
+            self.backend.h(self.in_phys[q])
         return 1 << period_power
 
     def run_block_aqft(
         self,
         mode: str = "overlapping_pairs",
-        with_block_reversal: bool = True,
+        with_block_reversal: Optional[bool] = None,
         strict_clifford_rz: bool = False,
     ) -> Dict[str, int]:
+        if with_block_reversal is None:
+            with_block_reversal = not self.virtual_pi
         counts: Dict[str, int] = {}
-        apply_block_aqft(
+        apply_block_aqft_on_blocks(
             self.backend,
-            self.n,
-            self.b,
+            self.blocks,
             mode=mode,
             with_block_reversal=with_block_reversal,
             strict_clifford_rz=strict_clifford_rz,
@@ -1360,18 +1415,19 @@ class AQFTAceEngine:
         """Measure per-qubit phase error on product output ``F_{2^n}|x>`` using ``clone()``.
 
         Works at any register width ``n`` without materializing ``2**n`` amplitudes.
-        For each qubit ``k``, applies ``R_Z(-phi_k)`` and ``H`` on a clone; on the
-        ideal state, ``prob(k) == 0``.
+        For each logical output qubit ``k``, applies ``R_Z(-phi_k)`` and ``H`` on
+        ``out_phys[k]`` of a clone; on the ideal state, ``prob(out_phys[k]) == 0``.
         """
         ideal_phases = exact_qft_basis_phases(self.n, x)
         cl = self.clone()
         pz = _pauli_z_enum(cl.backend)
         errors = []
         for k in range(self.n):
+            phys = cl.out_phys[k]
             if abs(ideal_phases[k]) > 1e-12:
-                cl.backend.r(pz, -ideal_phases[k], k)
-            cl.backend.h(k)
-            p1 = float(cl.backend.prob(k))
+                cl.backend.r(pz, -ideal_phases[k], phys)
+            cl.backend.h(phys)
+            p1 = float(cl.backend.prob(phys))
             errors.append(p1)
         return {
             "per_qubit_p_err": errors,
@@ -1387,24 +1443,25 @@ class AQFTAceEngine:
     ) -> Dict[str, Any]:
         """Uncompute analytical product state ``F_{2^n}|x>`` back to ``|0^n>``.
 
-        Applies local ``R_Z(-2*pi*x / 2^{n-k})`` and ``H`` on every qubit ``k``,
-        then measures per-qubit error probability via ``prob(k)`` and global
-        ``|0^n>`` return probability via ``measure_shots()``.
+        Applies local ``R_Z(-2*pi*x / 2^{n-k})`` and ``H`` on every logical output
+        qubit ``out_phys[k]``, then measures per-qubit error probability via
+        ``prob(out_phys[k])`` and global ``|0^n>`` return probability via
+        ``measure_shots(out_phys, shots)``.
         """
         ideal_phases = exact_qft_basis_phases(self.n, x)
         pz = _pauli_z_enum(self.backend)
         for k in range(self.n):
+            phys = self.out_phys[k]
             if abs(ideal_phases[k]) > 1e-12:
-                self.backend.r(pz, -ideal_phases[k], k)
-            self.backend.h(k)
-        per_qubit_err = [float(self.backend.prob(k)) for k in range(self.n)]
-        # Sample in chunks if n is very large to keep integer encoding safe
+                self.backend.r(pz, -ideal_phases[k], phys)
+            self.backend.h(phys)
+        per_qubit_err = [float(self.backend.prob(self.out_phys[k])) for k in range(self.n)]
         # PyQrack measure_shots returns Python ints of arbitrary precision
-        samples = self.backend.measure_shots(list(range(self.n)), int(shots))
+        samples = self.backend.measure_shots(self.out_phys, int(shots))
         p0_shots = sum(1 for s in samples if s == 0) / float(len(samples))
         seam_set = set(self.seam_qubits)
-        seam_errs = [per_qubit_err[q] for q in range(self.n) if q in seam_set]
-        bulk_errs = [per_qubit_err[q] for q in range(self.n) if q not in seam_set]
+        seam_errs = [per_qubit_err[k] for k in range(self.n) if self.out_phys[k] in seam_set]
+        bulk_errs = [per_qubit_err[k] for k in range(self.n) if self.out_phys[k] not in seam_set]
         return {
             "x": int(x),
             "shots": int(shots),
@@ -1428,7 +1485,7 @@ class AQFTAceEngine:
         """
         r = 1 << period_power
         step = 1 << (self.n - period_power)
-        samples = self.backend.measure_shots(list(range(self.n)), int(shots))
+        samples = self.backend.measure_shots(self.out_phys, int(shots))
         hits = sum(1 for s in samples if (s % step) == 0)
         peak_overlap = hits / float(len(samples))
         # Sparse linear XEB: ideal prob is 1/r on peaks and 0 elsewhere

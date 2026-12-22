@@ -210,6 +210,47 @@ class TestPyQrackIntegration(unittest.TestCase):
             self.assertLess(rec["test1_zero_l2_err"], 1e-5, rec)
             self.assertLess(rec["test2_2nm4_l2_err"], 1e-5, rec)
 
+    def test_ace_aligned_virtual_pi_exact_equivalence(self) -> None:
+        for n, b in ((7, 3), (8, 4), (10, 4)):
+            blocks, in_phys, out_phys = aqft_engine.ace_aligned_blocks(n, b)
+            x = (1 << (n - 1)) | (1 << (n // 2)) | 1
+            for mode in ("direct_couplings", "overlapping_pairs"):
+                sv_std = aqft_engine.StatevectorRef(n)
+                aqft_engine._prepare_basis(sv_std, n, x)
+                aqft_engine.apply_block_aqft(
+                    sv_std, n, b, mode=mode, with_block_reversal=True
+                )
+
+                sv_aln = aqft_engine.StatevectorRef(n)
+                for k in range(n):
+                    if (x >> k) & 1:
+                        sv_aln.x(in_phys[k])
+                aqft_engine.apply_block_aqft_on_blocks(
+                    sv_aln, blocks, mode=mode, with_block_reversal=False
+                )
+                self.assertEqual(out_phys, list(range(n)))
+                _, err = aqft_engine._align_global_phase(
+                    np.asarray(sv_aln.out_ket()), np.asarray(sv_std.out_ket())
+                )
+                self.assertLess(err, 1e-12, f"n={n}, b={b}, mode={mode}: err={err}")
+
+    def test_ace_virtual_pi_l2_seam_and_periodic_peak(self) -> None:
+        # L=2 (n=16, b=8) overlapping_pairs with virtual Pi removes the single-seam flip
+        x = (1 << 15) | (1 << 8) | 1
+        eng = aqft_engine.AQFTAceEngine(n=16, b=8, is_gpu=False, virtual_pi=True)
+        eng.prepare_basis_state(x)
+        eng.run_block_aqft(mode="overlapping_pairs")
+        ver = eng.analytical_uncompute_and_verify(x, shots=256)
+        self.assertLess(ver["mean_p_err"], 1e-3, ver)
+        self.assertGreater(ver["global_p0_shots"], 0.95, ver)
+
+        # Pure direct_couplings with virtual Pi recovers periodic dyadic peaks deterministically at L=2
+        eng_p = aqft_engine.AQFTAceEngine(n=16, b=8, is_gpu=False, virtual_pi=True)
+        eng_p.prepare_periodic_dyadic(3)
+        eng_p.run_block_aqft(mode="direct_couplings")
+        per = eng_p.periodic_peak_verify(3, shots=256)
+        self.assertGreater(per["peak_overlap"], 0.9, per)
+
     def test_stabilizer_hybrid_export(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             res = aqft_engine.run_stabilizer_hybrid_export(
