@@ -232,3 +232,22 @@ def test_format_report_summary_single_and_seam_compare():
     assert "exact_24q" in txt_seam
     assert "qrack_bridge" in txt_seam
 
+
+def test_colab_bootstrap_installs_qrack_runtime_libs_lazily():
+    import ast
+
+    nb = json.loads((HERE / "squal_colab.ipynb").read_text(encoding="utf-8"))
+    cell1_src = "".join(nb["cells"][1]["source"])
+    for token in ("libclblast1", "ocl-icd-libopencl1", "libopenblas0", "nvidia.icd"):
+        assert token in cell1_src, f"Cell 1 missing expected Qrack runtime token: {token}"
+
+    # Verify Cell 1 never imports pyqrack directly into the notebook kernel (probes must run in subprocesses).
+    tree = ast.parse(cell1_src)
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                assert alias.name != "pyqrack" and not alias.name.startswith("pyqrack.")
+        elif isinstance(node, ast.ImportFrom) and node.module:
+            assert node.module != "pyqrack" and not node.module.startswith("pyqrack.")
+
+

@@ -21,6 +21,48 @@ _Pauli: Any = None
 _QrackBridge: Any = None
 
 
+def _diagnose_qrack_missing_libs() -> str:
+    """Inspect PyQrack's bundled shared library with ``ldd`` to surface missing .so deps."""
+    try:
+        import importlib.util
+        import shutil
+        import subprocess
+        from pathlib import Path
+
+        spec = importlib.util.find_spec("pyqrack")
+        if spec is None or not spec.submodule_search_locations:
+            return ""
+        env_lib = os.environ.get("PYQRACK_SHARED_LIB_PATH")
+        wheel_lib = (
+            Path(spec.submodule_search_locations[0])
+            / "qrack_system"
+            / "qrack_lib"
+            / "libqrack_pinvoke.so"
+        )
+        qrack_lib = Path(env_lib) if env_lib and Path(env_lib).exists() else wheel_lib
+        if not qrack_lib.exists() or not shutil.which("ldd"):
+            return ""
+        proc = subprocess.run(
+            ["ldd", str(qrack_lib)],
+            capture_output=True,
+            text=True,
+            timeout=5,
+            check=False,
+        )
+        missing = sorted(
+            {ln.split("=>")[0].strip() for ln in proc.stdout.splitlines() if "not found" in ln}
+        )
+        if not missing:
+            return ""
+        return (
+            f" Missing shared libraries for {qrack_lib}: {', '.join(missing)}. "
+            "Install via: apt-get install -y libopenblas0 libclblast1 ocl-icd-libopencl1 "
+            "(or switch to pyqrack-cpu)."
+        )
+    except Exception:  # noqa: BLE001
+        return ""
+
+
 def ensure_pyqrack() -> Tuple_Qrack:
     """Lazily import PyQrack after environment variables (CPU/GPU/FPPOW) are configured."""
     global _QRACK_LOADED, _QrackSimulator, _Qrack, _Pauli, _QrackBridge
@@ -42,9 +84,10 @@ def ensure_pyqrack() -> Tuple_Qrack:
         _QRACK_LOADED = True
         return (_QrackSimulator, _Qrack, _Pauli, _QrackBridge)
     except Exception as exc:  # noqa: BLE001
+        diag = _diagnose_qrack_missing_libs()
         raise RuntimeError(
             "PyQrack failed to import. Install `pyqrack-cpu` (or OpenCL `pyqrack`) "
-            f"and `libopenblas0`. Original error: {exc}"
+            f"and `libopenblas0`.{diag} Original error: {exc}"
         ) from exc
 
 
