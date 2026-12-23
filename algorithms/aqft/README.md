@@ -72,104 +72,77 @@ It defaults to `mode="direct_couplings"` (Eq. 7, zero cross-tile SWAPs), also su
 
 ---
 
-## Verified Colab OpenCL GPU Benchmark (`69180b5`)
+## Verified Colab A100 OpenCL GPU Benchmark (`19f883a`)
 
-Executed in [`pyqrack_ace_aqft.ipynb`](./pyqrack_ace_aqft.ipynb) on Google Colab (OpenCL GPU, `PyQrack 2.34.2`, 12 CPU cores, 85 GB RAM, `QRACK_MAX_PAGING_QB=24`, `QRACK_MAX_ALLOC_MB=4096`):
+Executed in [`pyqrack_ace_aqft.ipynb`](./pyqrack_ace_aqft.ipynb) on Google Colab (**NVIDIA A100-SXM4-40GB**, `40,960 MiB` VRAM / `40,442 MiB` available, `85,477 MiB` RAM / `83,404 MiB` available, 12 CPU logical cores, `PyQrack 2.34.2`, auto-scaled `tier=gpu_ultra`, `budget=31842 MiB`, `QRACK_MAX_PAGING_QB=29`, `QRACK_MAX_CPU_QB=28`, `QRACK_MAX_ALLOC_MB=31744`, **11 parallel `spawn` workers**):
 
-- **Bit-Order Self-Test (Cell 2):** Exact NumPy matrix errors `3.43e-15` (`n=4`), `1.40e-14` (`n=6`), `5.79e-14` (`n=8`); Appendix N LSB phase (`22.5000 deg` = $\pi/8$) error `6.01e-16`; PyQrack gate-level `1.39e-7`.
-- **Smoke Test (Cell 3, `n=12, b=4`):** ACE `p0=0.9580`, `mean_p_err=4.225e-03`, `seam_err=1.882e-05`; Ghost Loom (`tiles=[8, 8, 8]`, `cov=0.46`) `p0=1.0000`, `mean_p_err=4.167e-06`.
+- **Bit-Order Self-Test (Cell 2):** Exact NumPy matrix errors `3.434e-15` (`n=4`), `1.404e-14` (`n=6`), `5.790e-14` (`n=8`); Appendix N LSB phase (`22.5000 deg` = $\pi/8$) error `6.008e-16`; PyQrack gate-level `1.99e-7` (`1.986e-07`).
+- **Smoke Test (Cell 3, `n=12, b=4`):** ACE `p0=1.0000`, `mean_p_err=4.167e-06`, `seam_err=1.882e-05`, `bulk_err=1.235e-06`; Ghost Loom (`tiles=[8, 8, 8]`, `cov=0.46`) `p0=1.0000`, `mean_p_err=4.167e-06`; `QrackBridge` (`patches=[4, 4, 4]`, `peak_b=0`, `trunc=0`, `fid=1.0000`) `p0=1.0000`, `mean_p_err=4.167e-06`.
 - **Adaptive Choi $|\tilde{F}_{5,2}\rangle$ (Cell 4):** Ideal control `P(s=0)=1.000000`, `F(s=0)=1.000000`; raw fidelity `0.542354` → post-selected `s=0` fidelity `0.594264` (**`+0.051910` gain** at `P(s=0)=0.508773`).
-- **`QStabilizerHybrid` Export (Cell 7, `n=8, b=4`):** Unitary build `2.831 ms`, `out_to_file()` `0.622 ms` (`2,413 bytes`, `65 lines`, `export_ok=True`); `file_to_qiskit_circuit()` skipped when `qiskit` is not installed.
+- **`QStabilizerHybrid` Export (Cell 7, `n=8, b=4`):** Unitary build `2.911 ms`, `out_to_file()` `0.664 ms` (`2,413 bytes`, `65 lines`, `export_ok=True`); `file_to_qiskit_circuit()` skipped when `qiskit` is not installed.
 
-### Exact Validation Suite (Cell 5, `QTensorNetwork` off, `virtual_pi=True` — 10/10 PASS)
+### Exact Validation Suite (Cell 5, `QTensorNetwork` off, `virtual_pi=True` — 13/13 PASS)
 
 | `n` | `b` | `L` | Lemma III.1 Bound | `T1 \|0>` | `T2 \|2^(n-4)>` | `T3 Haar` | `ACE mean` | PASS |
 | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | :---: |
-| 8 | 2 | 4 | `3.142e+00` | `1.839e-07` | `1.882e-07` | `3.770e-01` | `1.385e-01` | True |
-| 8 | 4 | 2 | `0.000e+00` | `3.093e-07` | `1.329e-07` | `1.665e-16` | `3.013e-02` | True |
-| 8 | 8 | 1 | `0.000e+00` | `1.176e-07` | `2.852e-07` | `1.665e-16` | `0.000e+00` | True |
-| 12 | 4 | 3 | `3.927e-01` | `2.395e-07` | `3.884e-07` | `8.089e-02` | `1.133e-01` | True |
-| 12 | 6 | 2 | `0.000e+00` | `2.794e-07` | `6.486e-07` | `1.637e-16` | `2.372e-04` | True |
-| 12 | 12 | 1 | `0.000e+00` | `2.155e-07` | `2.353e-07` | `1.637e-16` | `0.000e+00` | True |
-| 16 | 4 | 4 | `7.854e-01` | `3.192e-07` | `4.611e-07` | `1.187e-01` | `3.487e-03` | True |
-| 16 | 6 | 3 | `9.817e-02` | `3.571e-07` | `4.147e-07` | `2.084e-02` | `8.614e-02` | True |
-| 16 | 8 | 2 | `0.000e+00` | `3.631e-07` | `5.115e-07` | `0.000e+00` | `4.862e-05` | True |
-| 16 | 10 | 2 | `0.000e+00` | `2.835e-07` | `5.725e-07` | `0.000e+00` | `3.129e-02` | True |
+| 8 | 2 | 4 | `3.142e+00` | `1.710e-07` | `1.809e-07` | `3.770e-01` | `2.687e-01` | True |
+| 8 | 4 | 2 | `0.000e+00` | `5.199e-08` | `5.209e-07` | `1.665e-16` | `2.661e-02` | True |
+| 8 | 8 | 1 | `0.000e+00` | `4.046e-08` | `2.865e-07` | `1.665e-16` | `0.000e+00` | True |
+| 12 | 4 | 3 | `3.927e-01` | `1.739e-07` | `3.699e-07` | `8.089e-02` | `1.009e-01` | True |
+| 12 | 6 | 2 | `0.000e+00` | `5.946e-08` | `3.558e-07` | `1.637e-16` | `1.194e-03` | True |
+| 12 | 12 | 1 | `0.000e+00` | `2.231e-07` | `2.713e-07` | `1.637e-16` | `0.000e+00` | True |
+| 16 | 4 | 4 | `7.854e-01` | `4.708e-07` | `5.907e-07` | `1.187e-01` | `3.487e-03` | True |
+| 16 | 6 | 3 | `9.817e-02` | `1.396e-07` | `2.676e-07` | `2.084e-02` | `9.626e-02` | True |
+| 16 | 8 | 2 | `0.000e+00` | `3.056e-07` | `6.374e-07` | `0.000e+00` | `2.017e-05` | True |
+| 16 | 10 | 2 | `0.000e+00` | `2.861e-07` | `7.396e-07` | `0.000e+00` | `6.992e-05` | True |
+| 18 | 6 | 3 | `9.817e-02` | `5.635e-08` | `4.525e-07` | `2.131e-02` | `7.257e-02` | True |
+| 18 | 9 | 2 | `0.000e+00` | `5.672e-07` | `2.854e-07` | `0.000e+00` | `2.407e-06` | True |
+| 18 | 12 | 2 | `0.000e+00` | `2.158e-07` | `3.078e-07` | `0.000e+00` | `8.159e-03` | True |
 
-> **Note on virtual $\Pi$:** Enabling `virtual_pi=True` removes the single-seam $\pi$-flip observed at $L=2$ in the pre-virtual-$\Pi$ `4ce4008` baseline (for example, `n=16, b=8` drops from `6.257e-02` to `4.862e-05`). Cell 6 exposes `ACE_MODE`, `GHOST_MAX_MULT`, and `BRIDGE_MAX_BONDS` so all three backends can be compared cleanly.
+> **Note on virtual $\Pi$:** Enabling `virtual_pi=True` removes the single-seam $\pi$-flip observed at $L=2$ in the pre-virtual-$\Pi$ `4ce4008` baseline (for example, `n=16, b=8` drops from `6.257e-02` to `2.017e-05`). Cell 6 exposes `ACE_MODE`, `GHOST_MAX_MULT`, and `BRIDGE_MAX_BONDS` so all three backends can be compared cleanly.
 
-### Wide-Register Scaling Comparison: `AQFTAceEngine` vs `AQFTGhostLoomEngine` (Cell 6)
+### Wide-Register 3-Way Scaling Comparison (`n=20..128, b=4..12`, 105 tasks in `198.7 s` across 11 workers)
 
-Measured on Colab OpenCL GPU with `n in {20, 24, 32, 48, 64}`, `b in {4, 6, 8, 10}`, `shots=4096`, `GHOST_MAX_MULT=2`, `virtual_pi=True`, `ace_mode="overlapping_pairs"`, and `loom_mode="direct_couplings"`:
+Measured on Colab A100 OpenCL GPU with `n in {20, 24, 32, 48, 64, 96, 128}`, `b in {4, 6, 8, 10, 12}`, `shots=4096` (`ace_shots=256` cap on PyQrack's pure-Python `clone()+m_all()` loop), `GHOST_MAX_MULT=2`, `BRIDGE_MAX_BONDS=4`, `virtual_pi=True`, `ace_mode="overlapping_pairs"`, and `loom_mode`/`bridge_mode="direct_couplings"`. Representative widths (`n=20, 64, 128`) across all five block widths (`QrackBridge` had `trunc=0` on all 15 rows below):
 
-| `n` | `b` | `w_max` | Ghost Cov | ACE Gates / Ghost Gates | ACE (ms) | Ghost (ms) | Speedup | ACE `p0` / Ghost `p0` | ACE `mean_p_err` | Ghost `mean_p_err` | Peak Ov (ACE / Ghost) |
-| ---: | ---: | ---: | ---: | :---: | ---: | ---: | ---: | :---: | ---: | ---: | :---: |
-| 20 | 4 | 8 | `0.37` | 732 / 742 | 43.22 | 15.63 | `2.77x` | `0.0000` / `0.9990` | `7.727e-02` | `4.258e-05` | `0.0000` / `1.0000` |
-| 24 | 4 | 8 | `0.35` | 924 / 892 | 64.88 | 19.21 | `3.38x` | `0.0000` / `1.0000` | `1.549e-01` | `4.176e-06` | `0.0000` / `1.0000` |
-| 32 | 4 | 8 | `0.33` | 1308 / 1174 | 80.36 | 25.89 | `3.10x` | `0.0000` / `1.0000` | `1.380e-01` | `3.137e-06` | `0.0000` / `1.0000` |
-| 48 | 4 | 8 | `0.32` | 2076 / 1742 | 147.75 | 38.92 | `3.80x` | `0.0000` / `0.9998` | `8.128e-02` | `2.091e-06` | `0.0000` / `1.0000` |
-| 64 | 4 | 8 | `0.31` | 2844 / 2310 | 207.15 | 52.15 | `3.97x` | `0.0000` / `0.9998` | `5.020e-02` | `1.568e-06` | `0.0000` / `1.0000` |
-| 20 | 6 | 12 | `0.41` | 1034 / 1176 | 48.41 | 32.81 | `1.48x` | `0.0000` / `1.0000` | `5.562e-02` | `2.509e-06` | `0.0000` / `1.0000` |
-| 24 | 6 | 12 | `0.40` | 1230 / 1377 | 58.40 | 36.76 | `1.59x` | `0.9978` / `1.0000` | `1.004e-04` | `7.659e-09` | `0.0000` / `1.0000` |
-| 32 | 6 | 12 | `0.35` | 1910 / 1854 | 105.96 | 48.48 | `2.19x` | `0.0000` / `1.0000` | `7.321e-02` | `1.666e-06` | `0.0000` / `1.0000` |
-| 48 | 6 | 12 | `0.33` | 2982 / 2709 | 173.51 | 73.90 | `2.35x` | `0.0000` / `1.0000` | `6.990e-02` | `7.660e-09` | `0.0000` / `1.0000` |
-| 64 | 6 | 12 | `0.32` | 4190 / 3580 | 252.92 | 96.78 | `2.61x` | `0.0000` / `0.9998` | `6.298e-02` | `8.330e-07` | `0.0000` / `1.0000` |
-| 20 | 8 | 16 | `0.53` | 1140 / 1594 | 46.71 | 53.41 | `0.88x` | `0.0000` / `1.0000` | `8.021e-02` | `9.189e-09` | `0.0000` / `1.0000` |
-| 24 | 8 | 16 | `0.46` | 1416 / 1880 | 60.82 | 60.96 | `1.00x` | `0.0000` / `1.0000` | `4.394e-02` | `0.000e+00` | `0.0000` / `1.0000` |
-| 32 | 8 | 16 | `0.40` | 2200 / 2476 | 97.89 | 87.66 | `1.12x` | `0.2871` / `1.0000` | `2.246e-02` | `0.000e+00` | `0.0000` / `1.0000` |
-| 48 | 8 | 16 | `0.35` | 3768 / 3688 | 211.55 | 134.93 | `1.57x` | `0.0000` / `1.0000` | `7.954e-02` | `0.000e+00` | `0.0000` / `1.0000` |
-| 64 | 8 | 16 | `0.33` | 5336 / 4876 | 276.25 | 181.49 | `1.52x` | `0.0000` / `1.0000` | `6.149e-02` | `0.000e+00` | `0.0000` / `1.0000` |
-| 20 | 10 | 20 | `1.00` | 990 / 1940 | 45.63 | 62.16 | `0.73x` | `1.0000` / `1.0000` | `5.416e-07` | `0.000e+00` | `0.0000` / `1.0000` |
-| 24 | 10 | 20 | `0.54` | 1718 / 2434 | 74.92 | 88.20 | `0.85x` | `0.0000` / `1.0000` | `6.472e-02` | `0.000e+00` | `0.0000` / `1.0000` |
-| 32 | 10 | 20 | `0.40` | 2818 / 3292 | 118.47 | 121.04 | `0.98x` | `0.0000` / `1.0000` | `4.765e-02` | `5.745e-09` | `0.0000` / `1.0000` |
-| 48 | 10 | 20 | `0.37` | 4498 / 4653 | 209.01 | 185.25 | `1.13x` | `0.0000` / `1.0000` | `2.776e-02` | `0.000e+00` | `0.0000` / `1.0000` |
-| 64 | 10 | 20 | `0.34` | 6638 / 6204 | 345.95 | 256.56 | `1.35x` | `0.0000` / `1.0000` | `4.426e-02` | `2.873e-09` | `0.0000` / `1.0000` |
+| `n` | `b` | ACE (ms) | Ghost Loom (ms) | `QrackBridge` (ms) | Ghost / Bridge vs ACE | `mean_p_err` (ACE / Ghost / Bridge) | Peak Ov (ACE / Ghost / Bridge) |
+| ---: | ---: | ---: | ---: | ---: | :---: | :---: | :---: |
+| 20 | 4 | 67.04 | 23.95 | 14.17 | `2.80x` / `4.73x` | `1.01e-01` / `4.26e-05` / `4.26e-05` | `0.0000` / `1.0000` / `1.0000` |
+| 20 | 6 | 77.08 | 120.75 | 24.44 | `0.64x` / `3.15x` | `6.52e-02` / `2.51e-06` / `3.38e-06` | `0.0000` / `1.0000` / `1.0000` |
+| 20 | 8 | 79.33 | 578.26 | 44.22 | `0.14x` / `1.79x` | `6.91e-02` / `9.19e-09` / `2.23e-06` | `0.0000` / `1.0000` / `1.0000` |
+| 20 | 10 | 91.98 | 1006.15 | 151.49 | `0.09x` / `0.61x` | `5.42e-07` / `0.00e+00` / `3.30e-06` | `0.0000` / `1.0000` / `1.0000` |
+| 20 | 12 | 77.47 | 807.90 | 217.78 | `0.10x` / `0.36x` | `1.54e-02` / `0.00e+00` / `2.83e-06` | `0.0000` / `1.0000` / `1.0000` |
+| 64 | 4 | 372.19 | 85.49 | 48.35 | `4.35x` / `7.70x` | `8.67e-02` / `1.57e-06` / `1.57e-06` | `0.0000` / `1.0000` / `1.0000` |
+| 64 | 6 | 438.46 | 242.50 | 140.47 | `1.81x` / `3.12x` | `5.47e-02` / `8.33e-07` / `2.87e-06` | `0.0000` / `1.0000` / `1.0000` |
+| 64 | 8 | 480.20 | 1930.68 | 134.31 | `0.25x` / `3.58x` | `5.98e-02` / `0.00e+00` / `5.15e-06` | `0.0000` / `1.0000` / `1.0000` |
+| 64 | 10 | 577.29 | 4445.83 | 857.70 | `0.13x` / `0.67x` | `3.51e-02` / `2.87e-09` / `5.10e-06` | `0.0000` / `1.0000` / `0.9998` |
+| 64 | 12 | 618.96 | 11160.43 | 2937.61 | `0.06x` / `0.21x` | `3.93e-02` / `0.00e+00` / `5.41e-06` | `0.0000` / `1.0000` / `1.0000` |
+| 128 | 4 | 882.42 | 171.73 | 95.20 | `5.14x` / `9.27x` | `5.07e-02` / `7.84e-07` / `7.84e-07` | `0.0000` / `1.0000` / `1.0000` |
+| 128 | 6 | 1016.53 | 410.14 | 333.96 | `2.48x` / `3.04x` | `4.14e-02` / `4.17e-07` / `2.35e-06` | `0.0000` / `1.0000` / `1.0000` |
+| 128 | 8 | 1105.42 | 4285.61 | 237.26 | `0.26x` / `4.66x` | `2.83e-02` / `0.00e+00` / `5.73e-06` | `0.0000` / `1.0000` / `1.0000` |
+| 128 | 10 | 1258.97 | 15137.99 | 1987.83 | `0.08x` / `0.63x` | `4.34e-02` / `0.00e+00` / `6.58e-06` | `0.0000` / `1.0000` / `0.9995` |
+| 128 | 12 | 6659.67 | 14635.88 | 28002.59 | `0.46x` / `0.24x` | `1.74e-02` / `0.00e+00` / `5.89e-06` | `0.0000` / `1.0000` / `0.9995` |
 
-Log-log scaling slopes vs $O(n)$:
-- `ace`: `b=4: 1.305`, `b=6: 1.452`, `b=8: 1.595`, `b=10: 1.662`
-- `ghost_loom`: `b=4: 1.030`, `b=6: 0.954`, `b=8: 1.077`, `b=10: 1.172`
+Log-log scaling slopes vs $O(n)$ (across all 7 widths `n=20..128`):
+- `ace`: `b=4: 1.324`, `b=6: 1.355`, `b=8: 1.462`, `b=10: 1.454`, `b=12: 2.646`
+- `ghost_loom`: `b=4: 1.067`, `b=6: 0.668`, `b=8: 1.132`, `b=10: 1.517`, `b=12: 1.061`
+- `qrack_bridge`: `b=4: 1.067`, `b=6: 1.333`, `b=8: 1.032`, `b=10: 1.456`, `b=12: 2.152`
 
-### Cross-Seam Entangled Bell-Pair Audit (`n=12, b=4`, `direct_couplings`, `virtual_pi=True`)
+### Cross-Seam Entangled Bell-Pair Audit (`n=12, b=4`, A100 GPU, `hierarchy_passed=True`)
 
-Evaluated on Colab OpenCL GPU against an exact FP64 `StatevectorRef` baseline with Bell pairs straddling every block seam `[(k*b - 1, k*b)]` (`hierarchy_passed=True`):
-
-| Engine | Widest Tile `w` | Coverage | `MAE(pZ)` | `MAE(pX)` | Wall (ms) |
-| :--- | ---: | ---: | ---: | ---: | ---: |
-| `ace` | 4 | `0.00` | `7.389e-02` | `3.538e-01` | 25.49 |
-| `loom_cut` | 4 | `0.00` | `7.958e-02` | `1.440e-01` | 1.24 |
-| `loom_mean` | 4 | `0.00` | `9.732e-02` | `7.551e-02` | 2.26 |
-| `loom_ghost_2b` | 8 | `0.47` | `3.291e-03` | `2.915e-03` | 11.38 |
-| `loom_ghost_3b` | 12 | `0.67` | `1.080e-04` | `1.668e-07` | 19.40 |
-
-Cells 8–9 rendered all 4 dark-mode ASCII-only figures (`aqft_error_vs_b.png`, `aqft_scaling_runtime_memory.png`, `aqft_seam_phase_heatmap.png`, and `aqft_ace_vs_ghost_loom.png`) and exported `aqft_benchmark_artifact.json`, `aqft_scaling_results.csv`, and `aqft_ace_vs_ghost_loom.csv`.
-
----
-
-## Verified CPU 3-Way Comparison: ACE vs Ghost Loom vs `QrackBridge`
-
-Measured with `run_ace_vs_ghost_loom_benchmark()` (`b=4`, `shots=256`, `virtual_pi=True`, `ghost_max_width=8`, `bridge_max_bonds=4`) on CPU (`pyqrack-cpu`):
-
-| `n` | `b` | ACE (ms) | Ghost Loom (ms) | `QrackBridge` (ms) | Bridge vs ACE / Ghost | `mean_p_err` (ACE / Ghost / Bridge) | Peak Ov (ACE / Ghost / Bridge) | Bridge `pk_b` / `tr` / `fid` |
-| ---: | ---: | ---: | ---: | ---: | :---: | :---: | :---: | :---: |
-| 12 | 4 | 26.43 | 9.80 | 4.45 | `5.94x` / `2.20x` | `1.13e-01` / `4.17e-06` / `4.17e-06` | `0.00` / `1.00` / `1.00` | `0` / `0` / `1.0000` |
-| 16 | 4 | 40.89 | 13.08 | 6.26 | `6.54x` / `2.09x` | `2.05e-02` / `3.14e-06` / `3.14e-06` | `0.00` / `1.00` / `1.00` | `0` / `0` / `1.0000` |
-| 20 | 4 | 60.53 | 16.37 | 8.02 | `7.55x` / `2.04x` | `6.97e-02` / `4.26e-05` / `4.26e-05` | `0.00` / `1.00` / `1.00` | `0` / `0` / `1.0000` |
-| 32 | 4 | 118.11 | 27.38 | 13.35 | `8.85x` / `2.05x` | `1.13e-01` / `3.14e-06` / `3.14e-06` | `0.00` / `1.00` / `1.00` | `0` / `0` / `1.0000` |
-| 64 | 4 | 307.43 | 52.88 | 28.02 | `10.97x` / `1.89x` | `7.46e-02` / `1.57e-06` / `1.57e-06` | `0.00` / `1.00` / `1.00` | `0` / `0` / `1.0000` |
-
-Log-log scaling slopes vs $O(n)$: `ace_b=4: 1.464`, `ghost_loom_b=4: 1.014`, `qrack_bridge_b=4: 1.094`.
-
-### Cross-Seam Entangled Bell-Pair Audit (`n=12, b=4`, CPU, `hierarchy_passed=True`)
+Evaluated against an exact FP64 `StatevectorRef` baseline with Bell pairs straddling every block seam `[(k*b - 1, k*b)]`:
 
 | Engine | Widest Tile `w` | Cov | `pk_b` | `trunc` | `fid_est` | `MAE(pZ)` | `MAE(pX)` | Wall (ms) |
 | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| `ace` | 4 | `0.00` | 0 | 0 | `1.0000` | `7.661e-02` | `1.633e-01` | 25.67 |
-| `loom_cut` | 4 | `0.00` | 0 | 0 | `1.0000` | `7.958e-02` | `1.440e-01` | 1.72 |
-| `loom_mean` | 4 | `0.00` | 0 | 0 | `1.0000` | `9.732e-02` | `7.551e-02` | 3.19 |
-| `loom_ghost_2b` | 8 | `0.47` | 0 | 0 | `1.0000` | `3.291e-03` | `2.915e-03` | 11.26 |
-| `loom_ghost_3b` | 12 | `0.67` | 0 | 0 | `1.0000` | `1.080e-04` | `1.382e-07` | 19.12 |
-| `bridge_b1` | 6 | `0.00` | 2 | 5 | `0.9969` | `3.013e-05` | `1.547e-04` | 5.99 |
-| `bridge_b4` | 7 | `0.00` | 2 | 0 | `1.0000` | `3.594e-06` | `3.503e-06` | 6.67 |
+| `ace` | 4 | `0.00` | 0 | 0 | `1.0000` | `7.693e-02` | `3.056e-01` | 20.55 |
+| `loom_cut` | 4 | `0.00` | 0 | 0 | `1.0000` | `7.958e-02` | `1.440e-01` | 1.20 |
+| `loom_mean` | 4 | `0.00` | 0 | 0 | `1.0000` | `9.732e-02` | `7.551e-02` | 2.26 |
+| `loom_ghost_2b` | 8 | `0.47` | 0 | 0 | `1.0000` | `3.291e-03` | `2.915e-03` | 11.21 |
+| `loom_ghost_3b` | 12 | `0.67` | 0 | 0 | `1.0000` | `1.080e-04` | `8.758e-08` | 20.06 |
+| `bridge_b1` | 6 | `0.00` | 2 | 5 | `0.9969` | `3.013e-05` | `1.547e-04` | 6.10 |
+| `bridge_b4` | 7 | `0.00` | 2 | 0 | `1.0000` | `3.594e-06` | `3.503e-06` | 6.75 |
+
+Cells 8–9 rendered all 4 dark-mode ASCII-only figures (`aqft_error_vs_b.png`, `aqft_scaling_runtime_memory.png`, `aqft_seam_phase_heatmap.png`, and `aqft_ace_vs_ghost_loom.png`) and exported `aqft_benchmark_artifact.json`, `aqft_scaling_results.csv`, and `aqft_ace_vs_ghost_loom.csv`.
 
 ---
 
