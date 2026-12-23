@@ -3317,13 +3317,12 @@ def _run_single_benchmark_task_timed(task: Dict[str, Any]) -> Tuple[Dict[str, An
     return row, (time.perf_counter() - t0) * 1000.0
 
 
-def _resolve_worker_count(workers: Optional[int], is_gpu: bool) -> int:
-    if workers is None:
-        return 1
-    w = int(workers)
-    if w <= 0:
+def _resolve_worker_count(workers: Optional[int], is_gpu: bool, n_tasks: int = 0) -> int:
+    if workers is None or int(workers) <= 0:
+        if 0 < int(n_tasks) < 4:
+            return 1
         return int(plan_resource_profile(force_cpu=not is_gpu)["recommended_workers"])
-    return max(1, w)
+    return max(1, int(workers))
 
 
 def _dispatch_benchmark_tasks(
@@ -3331,20 +3330,38 @@ def _dispatch_benchmark_tasks(
     workers: int,
     max_mem_mb: Optional[float],
     is_gpu: bool,
+    progress: bool = False,
+    progress_label: str = "bench",
 ) -> Tuple[List[Dict[str, Any]], int, float, float]:
     """Run benchmark tasks sequentially or across a memory-gated LPT ``spawn`` worker pool."""
     if not tasks:
         return [], 1, 0.0, 0.0
 
+    total = len(tasks)
     t_start = time.perf_counter()
-    if workers <= 1 or len(tasks) <= 1:
-        pairs = [_run_single_benchmark_task_timed(t) for t in tasks]
-        rows = [p[0] for p in pairs]
-        sum_total_ms = sum(p[1] for p in pairs)
+    if workers <= 1 or total <= 1:
+        if progress:
+            print(f"[{progress_label}] running {total} tasks across 1 worker(s)...", flush=True)
+        rows: List[Dict[str, Any]] = []
+        sum_total_ms = 0.0
+        last_print = t_start
+        for done_count, t in enumerate(tasks, start=1):
+            row, t_ms = _run_single_benchmark_task_timed(t)
+            rows.append(row)
+            sum_total_ms += t_ms
+            now = time.perf_counter()
+            if progress and (total <= 12 or done_count == total or (now - last_print) >= 2.0):
+                print(
+                    f"[{progress_label}] {done_count}/{total} ({100.0 * done_count / total:5.1f}%) "
+                    f"elapsed={now - t_start:.1f}s last={row['backend']}(n={row['n']},b={row['b']}) "
+                    f"{t_ms:.0f}ms in_flight=0",
+                    flush=True,
+                )
+                last_print = now
         return rows, 1, (time.perf_counter() - t_start) * 1000.0, sum_total_ms
 
     _ensure_spawn_pythonpath()
-    n_workers = min(int(workers), len(tasks))
+    n_workers = min(int(workers), total)
     per_worker_overhead = 450.0 if is_gpu else 128.0
     task_mem_budget: Optional[float] = (
         max(512.0, float(max_mem_mb) - n_workers * per_worker_overhead)
@@ -3352,10 +3369,15 @@ def _dispatch_benchmark_tasks(
         else None
     )
 
-    # Longest-Processing-Time / heaviest-first queue
+    # Longest-Processing-Time / heaviest-cost-first queue
     queue = sorted(
         tasks,
-        key=lambda t: (-float(t["_est_mem_mb"]), -int(t["b"]), -int(t["n"])),
+        key=lambda t: (
+            -float(t.get("_est_cost", t["_est_mem_mb"])),
+            -float(t["_est_mem_mb"]),
+            -int(t["b"]),
+            -int(t["n"]),
+        ),
     )
     env_snap = {
         k: v
@@ -3363,10 +3385,15 @@ def _dispatch_benchmark_tasks(
         if k.startswith("QRACK_") or k in ("AQFT_USE_CPU", "PYQRACK_SHARED_LIB_PATH")
     }
 
+    if progress:
+        print(f"[{progress_label}] running {total} tasks across {n_workers} worker(s)...", flush=True)
+
     results_by_idx: Dict[int, Dict[str, Any]] = {}
     sum_total_ms = 0.0
     in_flight: Dict[concurrent.futures.Future, Tuple[int, float]] = {}
     in_flight_mem = 0.0
+    done_count = 0
+    last_print = t_start
 
     mp_ctx = multiprocessing.get_context("spawn")
     with concurrent.futures.ProcessPoolExecutor(
@@ -3404,6 +3431,16 @@ def _dispatch_benchmark_tasks(
                 row, t_ms = fut.result()
                 results_by_idx[order_idx] = row
                 sum_total_ms += t_ms
+                done_count += 1
+                now = time.perf_counter()
+                if progress and (total <= 12 or done_count == total or (now - last_print) >= 2.0):
+                    print(
+                        f"[{progress_label}] {done_count}/{total} ({100.0 * done_count / total:5.1f}%) "
+                        f"elapsed={now - t_start:.1f}s last={row['backend']}(n={row['n']},b={row['b']}) "
+                        f"{t_ms:.0f}ms in_flight={len(in_flight)}",
+                        flush=True,
+                    )
+                    last_print = now
 
     ordered_rows = [results_by_idx[k] for k in sorted(results_by_idx.keys())]
     return ordered_rows, n_workers, (time.perf_counter() - t_start) * 1000.0, sum_total_ms
@@ -3416,19 +3453,28 @@ def run_scaling_benchmark(
     is_gpu: Optional[bool] = None,
     mode: str = "overlapping_pairs",
     max_mem_mb: Optional[float] = None,
-    workers: int = 1,
+    workers: int = 0,
+    ace_max_shots: Optional[int] = 256,
+    progress: bool = True,
 ) -> Dict[str, Any]:
     """Scale ``AQFTAceEngine`` across wide registers using only scalable readouts.
 
     Strictly avoids ``out_ket()`` / ``in_ket()``; verifies via analytical
     product-state uncomputation to ``|0^n>`` and periodic dyadic peak overlap.
     Set ``workers=0`` for auto-sized ``spawn`` parallelism, ``1`` for sequential.
+    ``ace_max_shots`` caps shots for PyQrack's pure-Python
+    ``QrackAceBackend.measure_shots`` loop (``None`` or ``<= 0`` = uncapped).
     """
     skipped_pairs: List[Dict[str, Any]] = []
     tasks: List[Dict[str, Any]] = []
     max_paging_qb = int(os.environ.get("QRACK_MAX_PAGING_QB", "24"))
     use_gpu_eff = (
         (os.environ.get("AQFT_USE_CPU", "0") != "1") if is_gpu is None else bool(is_gpu)
+    )
+    ace_shots = (
+        min(int(shots), int(ace_max_shots))
+        if (ace_max_shots is not None and int(ace_max_shots) > 0)
+        else int(shots)
     )
 
     order_idx = 0
@@ -3454,18 +3500,24 @@ def run_scaling_benchmark(
                     "mode": mode,
                     "n": int(n),
                     "b": int(b),
-                    "shots": int(shots),
+                    "shots": int(ace_shots),
                     "is_gpu": is_gpu,
                     "virtual_pi": True,
                     "_order_idx": order_idx,
                     "_est_mem_mb": max(1.0, float(est["ace_mb"])),
+                    "_est_cost": float(ace_shots) * float(n) * float(1 << min(int(b), 16)) * 1e-4,
                 }
             )
             order_idx += 1
 
-    eff_workers = _resolve_worker_count(workers, use_gpu_eff)
+    eff_workers = _resolve_worker_count(workers, use_gpu_eff, n_tasks=len(tasks))
     full_rows, workers_used, batch_wall_ms, sum_task_total_ms = _dispatch_benchmark_tasks(
-        tasks, eff_workers, max_mem_mb, use_gpu_eff
+        tasks,
+        eff_workers,
+        max_mem_mb,
+        use_gpu_eff,
+        progress=progress,
+        progress_label="scale",
     )
     ace_keys = (
         "n",
@@ -3508,6 +3560,7 @@ def run_scaling_benchmark(
         "batch_wall_ms": round(float(batch_wall_ms), 3),
         "sum_task_wall_ms": sum_task_wall_ms,
         "parallel_speedup": parallel_speedup,
+        "ace_shots_used": int(ace_shots),
     }
 
 
@@ -3686,11 +3739,15 @@ def run_ace_vs_ghost_loom_benchmark(
     include_bridge: bool = True,
     bridge_mode: str = "direct_couplings",
     bridge_max_bonds: int = 4,
-    workers: int = 1,
+    workers: int = 0,
+    ace_max_shots: Optional[int] = 256,
+    progress: bool = True,
 ) -> Dict[str, Any]:
     """Head-to-head scaling benchmark comparing ACE, Ghost Loom, and QrackBridge.
 
     Set ``workers=0`` for auto-sized ``spawn`` parallelism, ``1`` for sequential.
+    ``ace_max_shots`` caps shots for PyQrack's pure-Python
+    ``QrackAceBackend.measure_shots`` loop (``None`` or ``<= 0`` = uncapped).
     """
     skipped_pairs: List[Dict[str, Any]] = []
     tasks: List[Dict[str, Any]] = []
@@ -3698,6 +3755,11 @@ def run_ace_vs_ghost_loom_benchmark(
     has_bridge = bool(include_bridge and hasattr(import_pyqrack(), "QrackBridge"))
     use_gpu_eff = (
         (os.environ.get("AQFT_USE_CPU", "0") != "1") if is_gpu is None else bool(is_gpu)
+    )
+    ace_shots = (
+        min(int(shots), int(ace_max_shots))
+        if (ace_max_shots is not None and int(ace_max_shots) > 0)
+        else int(shots)
     )
 
     order_idx = 0
@@ -3726,18 +3788,19 @@ def run_ace_vs_ghost_loom_benchmark(
                 continue
             L = math.ceil(n / b)
 
-            # 1. QrackAceBackend task
+            # 1. QrackAceBackend task (capped shots for pure-Python clone+m_all loop)
             tasks.append(
                 {
                     "backend": "ace",
                     "mode": ace_mode,
                     "n": int(n),
                     "b": int(b),
-                    "shots": int(shots),
+                    "shots": int(ace_shots),
                     "is_gpu": is_gpu,
                     "virtual_pi": True,
                     "_order_idx": order_idx,
                     "_est_mem_mb": max(1.0, float(est["ace_mb"])),
+                    "_est_cost": float(ace_shots) * float(n) * float(1 << min(int(b), 16)) * 1e-4,
                 }
             )
             order_idx += 1
@@ -3767,6 +3830,7 @@ def run_ace_vs_ghost_loom_benchmark(
                         "is_gpu": is_gpu,
                         "_order_idx": order_idx,
                         "_est_mem_mb": max(1.0, float(est["ghost_mb"])),
+                        "_est_cost": float(L) * float(1 << min(int(wmax), int(n), 24)) * 1e-3,
                     }
                 )
                 order_idx += 1
@@ -3791,13 +3855,19 @@ def run_ace_vs_ghost_loom_benchmark(
                             "is_gpu": is_gpu,
                             "_order_idx": order_idx,
                             "_est_mem_mb": max(1.0, float(est["bridge_mb"])),
+                            "_est_cost": float(L) * float(1 << min(int(worst_patch_qb), 24)) * 1e-3,
                         }
                     )
                     order_idx += 1
 
-    eff_workers = _resolve_worker_count(workers, use_gpu_eff)
+    eff_workers = _resolve_worker_count(workers, use_gpu_eff, n_tasks=len(tasks))
     rows, workers_used, batch_wall_ms, sum_task_total_ms = _dispatch_benchmark_tasks(
-        tasks, eff_workers, max_mem_mb, use_gpu_eff
+        tasks,
+        eff_workers,
+        max_mem_mb,
+        use_gpu_eff,
+        progress=progress,
+        progress_label="compare",
     )
 
     # Fit log-log runtime slopes vs O(n) per (backend, b)
@@ -3861,6 +3931,7 @@ def run_ace_vs_ghost_loom_benchmark(
         "batch_wall_ms": round(float(batch_wall_ms), 3),
         "sum_task_wall_ms": sum_task_wall_ms,
         "parallel_speedup": parallel_speedup,
+        "ace_shots_used": int(ace_shots),
     }
 
 
@@ -4351,6 +4422,12 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         default=None,
         help="Parallel spawn workers (0 = auto from RAM/VRAM, 1 = sequential).",
     )
+    parser.add_argument(
+        "--ace-max-shots",
+        type=int,
+        default=256,
+        help="Cap per-task shots for QrackAceBackend pure-Python measure_shots loop (0 = uncapped).",
+    )
     parser.add_argument("--bootstrap-env", action="store_true", help="Set default QRACK_* env vars if missing.")
     parser.add_argument("--auto-scale", action="store_true", help="Auto-size QRACK_* ceilings and sweeps from RAM/VRAM.")
     args = parser.parse_args(argv)
@@ -4405,8 +4482,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     workers = (
         int(args.workers)
         if args.workers is not None
-        else (int(resource_profile["recommended_workers"]) if resource_profile is not None else 1)
+        else (int(resource_profile["recommended_workers"]) if resource_profile is not None else 0)
     )
+    ace_max_shots = None if int(args.ace_max_shots) <= 0 else int(args.ace_max_shots)
     max_mem_mb = float(resource_profile["effective_budget_mb"]) if resource_profile is not None else None
 
     env_audit = audit_pre_import_env(strict=not (args.bootstrap_env or args.auto_scale))
@@ -4471,10 +4549,12 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             is_gpu=is_gpu,
             max_mem_mb=max_mem_mb,
             workers=workers,
+            ace_max_shots=ace_max_shots,
         )
         print(
             f"[scale] rows={len(scale_res['rows'])} skipped={len(scale_res['skipped_pairs'])} "
-            f"workers={scale_res['workers_used']} batch={scale_res['batch_wall_ms']:.1f}ms "
+            f"workers={scale_res['workers_used']} ace_shots={scale_res['ace_shots_used']} "
+            f"batch={scale_res['batch_wall_ms']:.1f}ms "
             f"speedup={scale_res['parallel_speedup']:.2f}x slopes={scale_res['log_log_slopes_vs_n']}"
         )
 
@@ -4492,6 +4572,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             include_bridge=include_bridge,
             bridge_max_bonds=args.bridge_max_bonds,
             workers=workers,
+            ace_max_shots=ace_max_shots,
         )
         scale_res = {
             "rows": [r for r in comp_res["rows"] if r["backend"] == "ace"],
@@ -4510,7 +4591,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         )
         print(
             f"[compare] rows={len(comp_res['rows'])} skipped={len(comp_res.get('skipped_pairs', []))} "
-            f"workers={comp_res['workers_used']} batch={comp_res['batch_wall_ms']:.1f}ms "
+            f"workers={comp_res['workers_used']} ace_shots={comp_res['ace_shots_used']} "
+            f"batch={comp_res['batch_wall_ms']:.1f}ms "
             f"sum_task={comp_res['sum_task_wall_ms']:.1f}ms ({comp_res['parallel_speedup']:.2f}x) "
             f"slopes={comp_res['log_log_slopes_vs_n']} "
             f"entangled_hierarchy_passed={ent_res['hierarchy_passed']}"

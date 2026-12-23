@@ -378,6 +378,8 @@ class TestPyQrackIntegration(unittest.TestCase):
                 b_list=(4,),
                 shots=128,
                 is_gpu=False,
+                workers=1,
+                progress=False,
             )
             plots = aqft_engine.generate_telemetry_plots(val_res, scale_res, td)
             self.assertEqual(len(plots), 3)
@@ -454,6 +456,8 @@ class TestPyQrackIntegration(unittest.TestCase):
                 b_list=(4,),
                 shots=128,
                 is_gpu=False,
+                workers=1,
+                progress=False,
             )
             backends = {r["backend"] for r in comp_res["rows"]}
             self.assertEqual(backends, {"ace", "ghost_loom", "qrack_bridge"})
@@ -506,6 +510,8 @@ class TestPyQrackIntegration(unittest.TestCase):
             shots=64,
             is_gpu=False,
             max_mem_mb=0.5,
+            workers=1,
+            progress=False,
         )
         ran_pairs = {(r["n"], r["b"]) for r in res["rows"]}
         skipped_pairs = {(p["n"], p["b"]) for p in res["skipped_pairs"]}
@@ -556,12 +562,26 @@ class TestPyQrackIntegration(unittest.TestCase):
             self.assertAlmostEqual(per["peak_overlap"], 1.0, places=9, msg=str(per))
 
     def test_parallel_spawn_benchmark_matches_sequential(self) -> None:
+        self.assertEqual(aqft_engine._resolve_worker_count(0, False, n_tasks=2), 1)
+        self.assertEqual(aqft_engine._resolve_worker_count(2, False, n_tasks=2), 2)
+        capped = aqft_engine.run_ace_vs_ghost_loom_benchmark(
+            n_list=(12,),
+            b_list=(4,),
+            shots=1024,
+            ace_max_shots=64,
+            is_gpu=False,
+            workers=1,
+            progress=False,
+        )
+        self.assertEqual(capped["ace_shots_used"], 64)
+
         res = aqft_engine.run_ace_vs_ghost_loom_benchmark(
             n_list=(12, 16),
             b_list=(4,),
             shots=128,
             is_gpu=False,
             workers=2,
+            progress=False,
         )
         self.assertEqual(res["workers_used"], 2)
         self.assertEqual(len(res["rows"]), 6)
