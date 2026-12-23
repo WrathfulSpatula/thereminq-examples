@@ -361,6 +361,28 @@ def probe_hardware_resources() -> Dict[str, Any]:
     }
 
 
+def compute_dense_statevector_capacity(mem_mb: float, amp_bytes: int = 8) -> Dict[str, Any]:
+    """Compute theoretical max dense statevector qubits and qubits/GiB for ``mem_mb``."""
+    mem_val = max(0.0, float(mem_mb))
+    mem_gib = mem_val / 1024.0
+    if mem_val <= 0.0:
+        dense_max_qb = 0
+        dense_q_per_gib = 0.0
+    else:
+        dense_max_qb = max(
+            0,
+            int(math.floor(math.log2(max(1.0, (mem_val * 1024.0 * 1024.0) / float(amp_bytes))))),
+        )
+        dense_q_per_gib = round(float(dense_max_qb) / max(mem_gib, 1e-9), 3)
+    return {
+        "mem_mb": round(mem_val, 2),
+        "mem_gib": round(mem_gib, 3),
+        "amp_bytes": int(amp_bytes),
+        "dense_max_qubits": int(dense_max_qb),
+        "dense_qubits_per_gib": float(dense_q_per_gib),
+    }
+
+
 def estimate_aqft_pair_memory_mb(
     n: int,
     b: int,
@@ -468,54 +490,90 @@ def plan_resource_profile(
         scale_ns = (16, 20)
         cand_bs = (4, 6)
         scale_shots = 512
+        cand_density_ns = (32, 64, 128)
+        density_bs = (4,)
+        density_ace_max_n = 128
+        density_shots = 128
     elif use_gpu and vram_eff_mb >= 60000 and ram_avail_mb >= 48000:
         tier = "gpu_ultra_80g"
         val_ns = (8, 12, 16, 18)
         scale_ns = (20, 24, 32, 48, 64, 96, 128, 192)
         cand_bs = (4, 6, 8, 10, 12)
         scale_shots = 4096
+        cand_density_ns = (64, 128, 256, 512, 1024, 2048, 4096, 8192)
+        density_bs = (4, 8)
+        density_ace_max_n = 512
+        density_shots = 256
     elif use_gpu and vram_eff_mb >= 36000:
         tier = "gpu_ultra"
         val_ns = (8, 12, 16, 18) if ram_avail_mb >= 12000 else (8, 12, 16)
         scale_ns = (20, 24, 32, 48, 64, 96, 128)
         cand_bs = (4, 6, 8, 10, 12)
         scale_shots = 4096
+        cand_density_ns = (64, 128, 256, 512, 1024, 2048, 4096, 8192)
+        density_bs = (4, 8)
+        density_ace_max_n = 512
+        density_shots = 256
     elif use_gpu and vram_eff_mb >= 18000:
         tier = "gpu_high"
         val_ns = (8, 12, 16)
         scale_ns = (20, 24, 32, 48, 64, 96, 128)
         cand_bs = (4, 6, 8, 10, 12)
         scale_shots = 4096
+        cand_density_ns = (64, 128, 256, 512, 1024, 2048, 4096, 8192)
+        density_bs = (4, 8)
+        density_ace_max_n = 512
+        density_shots = 256
     elif use_gpu and vram_eff_mb >= 10000:
         tier = "gpu_mid"
         val_ns = (8, 12, 16)
         scale_ns = (20, 24, 32, 48, 64, 96)
         cand_bs = (4, 6, 8, 10)
         scale_shots = 4096
+        cand_density_ns = (64, 128, 256, 512, 1024, 2048)
+        density_bs = (4, 8)
+        density_ace_max_n = 256
+        density_shots = 256
     elif use_gpu:
         tier = "gpu_entry"
         val_ns = (8, 12, 16)
         scale_ns = (20, 24, 32, 48, 64)
         cand_bs = (4, 6, 8)
         scale_shots = 2048
+        cand_density_ns = (64, 128, 256, 512, 1024)
+        density_bs = (4,)
+        density_ace_max_n = 256
+        density_shots = 256
     elif ram_avail_mb >= 24000 and cpu_cores >= 8:
         tier = "cpu_high"
         val_ns = (8, 12, 16)
         scale_ns = (20, 24, 32, 48, 64)
         cand_bs = (4, 6, 8)
         scale_shots = 2048
+        cand_density_ns = (64, 128, 256, 512, 1024)
+        density_bs = (4,)
+        density_ace_max_n = 256
+        density_shots = 128
     elif ram_avail_mb >= 8000:
         tier = "cpu_mid"
         val_ns = (8, 12, 16) if ram_avail_mb >= 10000 else (8, 12)
         scale_ns = (16, 20, 24, 32, 48)
         cand_bs = (4, 6)
         scale_shots = 1024
+        cand_density_ns = (64, 128, 256, 512)
+        density_bs = (4,)
+        density_ace_max_n = 128
+        density_shots = 128
     else:
         tier = "cpu_low"
         val_ns = (8, 12)
         scale_ns = (16, 20, 24, 32)
         cand_bs = (4,)
         scale_shots = 512
+        cand_density_ns = (32, 64, 128, 256)
+        density_bs = (4,)
+        density_ace_max_n = 128
+        density_shots = 128
 
     val_b_map: Dict[int, List[int]] = {
         int(n): [int(bv) for bv in full_val_b_map[n] if bv <= n]
@@ -554,6 +612,27 @@ def plan_resource_profile(
         )
         peak_est_mb = est_fb["peak_mb"]
 
+    # Filter density_ns so at least the smallest density_bs fits within effective_budget_mb
+    min_db = density_bs[0]
+    feasible_density_ns: List[int] = []
+    for dn in cand_density_ns:
+        est_d = estimate_aqft_pair_memory_mb(
+            dn,
+            min_db,
+            ghost_max_mult=ghost_max_mult,
+            max_paging_qb=qrack_max_paging_qb,
+            amp_bytes=amp_bytes,
+        )
+        if min(est_d["ace_mb"], est_d["ghost_mb"], est_d["bridge_mb"]) <= effective_budget_mb:
+            feasible_density_ns.append(int(dn))
+    if not feasible_density_ns:
+        feasible_density_ns = [int(cand_density_ns[0])]
+
+    dense_sv_baseline = compute_dense_statevector_capacity(
+        vram_eff_mb if use_gpu else ram_avail_mb,
+        amp_bytes=amp_bytes,
+    )
+
     cpu_limit = min(12, max(1, cpu_cores - 1) if cpu_cores >= 4 else max(1, cpu_cores))
     if quick_demo:
         recommended_workers = min(cpu_limit, 2)
@@ -587,6 +666,11 @@ def plan_resource_profile(
         "scale_ns": [int(n) for n in scale_ns],
         "scale_bs": feasible_bs,
         "scale_shots": int(scale_shots),
+        "density_ns": feasible_density_ns,
+        "density_bs": [int(bv) for bv in density_bs if 2 * bv <= qrack_max_paging_qb] or [4],
+        "density_ace_max_n": int(density_ace_max_n),
+        "density_shots": int(density_shots),
+        "dense_sv_baseline": dense_sv_baseline,
         "ghost_max_mult": int(ghost_max_mult),
         "estimated_peak_mb": round(float(peak_est_mb), 4),
         "recommended_workers": int(recommended_workers),
@@ -2057,15 +2141,17 @@ class AQFTAceEngine:
         multiples of ``step = 2**(n - period_power)`` (``r`` peaks).
         """
         r = 1 << period_power
-        step = 1 << (self.n - period_power)
+        shift = self.n - period_power
+        step = 1 << shift
+        mask = step - 1
         samples = self.backend.measure_shots(self.out_phys, int(shots))
-        hits = sum(1 for s in samples if (s % step) == 0)
+        hits = sum(1 for s in samples if (s & mask) == 0)
         peak_overlap = hits / float(len(samples))
         # Sparse linear XEB: ideal prob is 1/r on peaks and 0 elsewhere
         # E[2^n * p_ideal(s)] - 1 = (2^n / r) * peak_overlap - 1
-        # Normalized by ideal ceiling (2^n / r - 1)
-        ratio = float(1 << (self.n - period_power))
-        xeb_norm = (ratio * peak_overlap - 1.0) / max(ratio - 1.0, 1.0)
+        # Normalized by ideal ceiling (2^n / r - 1) without overflowing float for n >= 1024
+        inv_ratio = math.ldexp(1.0, -shift)
+        xeb_norm = (peak_overlap - inv_ratio) / max(1.0 - inv_ratio, 1e-16)
         return {
             "period_r": r,
             "peak_step": step,
@@ -2539,12 +2625,14 @@ class AQFTGhostLoomEngine:
         shots: int = 2048,
     ) -> Dict[str, Any]:
         r = 1 << period_power
-        step = 1 << (self.n - period_power)
+        shift = self.n - period_power
+        step = 1 << shift
+        mask = step - 1
         samples = self.measure_shots_global(self.out_phys, int(shots))
-        hits = sum(1 for s in samples if (s % step) == 0)
+        hits = sum(1 for s in samples if (s & mask) == 0)
         peak_overlap = hits / float(len(samples))
-        ratio = float(1 << (self.n - period_power))
-        xeb_norm = (ratio * peak_overlap - 1.0) / max(ratio - 1.0, 1.0)
+        inv_ratio = math.ldexp(1.0, -shift)
+        xeb_norm = (peak_overlap - inv_ratio) / max(1.0 - inv_ratio, 1e-16)
         return {
             "period_r": r,
             "peak_step": step,
@@ -2863,12 +2951,14 @@ class AQFTBridgeEngine:
         shots: int = 2048,
     ) -> Dict[str, Any]:
         r = 1 << period_power
-        step = 1 << (self.n - period_power)
+        shift = self.n - period_power
+        step = 1 << shift
+        mask = step - 1
         samples = self.backend.measure_shots(self.out_phys, int(shots))
-        hits = sum(1 for s in samples if (s % step) == 0)
+        hits = sum(1 for s in samples if (s & mask) == 0)
         peak_overlap = hits / float(len(samples))
-        ratio = float(1 << (self.n - period_power))
-        xeb_norm = (ratio * peak_overlap - 1.0) / max(ratio - 1.0, 1.0)
+        inv_ratio = math.ldexp(1.0, -shift)
+        xeb_norm = (peak_overlap - inv_ratio) / max(1.0 - inv_ratio, 1e-16)
         return {
             "period_r": r,
             "peak_step": step,
@@ -3418,6 +3508,7 @@ def _run_single_benchmark_task(task: Dict[str, Any]) -> Dict[str, Any]:
     if widest_tile >= 18:
         gc.collect()
 
+    est_mem_val = round(float(task.get("_est_mem_mb", 0.0)), 3)
     row: Dict[str, Any] = {
         "backend": backend,
         "mode": mode,
@@ -3442,7 +3533,10 @@ def _run_single_benchmark_task(task: Dict[str, Any]) -> Dict[str, Any]:
         "vram_after_mb": vram1,
         "vram_delta_mb": round(vram1 - vram0, 3),
         "vram_scope": vram_scope,
-        "est_mem_mb": round(float(task.get("_est_mem_mb", 0.0)), 3),
+        "est_mem_mb": est_mem_val,
+        "qubits_per_gb_ram_used": round(float(n) / max(rss1 / 1024.0, 1e-9), 2),
+        "qubits_per_gb_vram_used": round(float(n) / (vram1 / 1024.0), 2) if vram1 > 0.0 else 0.0,
+        "qubits_per_gb_est_dense": round(float(n) / (est_mem_val / 1024.0), 2) if est_mem_val > 0.0 else 0.0,
         "global_p0_shots": float(ver["global_p0_shots"]),
         "mean_p_err": float(ver["mean_p_err"]),
         "max_p_err": float(ver["max_p_err"]),
@@ -3679,6 +3773,9 @@ def run_scaling_benchmark(
         "vram_delta_mb",
         "vram_scope",
         "est_mem_mb",
+        "qubits_per_gb_ram_used",
+        "qubits_per_gb_vram_used",
+        "qubits_per_gb_est_dense",
         "global_p0_shots",
         "mean_p_err",
         "max_p_err",
@@ -4084,6 +4181,250 @@ def run_ace_vs_ghost_loom_benchmark(
     }
 
 
+def run_aqft_density_benchmark(
+    n_list: Sequence[int] = (64, 128, 256, 512, 1024),
+    b_list: Sequence[int] = (4,),
+    shots: int = 256,
+    is_gpu: Optional[bool] = None,
+    ace_mode: str = "overlapping_pairs",
+    loom_mode: str = "direct_couplings",
+    ghost_max_mult: int = 2,
+    include_bridge: bool = True,
+    bridge_mode: str = "direct_couplings",
+    bridge_max_bonds: int = 4,
+    ace_max_n: int = 512,
+    ace_max_shots: int = 64,
+    max_mem_mb: Optional[float] = None,
+    workers: int = 0,
+    progress: bool = True,
+    hw: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Any]:
+    """Benchmark AQFT qubit density (qubits / GiB of VRAM or RAM) vs dense statevector ceiling.
+
+    Pushes register width ``n`` to hundreds or thousands of qubits (capped for
+    ``ace`` at ``ace_max_n`` / ``ace_max_shots`` due to its pure-Python shot loop)
+    and checks per-backend memory budgets independently so lighter backends keep
+    scaling even if a wider-tile backend skips.
+    """
+    if hw is None:
+        hw = probe_hardware_resources()
+    max_paging_qb = int(os.environ.get("QRACK_MAX_PAGING_QB", "24"))
+    has_bridge = bool(include_bridge and hasattr(import_pyqrack(), "QrackBridge"))
+    use_gpu_eff = (
+        (os.environ.get("AQFT_USE_CPU", "0") != "1") if is_gpu is None else bool(is_gpu)
+    )
+    vram_avail_mb = float(hw.get("vram_available_mb") or hw.get("vram_total_mb") or 0.0)
+    ram_avail_mb = float(hw.get("ram_available_mb") or hw.get("ram_total_mb") or 4096.0)
+    primary_mem_mb = vram_avail_mb if (use_gpu_eff and vram_avail_mb > 0.0) else ram_avail_mb
+    dense_sv = compute_dense_statevector_capacity(primary_mem_mb)
+
+    ace_shots = (
+        min(int(shots), int(ace_max_shots))
+        if (ace_max_shots is not None and int(ace_max_shots) > 0)
+        else int(shots)
+    )
+
+    skipped_pairs: List[Dict[str, Any]] = []
+    tasks: List[Dict[str, Any]] = []
+    order_idx = 0
+    for b in b_list:
+        b_i = int(b)
+        if 2 * b_i > max_paging_qb:
+            continue
+        for n in n_list:
+            n_i = int(n)
+            L = math.ceil(n_i / b_i)
+            est = estimate_aqft_pair_memory_mb(
+                n_i,
+                b_i,
+                ghost_max_mult=ghost_max_mult,
+                max_paging_qb=max_paging_qb,
+                bridge_max_bonds=bridge_max_bonds,
+            )
+
+            # 1. QrackAceBackend (capped at ace_max_n & ace_max_shots)
+            if n_i <= int(ace_max_n):
+                if max_mem_mb is not None and est["ace_mb"] > max_mem_mb:
+                    skipped_pairs.append(
+                        {
+                            "n": n_i,
+                            "b": b_i,
+                            "backend": "ace",
+                            "estimated_peak_mb": est["ace_mb"],
+                            "max_mem_mb": round(float(max_mem_mb), 2),
+                            "reason": "exceeds_memory_budget",
+                        }
+                    )
+                else:
+                    tasks.append(
+                        {
+                            "backend": "ace",
+                            "mode": ace_mode,
+                            "n": n_i,
+                            "b": b_i,
+                            "shots": int(ace_shots),
+                            "is_gpu": is_gpu,
+                            "virtual_pi": True,
+                            "_order_idx": order_idx,
+                            "_est_mem_mb": max(1.0, float(est["ace_mb"])),
+                            "_est_cost": float(ace_shots) * float(n_i) * float(1 << min(b_i, 16)) * 1e-4,
+                        }
+                    )
+                    order_idx += 1
+
+            # 2. Ghost Loom
+            w_ghost = min(int(ghost_max_mult) * b_i, n_i, max_paging_qb)
+            if max_mem_mb is not None and est["ghost_mb"] > max_mem_mb:
+                skipped_pairs.append(
+                    {
+                        "n": n_i,
+                        "b": b_i,
+                        "backend": "ghost_loom",
+                        "estimated_peak_mb": est["ghost_mb"],
+                        "max_mem_mb": round(float(max_mem_mb), 2),
+                        "reason": "exceeds_memory_budget",
+                    }
+                )
+            else:
+                tasks.append(
+                    {
+                        "backend": "ghost_loom",
+                        "mode": loom_mode,
+                        "loom_mode": "ghost",
+                        "ghost_hops": 1,
+                        "ghost_max_width": int(w_ghost),
+                        "n": n_i,
+                        "b": b_i,
+                        "shots": int(shots),
+                        "is_gpu": is_gpu,
+                        "_order_idx": order_idx,
+                        "_est_mem_mb": max(1.0, float(est["ghost_mb"])),
+                        "_est_cost": float(L) * float(1 << min(int(w_ghost), 24)) * 1e-3,
+                    }
+                )
+                order_idx += 1
+
+            # 3. QrackBridge
+            if has_bridge:
+                worst_patch_qb = (
+                    n_i
+                    if L == 1
+                    else math.ceil(n_i / L)
+                    + (int(bridge_max_bonds) if L == 2 else 2 * int(bridge_max_bonds))
+                )
+                if worst_patch_qb > max_paging_qb:
+                    skipped_pairs.append(
+                        {
+                            "n": n_i,
+                            "b": b_i,
+                            "backend": "qrack_bridge",
+                            "estimated_peak_mb": est["bridge_mb"],
+                            "max_mem_mb": round(float(max_mem_mb), 2) if max_mem_mb is not None else None,
+                            "reason": "exceeds_paging_guard",
+                        }
+                    )
+                elif max_mem_mb is not None and est["bridge_mb"] > max_mem_mb:
+                    skipped_pairs.append(
+                        {
+                            "n": n_i,
+                            "b": b_i,
+                            "backend": "qrack_bridge",
+                            "estimated_peak_mb": est["bridge_mb"],
+                            "max_mem_mb": round(float(max_mem_mb), 2),
+                            "reason": "exceeds_memory_budget",
+                        }
+                    )
+                else:
+                    tasks.append(
+                        {
+                            "backend": "qrack_bridge",
+                            "mode": bridge_mode,
+                            "bridge_max_bonds": int(bridge_max_bonds),
+                            "n": n_i,
+                            "b": b_i,
+                            "shots": int(shots),
+                            "is_gpu": is_gpu,
+                            "_order_idx": order_idx,
+                            "_est_mem_mb": max(1.0, float(est["bridge_mb"])),
+                            "_est_cost": float(L) * float(1 << min(int(worst_patch_qb), 24)) * 1e-3,
+                        }
+                    )
+                    order_idx += 1
+
+    eff_workers = _resolve_worker_count(workers, use_gpu_eff, n_tasks=len(tasks))
+    rows, workers_used, batch_wall_ms, sum_task_total_ms = _dispatch_benchmark_tasks(
+        tasks,
+        eff_workers,
+        max_mem_mb,
+        use_gpu_eff,
+        progress=progress,
+        progress_label="density",
+    )
+
+    vram_avail_gib = vram_avail_mb / 1024.0
+    ram_avail_gib = ram_avail_mb / 1024.0
+    for r in rows:
+        r["qubits_per_gb_vram_avail"] = (
+            round(float(r["n"]) / vram_avail_gib, 3)
+            if (use_gpu_eff and vram_avail_gib > 0.0)
+            else 0.0
+        )
+        r["qubits_per_gb_ram_avail"] = round(float(r["n"]) / max(ram_avail_gib, 1e-9), 3)
+
+    dense_max_qb = max(int(dense_sv["dense_max_qubits"]), 1)
+    density_summary: Dict[str, Dict[str, Any]] = {}
+    for bk in sorted({str(r["backend"]) for r in rows}):
+        sub = [r for r in rows if r["backend"] == bk]
+        max_n = max(int(r["n"]) for r in sub)
+        acc_sub = [
+            r
+            for r in sub
+            if float(r["mean_p_err"]) < 1e-3 and float(r["periodic_peak_overlap"]) >= 0.95
+        ]
+        max_n_acc = max((int(r["n"]) for r in acc_sub), default=0)
+        row_at_max = min(
+            [r for r in sub if int(r["n"]) == max_n],
+            key=lambda r: float(r["wall_ms"]),
+        )
+        density_summary[bk] = {
+            "max_n_achieved": int(max_n),
+            "max_n_accurate": int(max_n_acc),
+            "qubits_per_gb_avail_vram": (
+                round(float(max_n) / vram_avail_gib, 3)
+                if (use_gpu_eff and vram_avail_gib > 0.0)
+                else 0.0
+            ),
+            "qubits_per_gb_avail_ram": round(float(max_n) / max(ram_avail_gib, 1e-9), 3),
+            "peak_qubits_per_gb_used_vram": max(float(r["qubits_per_gb_vram_used"]) for r in sub),
+            "peak_qubits_per_gb_used_ram": max(float(r["qubits_per_gb_ram_used"]) for r in sub),
+            "peak_vram_mb": max(float(r["vram_after_mb"]) for r in sub),
+            "peak_rss_mb": max(float(r["rss_after_mb"]) for r in sub),
+            "density_gain_vs_dense": round(float(max_n) / float(dense_max_qb), 2),
+            "accurate_density_gain_vs_dense": round(float(max_n_acc) / float(dense_max_qb), 2),
+            "ms_per_qubit_at_max_n": round(float(row_at_max["wall_ms"]) / max(float(max_n), 1.0), 4),
+        }
+
+    sum_task_wall_ms = round(float(sum_task_total_ms), 3)
+    parallel_speedup = round(sum_task_wall_ms / max(batch_wall_ms, 1e-6), 3)
+    return {
+        "rows": rows,
+        "skipped_pairs": skipped_pairs,
+        "density_summary": density_summary,
+        "hardware_capacity": {
+            "use_gpu": bool(use_gpu_eff),
+            "ram_avail_gib": round(ram_avail_gib, 3),
+            "vram_avail_gib": round(vram_avail_gib, 3),
+            **dense_sv,
+        },
+        "workers_used": int(workers_used),
+        "batch_wall_ms": round(float(batch_wall_ms), 3),
+        "sum_task_wall_ms": sum_task_wall_ms,
+        "parallel_speedup": parallel_speedup,
+        "ace_max_n": int(ace_max_n),
+        "ace_shots_used": int(ace_shots),
+    }
+
+
 # ---------------------------------------------------------------------------
 # Clifford+RZ & QStabilizerHybrid Export (Cell 7)
 # ---------------------------------------------------------------------------
@@ -4226,6 +4567,7 @@ def generate_telemetry_plots(
     out_dir: Union[str, Path],
     comparison_result: Optional[Dict[str, Any]] = None,
     entangled_result: Optional[Dict[str, Any]] = None,
+    density_result: Optional[Dict[str, Any]] = None,
 ) -> List[str]:
     """Generate dark-mode, strictly ASCII-only matplotlib PNG telemetry figures."""
     import matplotlib  # noqa: PLC0415
@@ -4588,6 +4930,123 @@ def generate_telemetry_plots(
         plt.close(fig5)
         saved.append(str(p5))
 
+    # Figure 6 (optional): AQFT Qubit Density Frontier (qubits / GiB vs dense statevector)
+    density_rows = (density_result or {}).get("rows", [])
+    if density_rows:
+        hw_cap = (density_result or {}).get("hardware_capacity", {})
+        d_summary = (density_result or {}).get("density_summary", {})
+        use_gpu_d = bool(hw_cap.get("use_gpu")) and any(
+            float(r.get("vram_after_mb", 0.0)) > 0.0 for r in density_rows
+        )
+        dense_qpg = float(hw_cap.get("dense_qubits_per_gib") or 0.0)
+        dense_max_q = int(hw_cap.get("dense_max_qubits") or 0)
+        mem_lbl = "VRAM" if use_gpu_d else "RAM"
+
+        fig6, (ax6a, ax6b, ax6c) = plt.subplots(1, 3, figsize=(16.0, 4.8), dpi=130)
+        by_bk_b_d: Dict[Tuple[str, int], List[Dict[str, Any]]] = {}
+        for r in density_rows:
+            by_bk_b_d.setdefault((str(r["backend"]), int(r["b"])), []).append(r)
+
+        for idx, ((bk, b_val), d_rows) in enumerate(sorted(by_bk_b_d.items())):
+            d_rows = sorted(d_rows, key=lambda d: int(d["n"]))
+            ns_d = [int(d["n"]) for d in d_rows]
+            qpg_used = [
+                max(
+                    float(
+                        d.get("qubits_per_gb_vram_used", 0.0)
+                        if use_gpu_d
+                        else d.get("qubits_per_gb_ram_used", 0.0)
+                    ),
+                    0.1,
+                )
+                for d in d_rows
+            ]
+            ms_per_q = [float(d["wall_ms"]) / max(float(d["n"]), 1.0) for d in d_rows]
+            if bk == "ghost_loom":
+                ls, mk = "-", "o"
+            elif bk == "qrack_bridge":
+                ls, mk = "-.", "^"
+            else:
+                ls, mk = "--", "s"
+            c = palette[idx % len(palette)]
+            ax6a.loglog(ns_d, qpg_used, linestyle=ls, marker=mk, linewidth=2.0, color=c, label=f"{bk} (b={b_val})")
+            ax6c.plot(ns_d, ms_per_q, linestyle=ls, marker=mk, linewidth=2.0, color=c, label=f"{bk} (b={b_val})")
+
+        if dense_qpg > 0.0:
+            ax6a.axhline(
+                dense_qpg,
+                linestyle=":",
+                linewidth=1.8,
+                color="#f78166",
+                label=f"Dense SV ({dense_qpg:.2f} q/GiB, max {dense_max_q}q)",
+            )
+        ax6a.set_title(f"Qubits / GiB Used {mem_lbl} vs n")
+        ax6a.set_xlabel("Register width n (qubits, log)")
+        ax6a.set_ylabel(f"Qubits per GiB used {mem_lbl} (log)")
+        ax6a.grid(True, which="both")
+        ax6a.legend(fontsize=7)
+
+        # Panel B: Max & Accurate Qubits per GiB Available Memory vs Dense Baseline
+        known_order_d = ("ace", "ghost_loom", "qrack_bridge")
+        bks = [bk for bk in known_order_d if bk in d_summary] + sorted(
+            set(d_summary) - set(known_order_d)
+        )
+        bar_labels = ["dense_sv"] + bks
+        avail_key = (
+            "qubits_per_gb_avail_vram"
+            if (bool(hw_cap.get("use_gpu")) and float(hw_cap.get("vram_avail_gib") or 0.0) > 0.0)
+            else "qubits_per_gb_avail_ram"
+        )
+        avail_mem_lbl = "VRAM" if avail_key.endswith("vram") else "RAM"
+        avail_gib = float(
+            hw_cap.get("vram_avail_gib" if avail_mem_lbl == "VRAM" else "ram_avail_gib") or 1.0
+        )
+        max_vals = [dense_qpg] + [float(d_summary[bk].get(avail_key, 0.0)) for bk in bks]
+        acc_vals = [dense_qpg] + [
+            float(d_summary[bk].get("max_n_accurate", 0)) / max(avail_gib, 1e-9) for bk in bks
+        ]
+        xs_b = np.arange(len(bar_labels))
+        width_b = 0.36
+        bars_max = ax6b.bar(xs_b - width_b / 2.0, max_vals, width_b, color="#58a6ff", edgecolor="#30363d", label="max n / GiB")
+        bars_acc = ax6b.bar(xs_b + width_b / 2.0, acc_vals, width_b, color="#3fb950", edgecolor="#30363d", label="accurate n / GiB")
+        ax6b.set_xticks(xs_b)
+        ax6b.set_xticklabels(bar_labels, rotation=15, ha="right", fontsize=8)
+        for i_b, (bm, bk_lbl) in enumerate(zip(bars_max, bar_labels)):
+            val = bm.get_height()
+            if bk_lbl == "dense_sv":
+                note = f"{dense_max_q}q"
+            else:
+                gain = float(d_summary[bk_lbl].get("density_gain_vs_dense", 0.0))
+                max_n_b = int(d_summary[bk_lbl].get("max_n_achieved", 0))
+                note = f"{max_n_b}q\n({gain:.1f}x)"
+            ax6b.text(
+                bm.get_x() + bm.get_width() / 2.0,
+                val,
+                note,
+                ha="center",
+                va="bottom",
+                fontsize=6.5,
+                color="#c9d1d9",
+            )
+        ax6b.set_title(f"Qubits / GiB Avail. {avail_mem_lbl} (vs Dense)")
+        ax6b.set_ylabel(f"Qubits per GiB available {avail_mem_lbl}")
+        ax6b.grid(True, axis="y")
+        ax6b.legend(fontsize=7)
+
+        # Panel C: Runtime per qubit vs n (demonstrates O(n) scaling)
+        ax6c.set_xscale("log", base=2)
+        ax6c.set_title("Runtime per Qubit (wall_ms / n) vs n")
+        ax6c.set_xlabel("Register width n (qubits, log2)")
+        ax6c.set_ylabel("AQFT runtime per qubit (ms/q)")
+        ax6c.grid(True, which="both")
+        ax6c.legend(fontsize=7)
+
+        fig6.tight_layout()
+        p6 = out_path / "aqft_qubit_density.png"
+        fig6.savefig(p6)
+        plt.close(fig6)
+        saved.append(str(p6))
+
     return saved
 
 
@@ -4610,6 +5069,7 @@ def export_benchmark_artifacts(
     comparison_res: Optional[Dict[str, Any]] = None,
     entangled_res: Optional[Dict[str, Any]] = None,
     resource_profile: Optional[Dict[str, Any]] = None,
+    density_res: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, str]:
     """Export all structured metrics and metadata as JSON + CSV artifacts."""
     out_path = Path(out_dir)
@@ -4634,6 +5094,8 @@ def export_benchmark_artifacts(
         artifact["ace_vs_ghost_loom_benchmark"] = comparison_res
     if entangled_res is not None:
         artifact["ace_vs_ghost_loom_entangled_audit"] = entangled_res
+    if density_res is not None:
+        artifact["aqft_density_benchmark"] = density_res
 
     json_path = out_path / "aqft_benchmark_artifact.json"
     with open(json_path, "w", encoding="utf-8") as fh:
@@ -4660,6 +5122,9 @@ def export_benchmark_artifacts(
             "vram_delta_mb",
             "vram_scope",
             "est_mem_mb",
+            "qubits_per_gb_ram_used",
+            "qubits_per_gb_vram_used",
+            "qubits_per_gb_est_dense",
             "global_p0_shots",
             "mean_p_err",
             "max_p_err",
@@ -4686,6 +5151,16 @@ def export_benchmark_artifacts(
                 writer.writerow(row)
         result_paths["comparison_csv"] = str(comp_csv_path)
 
+    density_rows = (density_res or {}).get("rows", [])
+    if density_rows:
+        density_csv_path = out_path / "aqft_qubit_density.csv"
+        with open(density_csv_path, "w", encoding="utf-8", newline="") as fh:
+            writer = csv.DictWriter(fh, fieldnames=list(density_rows[0].keys()))
+            writer.writeheader()
+            for row in density_rows:
+                writer.writerow(row)
+        result_paths["density_csv"] = str(density_csv_path)
+
     return result_paths
 
 
@@ -4704,7 +5179,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     )
     parser.add_argument(
         "--mode",
-        choices=("smoke", "validate", "scale", "compare", "export", "all"),
+        choices=("smoke", "validate", "scale", "compare", "density", "export", "all"),
         default="smoke",
     )
     parser.add_argument("--cpu", action="store_true", help="Force CPU fallback.")
@@ -4712,6 +5187,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     parser.add_argument("--n-list", default=None, help="Comma-separated widths for scaling (default: 12,16,20 or auto).")
     parser.add_argument("--b-list", default=None, help="Comma-separated block widths for scaling (default: 4,6 or auto).")
     parser.add_argument("--shots", type=int, default=None, help="Shots per verification run (default: 1024 or auto).")
+    parser.add_argument("--density-n-list", default=None, help="Comma-separated widths for qubit-density sweep (default: auto).")
+    parser.add_argument("--density-b-list", default=None, help="Comma-separated block widths for qubit-density sweep (default: auto).")
+    parser.add_argument("--density-ace-max-n", type=int, default=None, help="Max width n for ACE in qubit-density sweep (default: auto).")
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--ghost-max-mult", type=int, default=2, help="Max Ghost Loom tile width multiplier * b.")
     parser.add_argument("--bridge-max-bonds", type=int, default=4, help="Max QrackBridge bond qubits per cut.")
@@ -4911,6 +5389,79 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 + br_str
             )
 
+    density_res: Optional[Dict[str, Any]] = None
+    if args.mode in ("density", "all"):
+        d_ns = (
+            _parse_int_list(args.density_n_list)
+            if args.density_n_list is not None
+            else (
+                list(resource_profile["density_ns"])
+                if resource_profile is not None
+                else [64, 128, 256, 512, 1024]
+            )
+        )
+        d_bs = (
+            _parse_int_list(args.density_b_list)
+            if args.density_b_list is not None
+            else (
+                list(resource_profile["density_bs"])
+                if resource_profile is not None
+                else [4]
+            )
+        )
+        d_ace_max_n = (
+            int(args.density_ace_max_n)
+            if args.density_ace_max_n is not None
+            else (
+                int(resource_profile["density_ace_max_n"])
+                if resource_profile is not None
+                else 256
+            )
+        )
+        d_shots = (
+            int(resource_profile["density_shots"])
+            if resource_profile is not None
+            else min(shots, 256)
+        )
+        density_res = run_aqft_density_benchmark(
+            n_list=d_ns,
+            b_list=d_bs,
+            shots=d_shots,
+            is_gpu=is_gpu,
+            ghost_max_mult=args.ghost_max_mult,
+            include_bridge=not args.no_bridge,
+            bridge_max_bonds=args.bridge_max_bonds,
+            ace_max_n=d_ace_max_n,
+            ace_max_shots=min(d_shots, 64),
+            max_mem_mb=max_mem_mb,
+            workers=workers,
+        )
+        hc = density_res["hardware_capacity"]
+        mem_tag = "VRAM" if (hc["use_gpu"] and hc["vram_avail_gib"] > 0) else "RAM"
+        print(
+            f"[density] rows={len(density_res['rows'])} skipped={len(density_res['skipped_pairs'])} "
+            f"workers={density_res['workers_used']} batch={density_res['batch_wall_ms']:.1f}ms "
+            f"({density_res['parallel_speedup']:.2f}x) dense_sv={hc['dense_max_qubits']}q "
+            f"({hc['dense_qubits_per_gib']:.2f} q/GiB {mem_tag})"
+        )
+        for bk, ds in density_res["density_summary"].items():
+            q_avail = (
+                ds["qubits_per_gb_avail_vram"]
+                if mem_tag == "VRAM"
+                else ds["qubits_per_gb_avail_ram"]
+            )
+            q_used = (
+                ds["peak_qubits_per_gb_used_vram"]
+                if mem_tag == "VRAM"
+                else ds["peak_qubits_per_gb_used_ram"]
+            )
+            print(
+                f"  {bk:>12s}: max_n={ds['max_n_achieved']:4d} acc_n={ds['max_n_accurate']:4d} "
+                f"q/GiB_avail={q_avail:6.2f} q/GiB_used={q_used:7.1f} "
+                f"gain={ds['density_gain_vs_dense']:6.1f}x ms/q={ds['ms_per_qubit_at_max_n']:.3f} "
+                f"peak_vram={ds['peak_vram_mb']:.1f}MiB peak_rss={ds['peak_rss_mb']:.1f}MiB"
+            )
+
     stab_res: Dict[str, Any] = {}
     if args.mode in ("export", "all"):
         stab_res = run_stabilizer_hybrid_export(n=8, b=4, out_dir=args.out_dir, shots=256)
@@ -4928,6 +5479,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             args.out_dir,
             comparison_result=comp_res,
             entangled_result=ent_res,
+            density_result=density_res,
         )
         artifacts = export_benchmark_artifacts(
             args.out_dir,
@@ -4943,6 +5495,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             comparison_res=comp_res,
             entangled_res=ent_res,
             resource_profile=resource_profile,
+            density_res=density_res,
         )
         print(f"[all] exported artifacts: {artifacts}")
 

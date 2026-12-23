@@ -164,9 +164,9 @@ Executed cleanly across all 10 cells (zero source diffs vs `4732a6e`) in [`pyqra
 | File | Description |
 | :--- | :--- |
 | [`launch_aqft_jupyter.sh`](./launch_aqft_jupyter.sh) | Pre-launch Bash wrapper that auto-sizes `QRACK_*` env vars from RAM/VRAM (or honors explicit overrides), writes `aqft_env_audit.json`, and launches Jupyter Lab |
-| [`aqft_engine.py`](./aqft_engine.py) | Core engine, RAM/VRAM resource probe & planner, live per-task RSS/VRAM telemetry, exact `StatevectorRef`, `AQFTAceEngine`, `AQFTGhostLoomEngine`, `AQFTBridgeEngine`, Choi-state prototype, validation/scaling/3-way comparison suites, `QStabilizerHybrid` export, 5 dark-mode ASCII plots (incl. `aqft_resource_heatmap.png`), JSON/CSV artifact export, and CLI |
-| [`pyqrack_ace_aqft.ipynb`](./pyqrack_ace_aqft.ipynb) | 10-cell (Cells 0–9) reproducible Jupyter/Colab notebook with `AUTO_SCALE`, peak RAM/VRAM summaries, and 3-way ACE vs Ghost Loom vs `QrackBridge` comparison |
-| [`test_aqft.py`](./test_aqft.py) | Lightweight CPU `unittest` suite (30 tests) validating math, auto-scaling planner & memory guards, VRAM parsers, parallel `spawn` workers, PyQrack ACE, Ghost Loom, `QrackBridge`, stabilizer integration, plotting, artifacts, and notebook syntax |
+| [`aqft_engine.py`](./aqft_engine.py) | Core engine, RAM/VRAM resource probe & planner, live per-task RSS/VRAM & qubit-density telemetry, exact `StatevectorRef`, `AQFTAceEngine`, `AQFTGhostLoomEngine`, `AQFTBridgeEngine`, Choi-state prototype, validation/scaling/3-way/density (`n=64..8192`) suites, `QStabilizerHybrid` export, 6 dark-mode ASCII plots (incl. `aqft_resource_heatmap.png` & `aqft_qubit_density.png`), JSON/CSV artifact export, and CLI |
+| [`pyqrack_ace_aqft.ipynb`](./pyqrack_ace_aqft.ipynb) | 10-cell (Cells 0–9) reproducible Jupyter/Colab notebook with `AUTO_SCALE`, peak RAM/VRAM summaries, AQFT qubit-density frontier, and 3-way ACE vs Ghost Loom vs `QrackBridge` comparison |
+| [`test_aqft.py`](./test_aqft.py) | Lightweight CPU `unittest` suite (31 tests) validating math, auto-scaling planner & memory guards, VRAM parsers, `n>=1024` bitwise peak verification, qubit-density frontier, parallel `spawn` workers, PyQrack ACE, Ghost Loom, `QrackBridge`, stabilizer integration, plotting, artifacts, and notebook syntax |
 | [`Docs/`](./Docs/) | Attached specification PDFs (`2612.05861v1.pdf` and `PyQrack_ACE_Implementatieplan_AQFT.pdf`) |
 
 ---
@@ -192,10 +192,13 @@ python3 aqft_engine.py --mode smoke --cpu --bootstrap-env --auto-scale
 # 3-way ACE vs Ghost Loom vs QrackBridge scaling & entangled Bell-pair audit (parallel workers)
 python3 aqft_engine.py --mode compare --cpu --bootstrap-env --n-list 12,16,20,32 --b-list 4 --shots 256 --ghost-max-mult 2 --bridge-max-bonds 4 --workers 0
 
-# Exact validation + 3-way comparison + stabilizer export + 5 plots + JSON/CSV artifacts (auto-scaled)
+# High-width AQFT qubit-density benchmark (qubits / GiB of VRAM or RAM vs dense statevector ceiling)
+python3 aqft_engine.py --mode density --cpu --bootstrap-env --density-n-list 64,128,256,512,1024 --density-b-list 4 --shots 64 --density-ace-max-n 256 --workers 0
+
+# Exact validation + 3-way comparison + density frontier + stabilizer export + 6 plots + JSON/CSV artifacts (auto-scaled)
 python3 aqft_engine.py --mode all --auto-scale --workers 0 --out-dir ./aqft_outputs
 
-# Run unit tests (30 tests)
+# Run unit tests (31 tests)
 python3 -m unittest -v test_aqft.py
 ```
 

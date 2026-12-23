@@ -653,6 +653,94 @@ class TestPyQrackIntegration(unittest.TestCase):
                 self.assertGreaterEqual(r["global_p0_shots"], 0.99, r)
                 self.assertAlmostEqual(r["periodic_peak_overlap"], 1.0, places=9, msg=str(r))
 
+    def test_large_n_periodic_no_overflow_and_density_benchmark(self) -> None:
+        cap = aqft_engine.compute_dense_statevector_capacity(23034.0)
+        self.assertEqual(cap["dense_max_qubits"], 31)
+        self.assertGreater(cap["dense_qubits_per_gib"], 1.3)
+
+        hw_l4 = {
+            "cpu_logical_cores": 12,
+            "ram_total_mb": 54229.0,
+            "ram_available_mb": 52443.0,
+            "gpus": [{"index": 0, "name": "NVIDIA L4", "vram_total_mb": 23034.0, "vram_available_mb": 22564.0, "source": "synthetic"}],
+            "gpu_count": 1,
+            "has_gpu": True,
+            "primary_gpu_name": "NVIDIA L4",
+            "vram_total_mb": 23034.0,
+            "vram_available_mb": 22564.0,
+        }
+        p_l4 = aqft_engine.plan_resource_profile(hw=hw_l4)
+        self.assertEqual(p_l4["tier"], "gpu_high")
+        self.assertIn(4096, p_l4["density_ns"])
+        self.assertIn(8192, p_l4["density_ns"])
+
+        # Verify bitwise periodic_peak_verify handles n >= 1024 with zero OverflowError
+        eng_big = aqft_engine.AQFTBridgeEngine(n=1040, b=4, max_bonds=4, is_gpu=False)
+        eng_big.prepare_periodic_dyadic(3)
+        eng_big.run_block_aqft(mode="direct_couplings")
+        per_big = eng_big.periodic_peak_verify(3, shots=16)
+        self.assertAlmostEqual(per_big["peak_overlap"], 1.0, places=9, msg=str(per_big))
+        self.assertAlmostEqual(per_big["xeb_normalized"], 1.0, places=9, msg=str(per_big))
+
+        # Run lightweight density benchmark, plot Figure 6 (CPU + synthetic GPU), and export CSV
+        density_res = aqft_engine.run_aqft_density_benchmark(
+            n_list=(32, 64, 128),
+            b_list=(4,),
+            shots=32,
+            ace_max_n=64,
+            is_gpu=False,
+            workers=1,
+            progress=False,
+        )
+        ds = density_res["density_summary"]
+        self.assertEqual(ds["ace"]["max_n_achieved"], 64)
+        self.assertEqual(ds["ghost_loom"]["max_n_achieved"], 128)
+        self.assertEqual(ds["ghost_loom"]["max_n_accurate"], 128)
+        self.assertEqual(ds["qrack_bridge"]["max_n_achieved"], 128)
+        self.assertEqual(ds["qrack_bridge"]["max_n_accurate"], 128)
+        self.assertGreater(ds["qrack_bridge"]["density_gain_vs_dense"], 1.0)
+
+        with tempfile.TemporaryDirectory() as td:
+            val_res = {"records": [], "seam_phase_profiles": [], "all_passed": True}
+            scale_res = {"rows": [r for r in density_res["rows"] if r["backend"] == "ace"], "log_log_slopes_vs_n": {}}
+            plots = aqft_engine.generate_telemetry_plots(
+                val_res, scale_res, td, density_result=density_res
+            )
+            p_density = Path(td) / "aqft_qubit_density.png"
+            self.assertTrue(p_density.exists())
+            self.assertGreater(p_density.stat().st_size, 1000)
+
+            # Synthetic GPU VRAM path for Figure 6
+            gpu_d = dict(density_res)
+            gpu_d["hardware_capacity"] = {
+                **density_res["hardware_capacity"],
+                "use_gpu": True,
+                "vram_avail_gib": 22.0,
+                "dense_max_qubits": 31,
+                "dense_qubits_per_gib": 1.41,
+            }
+            gpu_d["rows"] = [
+                {
+                    **r,
+                    "vram_after_mb": 188.0 + 4.0 * i,
+                    "qubits_per_gb_vram_used": round(float(r["n"]) / ((188.0 + 4.0 * i) / 1024.0), 2),
+                    "qubits_per_gb_vram_avail": round(float(r["n"]) / 22.0, 3),
+                }
+                for i, r in enumerate(density_res["rows"])
+            ]
+            with tempfile.TemporaryDirectory() as td_gpu:
+                aqft_engine.generate_telemetry_plots(val_res, scale_res, td_gpu, density_result=gpu_d)
+                p_gpu = Path(td_gpu) / "aqft_qubit_density.png"
+                self.assertTrue(p_gpu.exists())
+                self.assertGreater(p_gpu.stat().st_size, 1000)
+
+            env_audit = aqft_engine.audit_pre_import_env(strict=False)
+            arts = aqft_engine.export_benchmark_artifacts(
+                td, env_audit, self.api, {}, {}, val_res, scale_res, {}, plots, density_res=density_res
+            )
+            self.assertIn("density_csv", arts)
+            self.assertTrue(Path(arts["density_csv"]).exists())
+
 
 class TestNotebookIntegrity(unittest.TestCase):
     def test_notebook_structure_and_python_syntax(self) -> None:
