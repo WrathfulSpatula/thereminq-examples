@@ -146,6 +146,19 @@ Cells 8–9 rendered the first 4 dark-mode ASCII-only figures in `19f883a` (`aqf
 
 ---
 
+## Verified Colab L4 Parallel & Resource Heatmap Run (`999c0e2`)
+
+Executed cleanly across all 10 cells (zero source diffs vs `4732a6e`) in [`pyqrack_ace_aqft.ipynb`](./pyqrack_ace_aqft.ipynb) on Google Colab (**NVIDIA L4**, `23,034 MiB` VRAM, `54,229 MiB` RAM, 12 CPU logical cores, auto-scaled `tier=gpu_high`, `budget=17539 MiB`, `QRACK_MAX_PAGING_QB=29`, `QRACK_MAX_CPU_QB=28`, `QRACK_MAX_ALLOC_MB=17408`, **11 parallel `spawn` workers**):
+
+- **Parallel execution (`n=20..128, b=4..12`, `shots=4096`, `ace_shots=256`):** 105/105 tasks finished in **`105.5 s`** (`batch_wall_ms=105,488.4 ms` vs `sum_task_ms=778,671.3 ms` → **`7.38x` effective speedup**).
+- **Measured peak per-worker memory (`aqft_resource_heatmap.png`):**
+  - `ace`: Host RAM `628–631 MiB` (peak `631.4 MiB`), GPU VRAM `186–188 MiB` (flat across `n=20..128, b=4..12`).
+  - `qrack_bridge`: Host RAM `630–631 MiB` (peak `631.3 MiB`), GPU VRAM `186–188 MiB` (flat across `n=20..128, b=4..12`, `9.60x` faster than ACE at `n=128, b=4`).
+  - `ghost_loom`: Host RAM `628–632 MiB` (peak `631.6 MiB`), GPU VRAM `186–188 MiB` (`b=4..8`), `196–212 MiB` (`b=10`, `w=20`), `348–352 MiB` (`b=12, n=32..128`, `w=24`), peaking at **`572.0 MiB`** (`n=24, b=12`, two full-width `w=24` tiles).
+- **Plots & outputs:** All 5 dark-mode ASCII-only figures rendered and embedded in [`pyqrack_ace_aqft.ipynb`](./pyqrack_ace_aqft.ipynb), including `aqft_resource_heatmap.png`.
+
+---
+
 ## Files
 
 | File | Description |
