@@ -1,0 +1,7 @@
+upstream_data/
+LR-QAOA-QPU-Benchmarking/
+lrqaoa_outputs/
+lrqaoa_env_audit.json
+__pycache__/
+*.pyc
+.pytest_cache/

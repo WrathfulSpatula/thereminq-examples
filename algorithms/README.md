@@ -8,13 +8,14 @@ The `algorithms/` domain of the **ThereminQ-examples** repository houses referen
 
 ## 1. Taxonomic Overview & Directory Index
 
-The twenty-one modules within `algorithms/` are organized into five thematic pillars according to their computational paradigm and physical domain:
+The twenty-two modules within `algorithms/` are organized into five thematic pillars according to their computational paradigm and physical domain:
 
 | Directory | Algorithmic Domain | Primary Simulation Backend(s) | Key Theoretical & Verified References |
 | :--- | :--- | :--- | :--- |
 | [`aqft/`](./aqft/) | Block-wise Approximate Quantum Fourier Transform (PyQrack ACE, Ghost Loom & `QrackBridge`) | `pyqrack` (`QrackSimulator`, `QrackAceBackend`, `QrackBridge`, `QStabilizerHybrid`), `numpy`, `matplotlib` | [[60]](#ref-60) `2612.05861v1`, [[22]](#ref-22) `2304.14969` |
 | [`er-epr/`](./er-epr/) | Holographic Traversable Wormhole Teleportation | `pyqrack` | [[1]](#ref-1) `1306.0533`, [[2]](#ref-2) `1608.05687`, [[3]](#ref-3) `1911.06314` |
 | [`hhl/`](./hhl/) | Harrow–Hassidim–Lloyd Linear System Solver | `qiskit`, `qiskit_algorithms` | [[4]](#ref-4) `0811.3171`, [[5]](#ref-5) `1301.2340`, [[6]](#ref-6) `1802.08227` |
+| [`lr-qaoa/`](./lr-qaoa/) | Linear Ramp QAOA Cross-Platform QPU Benchmarking (5Q–156Q) | `pyqrack` (`QrackSimulator`, `QrackAceBackend`, exact light-cone), `pyqrackising` (classical ref), `networkx`, `matplotlib` | [[61]](#ref-61) `2502.06471`, [[62]](#ref-62) `2405.09169`, [[22]](#ref-22) `2304.14969` |
 | [`noisy-shors/`](./noisy-shors/) | Integer Factorization in Resource-Scaled Regimes | `pyqrack` (optional, illustrative fallback) | [[7]](#ref-7) `quant-ph/9508027`, [[8]](#ref-8) `quant-ph/9605011`, [[9]](#ref-9) `1905.09749` |
 | [`positron/`](./positron/) | Positronium Metrology via Unitary Inversion | `pyqrack` (Qiskit provider), `qiskit` | [[10]](#ref-10) `2506.04315` |
 | [`qaoa/`](./qaoa/) | Adaptive Quantum Approximate Optimization (ADAPT-QAOA) | `qiskit.quantum_info` (density matrix), `scipy`, `networkx` | [[11]](#ref-11) `1411.4028`, [[12]](#ref-12) `2005.10258` |
@@ -113,6 +114,12 @@ The twenty-one modules within `algorithms/` are organized into five thematic pil
 *   **Scripts:** [`maxcut-qaoa-gpt.py`](./qaoa/maxcut-qaoa-gpt.py)
 *   **Methodology:** Extends the standard Quantum Approximate Optimization Algorithm [[11]](#ref-11) to the adaptive mixer selection framework (ADAPT-QAOA) of Zhu *et al.* [[12]](#ref-12) for the Max-Cut combinatorial optimization problem. At each layer $k$, the operator $\hat{A}_k$ from a predefined mixer pool $\mathcal{P}$ that maximizes the energy gradient magnitude $|\langle \psi^{(k-1)} | [\hat{H}_C, \hat{A}_j] | \psi^{(k-1)} \rangle|$ is appended to the ansatz. States are propagated as `qiskit.quantum_info.DensityMatrix` objects (allowing an optional depolarizing noise probability), compared against a standard QAOA ansatz and the brute-force optimal cut, and plotted as approximation ratios, mixer gradients and optimal parameters.
 *   **Verified References:** [[11]](#ref-11) [arXiv:1411.4028](https://arxiv.org/abs/1411.4028), [[12]](#ref-12) [arXiv:2005.10258](https://arxiv.org/abs/2005.10258).
+
+#### `lr-qaoa/`: Linear Ramp QAOA Cross-Platform QPU Benchmarking (5Q–156Q)
+*   **Files:** [`lrqaoa_io.py`](./lr-qaoa/lrqaoa_io.py), [`lrqaoa_qrack.py`](./lr-qaoa/lrqaoa_qrack.py), [`worker_lrqaoa.py`](./lr-qaoa/worker_lrqaoa.py), [`lrqaoa_ising.py`](./lr-qaoa/lrqaoa_ising.py), [`lrqaoa_viz.py`](./lr-qaoa/lrqaoa_viz.py), [`launch_lrqaoa_jupyter.sh`](./lr-qaoa/launch_lrqaoa_jupyter.sh), [`lr_qaoa_benchmark.ipynb`](./lr-qaoa/lr_qaoa_benchmark.ipynb), [`test_lrqaoa.py`](./lr-qaoa/test_lrqaoa.py); plan PDF in [`lr-qaoa/Docs/`](./lr-qaoa/Docs/)
+*   **Methodology:** Reproduces the Linear Ramp QAOA (LR-QAOA) weighted Max-Cut benchmark of Montañez-Barrera, Michielsen, and Bernal Neira [[61]](#ref-61), [[62]](#ref-62) across 5Q–156Q and three topologies (1D-Chain, Native Layout Heavy-Hex / Square, and Fully Connected), maintaining strict separation between literal gate-level PyQrack execution (`QrackSimulator`, `QrackAceBackend`, exact per-edge light-cone engine with zero post-processing) and the `PyQrackIsing` classical utility baseline (`maxcut_tfim`, `spin_glass_solver`). Uses pre-import `QRACK_*` environment isolation via `launch_lrqaoa_jupyter.sh` and `worker_lrqaoa.py`, overflow-safe bit-by-bit cloning readout above 64 qubits, `is_error_detection=False` ACE defaults, JSONL/Parquet telemetry streaming, 4-figure dark-mode diagnostics, and upstream `scripts/build_site_data.py`-compatible `.npy` exports.
+*   **Verified CPU Baseline (`pyqrack==2.35.0`, `pyqrackising==9.22.0`):** `13/13` `pytest` checks passed — Gate 1 `5Q 1D` matches `complex128` NumPy exact statevector to `< 1e-5` (`p=3: 0.827115`, `p=10: 0.970737`), Gate 2 light-cone parity matches full `QrackSimulator` to `6.31e-08` on `1D-12` (`p=3`), `1D-100Q` exact light-cone agrees with upstream TN (`p=3: 0.782870`, `p=4: 0.830825`, `p=5: 0.857302`), Heavy-Hex `p=3, Δ=1.0` gives `0.772731` (`Eagle-r3`), `0.778200` (`Heron-r1`), `0.753928` (`Heron-r2`, mean `0.7683` vs. Table 2 `0.7668`), `1D-70Q` ACE subprocess runs with zero NaNs and full 70-bit strings, and exported `.npy` files pass upstream `scripts/build_site_data.py` unchanged.
+*   **Verified References:** [[61]](#ref-61) [arXiv:2502.06471](https://arxiv.org/abs/2502.06471), [[62]](#ref-62) [arXiv:2405.09169](https://arxiv.org/abs/2405.09169), [[22]](#ref-22) [arXiv:2304.14969](https://arxiv.org/abs/2304.14969).
 
 ---
 
@@ -408,3 +415,7 @@ Every arXiv identifier below was checked against its official arXiv record (titl
 <a id="ref-59"></a>**[59]** N. M. Sundaresan *et al.*, "Meter-scale quantum interconnects between large quantum processors," (2026), [arXiv:2610.29986](https://arxiv.org/abs/2610.29986).
 
 <a id="ref-60"></a>**[60]** A. A. Mele, J. Eisert, and L. Bittel, "Optimal Approximate Quantum Fourier Transform," (Dec 22, 2026), `hexagon:2612.05861v1`; copy in [`aqft/Docs/2612.05861v1.pdf`](./aqft/Docs/2612.05861v1.pdf).
+
+<a id="ref-61"></a>**[61]** J. A. Montañez-Barrera, K. Michielsen, and D. E. Bernal Neira, "Evaluating the performance of quantum processing units at large width and depth," *npj Quantum Information* **12**, 225 (2026), [arXiv:2502.06471](https://arxiv.org/abs/2502.06471); benchmark plan copy in [`lr-qaoa/Docs/LR-QAOA_Benchmark_Implementation_Plan.pdf`](./lr-qaoa/Docs/LR-QAOA_Benchmark_Implementation_Plan.pdf).
+
+<a id="ref-62"></a>**[62]** J. A. Montañez-Barrera and K. Michielsen, "Towards a universal QAOA protocol: Evidence of a scaling advantage in solving some combinatorial optimization problems," (2024), [arXiv:2405.09169](https://arxiv.org/abs/2405.09169).

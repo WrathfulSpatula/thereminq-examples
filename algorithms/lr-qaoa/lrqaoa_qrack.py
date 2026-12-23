@@ -1,0 +1,947 @@
+"""Gate-level LR-QAOA simulation engine on PyQrack (exact, SDRP, light-cone, ACE).
+
+Architectural Separation Principle:
+    This module executes ONLY literal Trotterized gate-level LR-QAOA unitaries
+    ``prod_{k=0}^{p-1} U_B(beta_k) U_C(gamma_k) |+>^{otimes N_q}`` with zero
+    classical post-processing. It NEVER imports ``pyqrackising``.
+
+``pyqrack`` is imported strictly lazily so the main Jupyter kernel remains free
+of native ``libqrack`` state and spawned workers read ``QRACK_*`` env vars cleanly.
+"""
+
+from __future__ import annotations
+
+import collections
+import concurrent.futures
+import inspect
+import math
+import multiprocessing
+import os
+import resource
+import subprocess
+import time
+from typing import Any, Sequence
+
+import networkx as nx
+import numpy as np
+
+from lrqaoa_io import (
+    analytical_random_stats,
+    compute_r_eff,
+    counts_from_uint8,
+    evaluate_cuts_uint8,
+    graph_edge_list,
+    linear_ramp_schedule,
+    normalize_topology,
+)
+
+QRACK_LIB_PATH = "/usr/local/lib/qrack/libqrack_pinvoke.so"
+
+_PYQRACK_CACHE: Any = None
+
+
+# --------------------------------------------------------------------------- hardware & lazy pyqrack API
+def import_pyqrack() -> Any:
+    """Lazily import ``pyqrack``, honoring ``PYQRACK_SHARED_LIB_PATH`` if present."""
+    global _PYQRACK_CACHE
+    if _PYQRACK_CACHE is not None:
+        return _PYQRACK_CACHE
+    if os.path.exists(QRACK_LIB_PATH):
+        os.environ.setdefault("PYQRACK_SHARED_LIB_PATH", QRACK_LIB_PATH)
+    import pyqrack  # noqa: PLC0415
+
+    _PYQRACK_CACHE = pyqrack
+    return pyqrack
+
+
+def probe_hardware_resources() -> dict[str, Any]:
+    """Probe CPU cores, host RAM, and GPU VRAM/GTT without importing pyqrack."""
+    cpu_cores = os.cpu_count() or 1
+    ram_total_mb = None
+    ram_avail_mb = None
+    if os.path.exists("/proc/meminfo"):
+        with open("/proc/meminfo", "r", encoding="utf-8") as fh:
+            for line in fh:
+                if line.startswith("MemTotal:"):
+                    ram_total_mb = round(int(line.split()[1]) / 1024.0, 2)
+                elif line.startswith("MemAvailable:"):
+                    ram_avail_mb = round(int(line.split()[1]) / 1024.0, 2)
+
+    gpus: list[dict[str, Any]] = []
+    vram_total_mb = None
+    vram_used_mb = None
+    try:
+        out = subprocess.check_output(
+            [
+                "nvidia-smi",
+                "--query-gpu=name,memory.total,memory.used,memory.free",
+                "--format=csv,noheader,nounits",
+            ],
+            text=True,
+            stderr=subprocess.DEVNULL,
+            timeout=5,
+        )
+        for line in out.strip().splitlines():
+            parts = [p.strip() for p in line.split(",")]
+            if len(parts) >= 4:
+                tot, used, free = float(parts[1]), float(parts[2]), float(parts[3])
+                gpus.append(
+                    {
+                        "vendor": "nvidia",
+                        "name": parts[0],
+                        "vram_total_mb": tot,
+                        "vram_used_mb": used,
+                        "vram_free_mb": free,
+                    }
+                )
+                vram_total_mb = max(vram_total_mb or 0.0, tot)
+                vram_used_mb = max(vram_used_mb or 0.0, used)
+    except Exception:
+        pass
+
+    # AMD sysfs VRAM/GTT fallback
+    if not gpus and os.path.isdir("/sys/class/drm"):
+        for entry in sorted(os.listdir("/sys/class/drm")):
+            dev_dir = f"/sys/class/drm/{entry}/device"
+            tot_p = f"{dev_dir}/mem_info_vram_total"
+            used_p = f"{dev_dir}/mem_info_vram_used"
+            gtt_p = f"{dev_dir}/mem_info_gtt_used"
+            if os.path.isfile(tot_p) and os.path.isfile(used_p):
+                try:
+                    tot = int(open(tot_p, "r", encoding="utf-8").read().strip()) / (1024.0**2)
+                    used = int(open(used_p, "r", encoding="utf-8").read().strip()) / (1024.0**2)
+                    gtt = (
+                        int(open(gtt_p, "r", encoding="utf-8").read().strip()) / (1024.0**2)
+                        if os.path.isfile(gtt_p)
+                        else None
+                    )
+                    gpus.append(
+                        {
+                            "vendor": "amd",
+                            "name": entry,
+                            "vram_total_mb": round(tot, 2),
+                            "vram_used_mb": round(used, 2),
+                            "gtt_used_mb": round(gtt, 2) if gtt is not None else None,
+                        }
+                    )
+                    vram_total_mb = max(vram_total_mb or 0.0, round(tot, 2))
+                    vram_used_mb = max(vram_used_mb or 0.0, round(used, 2))
+                except Exception:
+                    pass
+
+    return {
+        "cpu_logical_cores": cpu_cores,
+        "ram_total_mb": ram_total_mb,
+        "ram_available_mb": ram_avail_mb,
+        "has_gpu": bool(gpus),
+        "gpus": gpus,
+        "vram_total_mb": vram_total_mb,
+        "vram_used_mb": vram_used_mb,
+    }
+
+
+def current_peak_rss_mb() -> float:
+    """Return peak resident set size in MiB (Linux ru_maxrss is in KiB)."""
+    ru = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+    return round(float(ru) / 1024.0, 2)
+
+
+def _filter_kwargs(fn: Any, candidates: dict[str, Any]) -> dict[str, Any]:
+    params = inspect.signature(fn).parameters
+    if any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()):
+        return dict(candidates)
+    return {k: v for k, v in candidates.items() if k in params}
+
+
+def introspect_pyqrack_api() -> dict[str, Any]:
+    pq = import_pyqrack()
+    sim_cls = pq.QrackSimulator
+    ace_cls = getattr(pq, "QrackAceBackend", None)
+    params = list(inspect.signature(sim_cls.__init__).parameters.keys())
+    convention = "camelCase" if "qubitCount" in params else "snake_case"
+    return {
+        "pyqrack_version": getattr(pq, "__version__", "unknown"),
+        "param_convention": convention,
+        "sim_init_params": params,
+        "ace_init_params": (
+            list(inspect.signature(ace_cls.__init__).parameters.keys())
+            if ace_cls is not None
+            else []
+        ),
+        "has_QrackAceBackend": ace_cls is not None,
+    }
+
+
+def _resolve_is_opencl(is_opencl: bool | None) -> bool:
+    if is_opencl is not None:
+        return bool(is_opencl)
+    if os.environ.get("LRQAOA_USE_CPU", "0") == "1":
+        return False
+    dev = os.environ.get("QRACK_OCL_DEFAULT_DEVICE")
+    if dev is not None and str(dev).strip() == "-1":
+        return False
+    return True
+
+
+def make_qrack_simulator(
+    qubit_count: int = -1,
+    clone_sid: int = -1,
+    is_opencl: bool | None = None,
+    is_schmidt_decompose: bool = True,
+    is_stabilizer_hybrid: bool = False,
+    is_tensor_network: bool = False,
+    is_cpu_gpu_hybrid: bool = True,
+    is_binary_decision_tree: bool = False,
+) -> Any:
+    """Instantiate ``QrackSimulator`` across v1.x camelCase and v2.x snake_case APIs.
+
+    When ``is_tensor_network=False`` on v2.x, constructs via ``init_count_type`` so
+    ``QTensorNetwork`` cannot silently prune small rotation angles during exact runs.
+    """
+    pq = import_pyqrack()
+    sim_cls = pq.QrackSimulator
+    params = inspect.signature(sim_cls.__init__).parameters
+    use_gpu = _resolve_is_opencl(is_opencl)
+
+    if "qubitCount" in params:
+        kw: dict[str, Any] = {
+            "isOpenCL": use_gpu,
+            "isGpu": use_gpu,
+            "isSchmidtDecompose": bool(is_schmidt_decompose),
+            "isStabilizerHybrid": bool(is_stabilizer_hybrid),
+            "isTensorNetwork": bool(is_tensor_network),
+            "isCpuGpuHybrid": bool(is_cpu_gpu_hybrid),
+            "isBinaryDecisionTree": bool(is_binary_decision_tree),
+        }
+        if clone_sid > -1:
+            kw["cloneSid"] = int(clone_sid)
+        else:
+            kw["qubitCount"] = int(qubit_count)
+        return sim_cls(**_filter_kwargs(sim_cls.__init__, kw))
+
+    # v2.x snake_case API
+    if not is_tensor_network and clone_sid < 0:
+        from pyqrack.qrack_system import Qrack  # noqa: PLC0415
+
+        sim = sim_cls.__new__(sim_cls)
+        sim.is_pure_stabilizer = False
+        sim.sid = Qrack.qrack_lib.init_count_type(
+            int(qubit_count),
+            False,  # is_tensor_network OFF
+            False,  # is_schmidt_decompose_multi
+            bool(is_schmidt_decompose),
+            bool(is_stabilizer_hybrid),
+            bool(is_binary_decision_tree),
+            True,  # is_paged
+            False,  # is_noisy
+            bool(is_cpu_gpu_hybrid),
+            bool(use_gpu),
+            bool(os.environ.get("PYQRACK_HOST_POINTER_DEFAULT_ON")),
+            False,  # is_sparse
+        )
+        sim._throw_if_error()
+        return sim
+
+    kw = {
+        "is_gpu": use_gpu,
+        "is_stabilizer_hybrid": bool(is_stabilizer_hybrid),
+        "is_binary_decision_tree": bool(is_binary_decision_tree),
+    }
+    if clone_sid > -1:
+        kw["clone_sid"] = int(clone_sid)
+    else:
+        kw["qubit_count"] = int(qubit_count)
+    return sim_cls(**_filter_kwargs(sim_cls.__init__, kw))
+
+
+def make_qrack_ace(
+    qubit_count: int,
+    long_range_columns: int = 4,
+    long_range_rows: int = 4,
+    is_1d_chain: bool = False,
+    is_torus: bool = False,
+    is_error_detection: bool = False,
+    use_crossbars: bool = False,
+    is_opencl: bool | None = None,
+    sdrp: float | None = None,
+    is_stabilizer_hybrid: bool = False,
+) -> Any:
+    """Instantiate ``QrackAceBackend`` with safe defaults (error detection OFF)."""
+    pq = import_pyqrack()
+    ace_cls = pq.QrackAceBackend
+    params = inspect.signature(ace_cls.__init__).parameters
+    use_gpu = _resolve_is_opencl(is_opencl)
+
+    if "qubitCount" in params:
+        kw: dict[str, Any] = {
+            "qubitCount": int(qubit_count),
+            "longRangeColumns": int(long_range_columns),
+            "longRangeRows": int(long_range_rows),
+            "is1DChain": bool(is_1d_chain),
+            "isTorus": bool(is_torus),
+            "isErrorDetection": bool(is_error_detection),
+            "useCrossbars": bool(use_crossbars),
+            "isOpenCL": use_gpu,
+            "isGpu": use_gpu,
+            "isStabilizerHybrid": bool(is_stabilizer_hybrid),
+        }
+    else:
+        kw = {
+            "qubit_count": int(qubit_count),
+            "long_range_columns": int(long_range_columns),
+            "long_range_rows": int(long_range_rows),
+            "is_1d_chain": bool(is_1d_chain),
+            "is_torus": bool(is_torus),
+            "is_error_detection": bool(is_error_detection),
+            "use_crossbars": bool(use_crossbars),
+            "is_gpu": use_gpu,
+            "is_stabilizer_hybrid": bool(is_stabilizer_hybrid),
+        }
+
+    ace = ace_cls(**_filter_kwargs(ace_cls.__init__, kw))
+    if sdrp is not None and sdrp > 0.0 and hasattr(ace, "set_sdrp"):
+        ace.set_sdrp(float(sdrp))
+    return ace
+
+
+# --------------------------------------------------------------------------- gate-level LR-QAOA circuit
+def _apply_rzz(sim: Any, u: int, v: int, theta: float, pauli_z: Any) -> None:
+    """Apply ``exp(-i (theta/2) Z_u Z_v)`` via ``CNOT(u,v) RZ(theta, v) CNOT(u,v)``."""
+    sim.mcx([u], v)
+    sim.r(pauli_z, float(theta), v)
+    sim.mcx([u], v)
+
+
+def apply_lrqaoa_circuit(
+    sim: Any,
+    edges_w: Sequence[tuple[int, int, float]],
+    nq: int,
+    betas: Sequence[float],
+    gammas: Sequence[float],
+    normalize_weights: bool = True,
+    sign_parity: float = 1.0,
+) -> int:
+    """Execute literal Trotterized LR-QAOA circuit from ``|+>^{otimes nq}``.
+
+    Each layer ``k in 0..p-1`` applies:
+        - Problem unitary ``U_C(gamma_k)``: ``RZZ(2 * gamma_k * w_uv)`` per edge
+        - Mixer unitary ``U_B(beta_k)``: ``RX(-2 * beta_k)`` per qubit
+
+    Returns the number of logical 2-qubit ``RZZ`` gates applied.
+    """
+    pq = import_pyqrack()
+    pauli_x = pq.Pauli.PauliX
+    pauli_z = pq.Pauli.PauliZ
+
+    for q in range(nq):
+        sim.h(q)
+
+    if normalize_weights and edges_w:
+        max_w = max(abs(float(w)) for _, _, w in edges_w)
+        if max_w <= 0.0:
+            max_w = 1.0
+    else:
+        max_w = 1.0
+
+    sp = float(sign_parity)
+    n_rzz = 0
+    for beta_k, gamma_k in zip(betas, gammas):
+        g_scale = sp * 2.0 * float(gamma_k) / max_w
+        for u, v, w in edges_w:
+            if abs(w) > 1e-12:
+                _apply_rzz(sim, int(u), int(v), g_scale * float(w), pauli_z)
+                n_rzz += 1
+        b_angle = sp * (-2.0) * float(beta_k)
+        for q in range(nq):
+            sim.r(pauli_x, b_angle, q)
+
+    return n_rzz
+
+
+# --------------------------------------------------------------------------- expectation & overflow-safe sampling
+def exact_zz_expectation(sim: Any, u: int, v: int) -> float:
+    """Return exact two-qubit correlator ``<Z_u Z_v>`` without shot noise."""
+    pq = import_pyqrack()
+    if hasattr(sim, "pauli_expectation"):
+        val = float(sim.pauli_expectation([int(u), int(v)], [pq.Pauli.PauliZ, pq.Pauli.PauliZ]))
+        if not math.isnan(val):
+            return val
+    # Fallback from joint probabilities via prob_perm
+    p00 = float(sim.prob_perm([int(u), int(v)], [False, False]))
+    p01 = float(sim.prob_perm([int(u), int(v)], [False, True]))
+    p10 = float(sim.prob_perm([int(u), int(v)], [True, False]))
+    p11 = float(sim.prob_perm([int(u), int(v)], [True, True]))
+    return (p00 + p11) - (p01 + p10)
+
+
+def exact_maxcut_expectation(sim: Any, G: nx.Graph, max_cut: float) -> tuple[float, float]:
+    """Compute exact ``(E[C], E[r])`` via edge-by-edge ``<Z_u Z_v>`` correlators."""
+    exp_cut = 0.0
+    for u, v, w in graph_edge_list(G):
+        zz = exact_zz_expectation(sim, u, v)
+        exp_cut += w * 0.5 * (1.0 - zz)
+    exp_r = exp_cut / float(max_cut) if max_cut > 0.0 else 0.0
+    return float(exp_cut), float(exp_r)
+
+
+def sample_bitstrings_uint8(
+    sim: Any,
+    nq: int,
+    shots: int,
+    is_ace: bool = False,
+) -> np.ndarray:
+    """Sample ``shots`` bitstrings into a ``(shots, nq)`` ``np.uint8`` array.
+
+    For ``nq > 64`` or ``QrackAceBackend``, clones the state and reads ``m(q)``
+    bit-by-bit to avoid the 64-bit integer shot-mask limit in ``measure_shots()``.
+    """
+    if shots <= 0:
+        return np.empty((0, nq), dtype=np.uint8)
+
+    if not is_ace and nq <= 64:
+        raw = sim.measure_shots(list(range(nq)), int(shots))
+        arr = np.empty((len(raw), nq), dtype=np.uint8)
+        for s_idx, mask in enumerate(raw):
+            m_int = int(mask)
+            for q in range(nq):
+                arr[s_idx, q] = (m_int >> q) & 1
+        return arr
+
+    # Overflow-safe cloning + bit-by-bit readout (also handles QrackAceBackend)
+    arr = np.empty((shots, nq), dtype=np.uint8)
+    for s_idx in range(shots):
+        if is_ace:
+            clone = sim.clone()
+        else:
+            clone = make_qrack_simulator(clone_sid=sim.sid)
+        for q in range(nq):
+            arr[s_idx, q] = 1 if clone.m(q) else 0
+    return arr
+
+
+def run_negative_control(
+    G: nx.Graph,
+    max_cut: float,
+    shots: int = 1000,
+    r_rand_threshold: float | None = None,
+    seed: int = 42,
+) -> dict[str, Any]:
+    """Negative control with uniformly random bitstrings confirming ``r_eff <= 0``."""
+    rng = np.random.default_rng(seed)
+    bits = rng.integers(0, 2, size=(shots, G.number_of_nodes()), dtype=np.uint8)
+    cuts = evaluate_cuts_uint8(bits, G)
+    r_mean = float(cuts.mean() / max_cut) if max_cut > 0 else 0.0
+    if r_rand_threshold is None:
+        r_rand_threshold = analytical_random_stats(G, max_cut, shots)["threshold_3sigma"]
+    r_eff = compute_r_eff(r_mean, r_rand_threshold)
+    return {
+        "r_mean": r_mean,
+        "r_rand_threshold": float(r_rand_threshold),
+        "r_eff": r_eff,
+        "passes_negative_control": bool(r_eff <= 0.0),
+    }
+
+
+# --------------------------------------------------------------------------- Track 1: Exact & SDRP runner
+def run_exact_qrack(
+    G: nx.Graph,
+    max_cut: float,
+    p: int,
+    delta_gamma: float,
+    delta_beta: float | None = None,
+    shots: int = 1000,
+    sdrp: float | None = None,
+    is_opencl: bool | None = None,
+    normalize_weights: bool = True,
+    sign_parity: float = 1.0,
+    compute_shots: bool = True,
+    return_samples: bool = False,
+    seed: int = 42,
+) -> dict[str, Any]:
+    """Run exact (or SDRP-truncated) gate-level LR-QAOA on ``QrackSimulator``."""
+    nq = G.number_of_nodes()
+    edges_w = graph_edge_list(G)
+    betas, gammas = linear_ramp_schedule(p, delta_gamma, delta_beta)
+
+    t0 = time.perf_counter()
+    sim = make_qrack_simulator(
+        qubit_count=nq,
+        is_opencl=is_opencl,
+        is_schmidt_decompose=True,
+        is_stabilizer_hybrid=False,
+        is_tensor_network=False,
+    )
+    if sdrp is not None and sdrp > 0.0 and hasattr(sim, "set_sdrp"):
+        sim.set_sdrp(float(sdrp))
+
+    n_rzz = apply_lrqaoa_circuit(
+        sim,
+        edges_w,
+        nq,
+        betas,
+        gammas,
+        normalize_weights=normalize_weights,
+        sign_parity=sign_parity,
+    )
+    exp_cut, r_exact = exact_maxcut_expectation(sim, G, max_cut)
+    wall_circuit = time.perf_counter() - t0
+
+    r_shots = None
+    r_best = None
+    counts = None
+    if compute_shots and shots > 0:
+        bits = sample_bitstrings_uint8(sim, nq, shots, is_ace=False)
+        cuts = evaluate_cuts_uint8(bits, G)
+        r_shots = float(cuts.mean() / max_cut)
+        r_best = float(cuts.max() / max_cut)
+        if return_samples:
+            counts = counts_from_uint8(bits)
+
+    wall_total = time.perf_counter() - t0
+    ana = analytical_random_stats(G, max_cut, shots if shots > 0 else 1000)
+    r_eff_exact = compute_r_eff(r_exact, ana["threshold_3sigma"])
+    r_eff_shots = compute_r_eff(r_shots, ana["threshold_3sigma"]) if r_shots is not None else None
+    neg = run_negative_control(G, max_cut, shots if shots > 0 else 1000, ana["threshold_3sigma"], seed=seed)
+
+    has_nan = bool(math.isnan(r_exact) or (r_shots is not None and math.isnan(r_shots)))
+    out: dict[str, Any] = {
+        "backend": "sdrp" if (sdrp is not None and sdrp > 0.0) else "exact",
+        "nq": nq,
+        "edges": len(edges_w),
+        "p": int(p),
+        "delta": float(delta_gamma),
+        "delta_beta": float(delta_gamma if delta_beta is None else delta_beta),
+        "sdrp": float(sdrp or 0.0),
+        "shots": int(shots),
+        "normalize_weights": bool(normalize_weights),
+        "sign_parity": float(sign_parity),
+        "n_rzz_gates": n_rzz,
+        "n_2q_cx_equiv": 2 * n_rzz,
+        "expected_cut": exp_cut,
+        "r_exact": r_exact,
+        "r_shots": r_shots,
+        "r_best": r_best,
+        "r_rand_mean": ana["mean"],
+        "r_rand_sigma": ana["sigma_r"],
+        "r_rand_3sigma": ana["threshold_3sigma"],
+        "r_eff": r_eff_shots if r_eff_shots is not None else r_eff_exact,
+        "r_eff_exact": r_eff_exact,
+        "neg_control_r_eff": neg["r_eff"],
+        "wall_circuit_s": round(wall_circuit, 6),
+        "wall_time_s": round(wall_total, 6),
+        "effective_2q_gates_per_s": round((2 * n_rzz) / max(wall_circuit, 1e-9), 2),
+        "peak_rss_mb": current_peak_rss_mb(),
+        "status": "nan" if has_nan else "ok",
+    }
+    if return_samples and counts is not None:
+        out["samples"] = counts
+    return out
+
+
+# --------------------------------------------------------------------------- Track 2: Exact Light-Cone engine
+def extract_edge_light_cone(
+    G: nx.Graph,
+    u: int,
+    v: int,
+    p: int,
+    prune_outer_boundary: bool = True,
+) -> tuple[list[tuple[int, int, float]], int]:
+    """Extract induced light-cone subgraph of edge ``(u, v)`` at LR-QAOA depth ``p``.
+
+    Includes all vertices within shortest-path distance ``<= p`` from ``{u, v}``.
+    Relabels ``u -> 0``, ``v -> 1``, and remaining vertices ``2..k-1``.
+
+    When ``prune_outer_boundary=True``, omits edges whose endpoints are both at
+    exact distance ``p`` (they commute with all inner gates and cancel in ``<Z_u Z_v>``).
+    """
+    u_i, v_i = int(u), int(v)
+    dist: dict[int, int] = {u_i: 0, v_i: 0}
+    queue = collections.deque([u_i, v_i])
+    while queue:
+        node = queue.popleft()
+        d = dist[node]
+        if d >= p:
+            continue
+        for nbr in G.neighbors(node):
+            nb = int(nbr)
+            if nb not in dist:
+                dist[nb] = d + 1
+                queue.append(nb)
+
+    relabel: dict[int, int] = {u_i: 0, v_i: 1}
+    next_id = 2
+    for node in sorted(dist.keys()):
+        if node not in relabel:
+            relabel[node] = next_id
+            next_id += 1
+
+    cone_edges: list[tuple[int, int, float]] = []
+    for a, b, data in G.edges(data=True):
+        ai, bi = int(a), int(b)
+        if ai in dist and bi in dist:
+            if prune_outer_boundary and dist[ai] == p and dist[bi] == p:
+                continue
+            ra, rb = relabel[ai], relabel[bi]
+            if ra > rb:
+                ra, rb = rb, ra
+            cone_edges.append((ra, rb, float(data.get("weight", 1.0))))
+    cone_edges.sort()
+    return cone_edges, len(relabel)
+
+
+def _eval_light_cone_task(args: tuple[Any, ...]) -> tuple[Any, float]:
+    key, cone_edges, k, betas, gammas, normalize_w, max_w, is_opencl, sign_parity = args
+    sim = make_qrack_simulator(
+        qubit_count=k,
+        is_opencl=is_opencl,
+        is_schmidt_decompose=True,
+        is_stabilizer_hybrid=False,
+        is_tensor_network=False,
+    )
+    pq = import_pyqrack()
+    pauli_x = pq.Pauli.PauliX
+    pauli_z = pq.Pauli.PauliZ
+    for q in range(k):
+        sim.h(q)
+    scale_denom = max_w if normalize_w else 1.0
+    sp = float(sign_parity)
+    for beta_k, gamma_k in zip(betas, gammas):
+        g_scale = sp * 2.0 * float(gamma_k) / scale_denom
+        for a, b, w in cone_edges:
+            if abs(w) > 1e-12:
+                _apply_rzz(sim, a, b, g_scale * float(w), pauli_z)
+        b_angle = sp * (-2.0) * float(beta_k)
+        for q in range(k):
+            sim.r(pauli_x, b_angle, q)
+    zz = exact_zz_expectation(sim, 0, 1)
+    return key, float(zz)
+
+
+def run_light_cone_qrack(
+    G: nx.Graph,
+    max_cut: float,
+    p: int,
+    delta_gamma: float,
+    delta_beta: float | None = None,
+    workers: int = 1,
+    is_opencl: bool | None = None,
+    normalize_weights: bool = False,
+    sign_parity: float = 1.0,
+    prune_outer_boundary: bool = True,
+    max_cone_qubits: int = 30,
+) -> dict[str, Any]:
+    """Compute exact noiseless ``E[r]`` via per-edge light-cone decomposition."""
+    t0 = time.perf_counter()
+    edges_w = graph_edge_list(G)
+    global_max_w = max((abs(w) for _, _, w in edges_w), default=1.0) or 1.0
+    betas, gammas = linear_ramp_schedule(p, delta_gamma, delta_beta)
+
+    # Deduplicate isomorphic weighted edge light cones for substantial speedups.
+    edge_keys: list[tuple[float, Any]] = []
+    unique_tasks: dict[Any, tuple[Any, ...]] = {}
+    cone_sizes: list[int] = []
+    max_k = 0
+    for u, v, w in edges_w:
+        cone_edges, k = extract_edge_light_cone(
+            G, u, v, p, prune_outer_boundary=prune_outer_boundary
+        )
+        cone_sizes.append(k)
+        if k > max_k:
+            max_k = k
+        if k > max_cone_qubits:
+            raise MemoryError(
+                f"Light-cone for edge ({u}, {v}) at p={p} requires {k} qubits > max_cone_qubits={max_cone_qubits}."
+            )
+        canon = (k, tuple((a, b, round(ew, 12)) for a, b, ew in cone_edges))
+        edge_keys.append((w, canon))
+        if canon not in unique_tasks:
+            unique_tasks[canon] = (
+                canon,
+                cone_edges,
+                k,
+                betas.tolist(),
+                gammas.tolist(),
+                bool(normalize_weights),
+                global_max_w,
+                is_opencl,
+                float(sign_parity),
+            )
+
+    zz_cache: dict[Any, float] = {}
+    tasks = list(unique_tasks.values())
+    if workers > 1 and len(tasks) > 1:
+        ctx = multiprocessing.get_context("spawn")
+        with concurrent.futures.ProcessPoolExecutor(
+            max_workers=min(int(workers), len(tasks)),
+            mp_context=ctx,
+        ) as ex:
+            for key, zz in ex.map(_eval_light_cone_task, tasks):
+                zz_cache[key] = zz
+    else:
+        for task in tasks:
+            key, zz = _eval_light_cone_task(task)
+            zz_cache[key] = zz
+
+    exp_cut = 0.0
+    for w, key in edge_keys:
+        exp_cut += w * 0.5 * (1.0 - zz_cache[key])
+    exp_r = exp_cut / float(max_cut) if max_cut > 0.0 else 0.0
+    wall_s = time.perf_counter() - t0
+    ana = analytical_random_stats(G, max_cut, 1000)
+
+    return {
+        "backend": "lightcone",
+        "nq": G.number_of_nodes(),
+        "total_edges": len(edges_w),
+        "unique_cones": len(unique_tasks),
+        "p": int(p),
+        "delta": float(delta_gamma),
+        "delta_beta": float(delta_gamma if delta_beta is None else delta_beta),
+        "normalize_weights": bool(normalize_weights),
+        "prune_outer_boundary": bool(prune_outer_boundary),
+        "max_cone_qubits_seen": int(max_k),
+        "mean_cone_qubits": round(float(np.mean(cone_sizes)) if cone_sizes else 0.0, 2),
+        "expected_cut": float(exp_cut),
+        "r_exact": float(exp_r),
+        "r_eff": compute_r_eff(exp_r, ana["threshold_3sigma"]),
+        "r_rand_3sigma": ana["threshold_3sigma"],
+        "workers": int(workers),
+        "wall_time_s": round(wall_s, 6),
+        "peak_rss_mb": current_peak_rss_mb(),
+        "status": "nan" if math.isnan(exp_r) else "ok",
+    }
+
+
+# --------------------------------------------------------------------------- Track 3: Spatial partitioning & ACE
+def _count_cut_edges(edges: Sequence[tuple[int, int]], pos: dict[int, int], patch_size: int) -> int:
+    return sum(1 for u, v in edges if (pos[u] // patch_size) != (pos[v] // patch_size))
+
+
+def partition_graph_for_ace(
+    G: nx.Graph,
+    topology: str = "NL",
+    patch_size: int = 16,
+    two_opt_passes: int = 3,
+) -> dict[str, Any]:
+    """Build spatially localized node ordering minimizing inter-patch coupler cuts."""
+    topo = normalize_topology(topology)
+    nodes = sorted(int(n) for n in G.nodes())
+    nq = len(nodes)
+    edges = [(int(u), int(v)) for u, v in G.edges()]
+    ps = max(2, int(patch_size))
+
+    if topo in {"1D", "FC"} or nq <= ps or not edges:
+        perm = {n: i for i, n in enumerate(nodes)}
+        inv = list(nodes)
+        cuts = _count_cut_edges(edges, perm, ps)
+        return {
+            "perm": perm,
+            "inv_perm": inv,
+            "patch_size": ps,
+            "cut_edges": cuts,
+            "total_edges": len(edges),
+            "cut_fraction": round(cuts / max(1, len(edges)), 4),
+            "method": "identity",
+        }
+
+    # Candidate 1: BFS ordering from minimum-degree peripheral node
+    start = min(nodes, key=lambda n: G.degree(n))
+    bfs_order: list[int] = []
+    seen: set[int] = set()
+    for seed_node in [start] + nodes:
+        if seed_node in seen:
+            continue
+        q = collections.deque([seed_node])
+        seen.add(seed_node)
+        while q:
+            cur = q.popleft()
+            bfs_order.append(cur)
+            for nb in sorted(G.neighbors(cur), key=lambda x: G.degree(x)):
+                nbi = int(nb)
+                if nbi not in seen:
+                    seen.add(nbi)
+                    q.append(nbi)
+
+    candidates: list[tuple[str, list[int]]] = [("bfs", bfs_order)]
+
+    # Candidate 2: Fiedler vector (spectral) ordering per connected component
+    try:
+        spec_order: list[int] = []
+        for comp in nx.connected_components(G):
+            sub_nodes = sorted(int(x) for x in comp)
+            if len(sub_nodes) <= 2:
+                spec_order.extend(sub_nodes)
+                continue
+            sub = G.subgraph(sub_nodes)
+            fv = nx.fiedler_vector(sub, normalized=False, weight=None)
+            ordered = [sub_nodes[i] for i in np.argsort(fv)]
+            spec_order.extend(ordered)
+        candidates.append(("spectral", spec_order))
+    except Exception:
+        pass
+
+    best_name, best_order = min(
+        candidates,
+        key=lambda item: _count_cut_edges(edges, {n: i for i, n in enumerate(item[1])}, ps),
+    )
+
+    pos = {n: i for i, n in enumerate(best_order)}
+    order = list(best_order)
+    adj: dict[int, list[int]] = {n: [int(nb) for nb in G.neighbors(n)] for n in nodes}
+
+    # Fast greedy boundary swap refinement across adjacent patch seams
+    for _ in range(max(0, int(two_opt_passes))):
+        improved = False
+        n_patches = (nq + ps - 1) // ps
+        for p_idx in range(n_patches - 1):
+            a_start = p_idx * ps
+            a_end = min(nq, a_start + ps)
+            b_start = a_end
+            b_end = min(nq, b_start + ps)
+            for ia in range(a_start, a_end):
+                u = order[ia]
+                u_same = sum(1 for nb in adj[u] if pos[nb] // ps == p_idx)
+                u_other = sum(1 for nb in adj[u] if pos[nb] // ps == p_idx + 1)
+                if u_other <= u_same:
+                    continue
+                for ib in range(b_start, b_end):
+                    v = order[ib]
+                    v_same = sum(1 for nb in adj[v] if pos[nb] // ps == p_idx + 1)
+                    v_other = sum(1 for nb in adj[v] if pos[nb] // ps == p_idx)
+                    delta = (u_other - u_same) + (v_other - v_same)
+                    if G.has_edge(u, v):
+                        delta -= 2
+                    if delta > 0:
+                        order[ia], order[ib] = v, u
+                        pos[u], pos[v] = ib, ia
+                        improved = True
+                        break
+        if not improved:
+            break
+
+    cuts = _count_cut_edges(edges, pos, ps)
+    return {
+        "perm": pos,
+        "inv_perm": order,
+        "patch_size": ps,
+        "cut_edges": cuts,
+        "total_edges": len(edges),
+        "cut_fraction": round(cuts / max(1, len(edges)), 4),
+        "method": best_name,
+    }
+
+
+def run_ace_qrack(
+    G: nx.Graph,
+    max_cut: float,
+    p: int,
+    delta_gamma: float,
+    delta_beta: float | None = None,
+    topology: str = "NL",
+    shots: int = 1000,
+    long_range_columns: int = 4,
+    long_range_rows: int = 4,
+    sdrp: float | None = None,
+    is_opencl: bool | None = None,
+    normalize_weights: bool = True,
+    sign_parity: float = 1.0,
+    return_samples: bool = False,
+    seed: int = 42,
+) -> dict[str, Any]:
+    """Run patched ``QrackAceBackend`` LR-QAOA with safe defaults and overflow-safe sampling."""
+    topo = normalize_topology(topology)
+    nq = G.number_of_nodes()
+    patch_cap = max(2, long_range_columns * (1 if topo == "1D" else long_range_rows))
+    part = partition_graph_for_ace(G, topology=topo, patch_size=patch_cap)
+    perm = part["perm"]
+    inv_perm = part["inv_perm"]
+
+    relabeled_edges = [
+        (perm[int(u)], perm[int(v)], float(d.get("weight", 1.0)))
+        for u, v, d in G.edges(data=True)
+    ]
+    betas, gammas = linear_ramp_schedule(p, delta_gamma, delta_beta)
+
+    t0 = time.perf_counter()
+    ace = make_qrack_ace(
+        qubit_count=nq,
+        long_range_columns=long_range_columns,
+        long_range_rows=long_range_rows,
+        is_1d_chain=(topo == "1D"),
+        is_torus=False,
+        is_error_detection=False,
+        use_crossbars=False,
+        is_opencl=is_opencl,
+        sdrp=sdrp,
+    )
+    n_rzz = apply_lrqaoa_circuit(
+        ace,
+        relabeled_edges,
+        nq,
+        betas,
+        gammas,
+        normalize_weights=normalize_weights,
+        sign_parity=sign_parity,
+    )
+    wall_circuit = time.perf_counter() - t0
+
+    # Check for NaN propagation on marginal probabilities before sampling.
+    has_nan = False
+    try:
+        probe_probs = [float(ace.prob(q)) for q in range(min(nq, 8))]
+        has_nan = any(math.isnan(x) for x in probe_probs)
+    except Exception:
+        pass
+
+    bits_perm = sample_bitstrings_uint8(ace, nq, shots, is_ace=True)
+    # Unpermute columns back to original node labels 0..nq-1.
+    bits = np.empty_like(bits_perm)
+    for new_q, old_node in enumerate(inv_perm):
+        bits[:, old_node] = bits_perm[:, new_q]
+
+    cuts = evaluate_cuts_uint8(bits, G)
+    r_shots = float(cuts.mean() / max_cut)
+    r_best = float(cuts.max() / max_cut)
+    has_nan = has_nan or math.isnan(r_shots)
+    wall_total = time.perf_counter() - t0
+
+    ana = analytical_random_stats(G, max_cut, shots)
+    r_eff = compute_r_eff(r_shots, ana["threshold_3sigma"])
+    neg = run_negative_control(G, max_cut, shots, ana["threshold_3sigma"], seed=seed)
+
+    out: dict[str, Any] = {
+        "backend": "ace",
+        "topology": topo,
+        "nq": nq,
+        "edges": len(relabeled_edges),
+        "p": int(p),
+        "delta": float(delta_gamma),
+        "delta_beta": float(delta_gamma if delta_beta is None else delta_beta),
+        "sdrp": float(sdrp or 0.0),
+        "ace_lrc": int(long_range_columns),
+        "ace_lrr": int(long_range_rows),
+        "partition_method": part["method"],
+        "partition_cut_edges": part["cut_edges"],
+        "partition_cut_fraction": part["cut_fraction"],
+        "shots": int(shots),
+        "normalize_weights": bool(normalize_weights),
+        "sign_parity": float(sign_parity),
+        "n_rzz_gates": n_rzz,
+        "n_2q_cx_equiv": 2 * n_rzz,
+        "r_exact": None,
+        "r_shots": r_shots,
+        "r_best": r_best,
+        "r_rand_mean": ana["mean"],
+        "r_rand_sigma": ana["sigma_r"],
+        "r_rand_3sigma": ana["threshold_3sigma"],
+        "r_eff": r_eff,
+        "neg_control_r_eff": neg["r_eff"],
+        "wall_circuit_s": round(wall_circuit, 6),
+        "wall_time_s": round(wall_total, 6),
+        "effective_2q_gates_per_s": round((2 * n_rzz) / max(wall_circuit, 1e-9), 2),
+        "peak_rss_mb": current_peak_rss_mb(),
+        "status": "nan" if has_nan else "ok",
+    }
+    if return_samples:
+        out["samples"] = counts_from_uint8(bits)
+    return out

@@ -1,0 +1,112 @@
+# LR-QAOA Benchmarking on PyQrack & PyQrackIsing (`algorithms/lr-qaoa/`)
+
+[![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/twobombs/thereminq-examples/blob/main/algorithms/lr-qaoa/lr_qaoa_benchmark.ipynb)
+
+Reproducible Jupyter/Colab benchmark suite implementing the Linear Ramp Quantum Approximate Optimization Algorithm (**LR-QAOA**) protocol from **Montanez-Barrera, Michielsen & Bernal Neira, *npj Quantum Information* 12:225 (2026)** (`arXiv:2502.06471`) on **PyQrack** and **PyQrackIsing**, following [`Docs/LR-QAOA_Benchmark_Implementation_Plan.pdf`](./Docs/LR-QAOA_Benchmark_Implementation_Plan.pdf).
+
+> **Architectural Separation Principle**: Gate-level circuit simulation (**PyQrack**: `QrackSimulator` & `QrackAceBackend`) and the continuous/heuristic TFIM Max-Cut solver (**PyQrackIsing**) are strictly separated:
+> - `lrqaoa_qrack.py` executes the literal Trotterized LR-QAOA unitary $\prod_{k=0}^{p-1} U_B(\beta_k) U_C(\gamma_k)\,|+\rangle^{\otimes N_q}$ with zero post-processing and never imports `pyqrackising`.
+> - `lrqaoa_ising.py` runs `pyqrackising.maxcut_tfim` and `spin_glass_solver` purely as the classical utility bar and reference optimum solver for wide graphs ($N_q \ge 40$) and never imports `pyqrack`.
+> - `lrqaoa_io.py` and `launch_lrqaoa_jupyter.sh` never import either native library, keeping the main Jupyter kernel clean so spawned workers initialize `libqrack` and `QRACK_*` environment variables reliably.
+
+---
+
+## Directory Contents
+
+| File | Role |
+| :--- | :--- |
+| [`launch_lrqaoa_jupyter.sh`](./launch_lrqaoa_jupyter.sh) | Pre-launch wrapper exporting `QRACK_OCL_DEFAULT_DEVICE`, `QRACK_MAX_PAGING_QB`, `QRACK_MAX_ALLOC_QB`, `QRACK_MAX_CPU_QB`, and `QRACK_MAX_ALLOC_MB` before Python starts; writes `lrqaoa_env_audit.json` without importing `pyqrack`. |
+| [`lrqaoa_io.py`](./lrqaoa_io.py) | Upstream dataset loader (`alejomonbar/LR-QAOA-QPU-Benchmarking`, tolerant unpickler), standardized `networkx.Graph` loaders (`1D`, `NL`/`HE`/`SQ`, `FC`), vectorized WMC evaluator, empirical vs. analytical random $\sigma_r$ baseline, ramp schedule, 31-QPU curve loader, and upstream `.npy` exporter compatible with `scripts/build_site_data.py`. |
+| [`lrqaoa_qrack.py`](./lrqaoa_qrack.py) | Lazy-imported PyQrack gate-level engine with v1.x camelCase / v2.x snake_case adapter, exact `QrackSimulator` & SDRP runner, exact per-edge light-cone engine (with isomorphic cone deduplication & outer-boundary pruning), spatially partitioned `QrackAceBackend` runner (`is_error_detection=False`, `use_crossbars=False`), and overflow-safe bit-by-bit sampling for $N_q > 64$. |
+| [`worker_lrqaoa.py`](./worker_lrqaoa.py) | Isolated worker CLI & subprocess dispatcher setting `QRACK_*` env vars prior to `pyqrack` import, streaming JSONL/Parquet telemetry (wall-clock time, peak RSS, GPU VRAM/GTT, effective 2Q gate throughput, pass/fail status), and catching OOM/timeouts without losing prior points. |
+| [`lrqaoa_ising.py`](./lrqaoa_ising.py) | Strictly separated `PyQrackIsing` classical utility baseline (`maxcut_tfim`, `spin_glass_solver`), bitstring cut reconciliation, FC/1D/NL suite runner, and CPLEX / Quantinuum `H2-1` & `Helios-1` optima cross-audit. |
+| [`lrqaoa_viz.py`](./lrqaoa_viz.py) | 4-figure dark-mode ASCII-only diagnostic dashboard (`fig1_1d_nl_depth_scaling.png`, `fig2_fc15_sdrp_calibration.png`, `fig3_fc_width_scaling.png`, `fig4_wall_clock_reality.png`). |
+| [`lr_qaoa_benchmark.ipynb`](./lr_qaoa_benchmark.ipynb) | End-to-end 17-cell Google Colab & local Jupyter notebook covering Phases 0-5 (`QUICK_DEMO = True` default for fast CPU verification; set `QUICK_DEMO = False` on Colab L4/A100 GPUs for full sweeps). |
+| [`test_lrqaoa.py`](./test_lrqaoa.py) | 13-test pytest suite verifying WMC math, Gate 1/2 parity, light-cones, 64-bit-safe ACE worker execution, `PyQrackIsing` separation, upstream `build_site_data.py` schema validation, launcher, notebook, and plots. |
+| [`Docs/LR-QAOA_Benchmark_Implementation_Plan.pdf`](./Docs/LR-QAOA_Benchmark_Implementation_Plan.pdf) | Local copy of the implementation blueprint. |
+
+---
+
+## Quickstart
+
+### 1. Google Colab (Recommended for Full Sweeps)
+
+Open [`lr_qaoa_benchmark.ipynb`](./lr_qaoa_benchmark.ipynb) using the badge above, select a GPU runtime (L4 / A100), set `QUICK_DEMO = False` in Cell 0, and run all cells. Cell 0 automatically installs dependencies, clones this repository and `alejomonbar/LR-QAOA-QPU-Benchmarking`, and configures pre-import `QRACK_*` environment variables.
+
+### 2. Local Jupyter
+
+```bash
+./algorithms/lr-qaoa/launch_lrqaoa_jupyter.sh --sync-dataset
+# Or CPU-only dry-run audit:
+./algorithms/lr-qaoa/launch_lrqaoa_jupyter.sh --env-only --cpu --out-json /tmp/lrqaoa_env_audit.json
+```
+
+### 3. Isolated Worker CLI
+
+```bash
+# Exact 5Q 1D-chain at p=3 (Gate 1 check)
+python3 algorithms/lr-qaoa/worker_lrqaoa.py \
+  --topology 1D --nq 5 --p 3 --delta 1.0 --backend exact --device -1 \
+  --out-jsonl lrqaoa_outputs/telemetry.jsonl --negative-control
+
+# Exact light-cone 156Q Heavy-Hex at p=3 (Gate 2)
+python3 algorithms/lr-qaoa/worker_lrqaoa.py \
+  --topology NL --nl-key Heron-r2 --p 3 --delta 1.0 --backend lightcone --workers 4 \
+  --out-jsonl lrqaoa_outputs/telemetry.jsonl
+
+# Patched QrackAceBackend 100Q 1D-chain at p=20 (overflow-safe >64-bit readout)
+python3 algorithms/lr-qaoa/worker_lrqaoa.py \
+  --topology 1D --nq 100 --p 20 --delta 1.0 --backend ace --shots 1000 \
+  --ace-lrc 4 --ace-lrr 1 --out-jsonl lrqaoa_outputs/telemetry.jsonl
+```
+
+### 4. Verification Suite
+
+```bash
+pytest -v algorithms/lr-qaoa/test_lrqaoa.py
+```
+
+---
+
+## Verified CPU Baseline Results (`pyqrack==2.35.0`, `pyqrackising==9.22.0`)
+
+Verified on Linux x86_64 CPU against the cloned upstream `alejomonbar/LR-QAOA-QPU-Benchmarking` dataset (`13/13` pytest checks passed):
+
+- **Verification Gate 1 (Exact `QrackSimulator` vs. `complex128` NumPy & `qasm_simulator`):**
+  - `5Q 1D-Chain`, $\Delta = 1.0$, normalized weights ($w / \max|w|$):
+    - $p = 3$: PyQrack `E[r] = 0.827115` == NumPy `0.827115` (vs. 1000-shot `qasm_simulator` `0.817500`); inverted relative sign $(+\gamma, +\beta)$ gives `0.172885`.
+    - $p = 10$: PyQrack `E[r] = 0.970737` == NumPy `0.970737` (vs. 1000-shot `qasm_simulator` `0.969333`).
+  - `15Q FC`, $\Delta = 0.63$, $p = 3$: passed within tolerance of `qasm_simulator` (`0.836818`).
+  - Negative control (uniform random bitstrings): $r_{\mathrm{eff}} \le 0$ confirmed on all runs.
+- **Verification Gate 2 (Exact Per-Edge Light-Cone Engine):**
+  - Local-vs-global exact parity (`1D-12`, $p = 3$, $\Delta = 1.0$): full `QrackSimulator = 0.83272380`, pruned light-cone `= 0.83272387`, unpruned light-cone `= 0.83272384` (**max diff `6.31e-08`**).
+  - `1D-Chain 100Q` ($\Delta = 1.0$, normalized weights): `p=3` (`max_k=8`) `E[r] = 0.782870` (upstream TN: `0.78374–0.79509`), `p=4` (`max_k=10`) `E[r] = 0.830825` (upstream TN: `0.82734–0.83094`), `p=5` (`max_k=12`) `E[r] = 0.857302` (upstream TN: `0.85765–0.86182`).
+  - Upstream `NL-problems.npy` Heavy-Hex at $p = 3$, $\Delta = 1.00$ (`max_k = 15`, raw weights):
+    - `Eagle-r3` (127Q): `E[r] = 0.772731` (`8.12 s` CPU)
+    - `Heron-r1` (133Q): `E[r] = 0.778200` (`8.92 s` CPU)
+    - `Heron-r2` (156Q): `E[r] = 0.753928` (`11.08 s` CPU)
+    - Mean across the three Heavy-Hex layouts: `0.7683` (Table 2 reference: `0.7668`).
+- **64-Bit Shot-Mask Limit & ACE Guard:** Isolated subprocess run on `1D-70Q` at $p = 5$ with `QrackAceBackend` (`is_error_detection=False`, `use_crossbars=False`) completed with zero NaNs, full 70-bit bitstrings (no 64-bit truncation), $r_{\mathrm{shots}} > r_{\mathrm{rand},3\sigma}$, and negative control $r_{\mathrm{eff}} \le 0$.
+- **Upstream Schema Validation:** Exported `pyqrack_exact/5_1D.npy` and `pyqrack_ace/100_1D.npy` passed upstream `scripts/build_site_data.py` unchanged with exit code `0`.
+- **Note on Full Sweeps:** Heavy sweeps (`156Q HE p=1..5`, `100Q 1D p=1..12`, `FC 35Q-93Q`, full `PyQrackIsing` `quality={2,4,6}`) are configured for Google Colab GPUs via `QUICK_DEMO = False` in [`lr_qaoa_benchmark.ipynb`](./lr_qaoa_benchmark.ipynb).
+
+---
+
+## Reference Verification Targets
+
+| Target Milestone | Topology & Width | Depth / Shots | Reference Benchmark Value |
+| :--- | :--- | :--- | :--- |
+| Gate 2: Exact Light-Cone (HE) | Heavy-Hex NL ($\Delta = 1.0$) | $p = 3$ (exact) | $r = 0.7668$ (Table 2) |
+| Gate 2: Exact Light-Cone (SQ) | Square Lattice NL ($\Delta = 1.0$) | $p = 3$ (exact) | $r = 0.6472$ (Table 2) |
+| Superconducting 1D-Chain Peak | 1D-Chain, 100Q | $p = 20, M = 1000$ | `ibm_pittsburgh`: $r = 0.870$ (fractional gates) |
+| Superconducting NL Peak | Heavy-Hex, 156Q | $p = 25, M = 1000$ | `ibm_boston`: $r = 0.835$ (fractional gates) |
+| Trapped-Ion FC Frontier | Fully Connected, 93Q | $p = 3, M = 10$ | `quantinuum_helios_1`: $r = 0.884, r_{\mathrm{eff}} = 0.089$ |
+| Superconducting FC Frontier | Fully Connected, 35Q | $p = 3, M = 1000$ | `ibm_boston`: $r_{\mathrm{eff}} = 0.004$ (5,355 2Q gates) |
+
+---
+
+## References
+
+- J. A. Montanez-Barrera, K. Michielsen, and D. E. Bernal Neira, *"Evaluating the performance of quantum processing units at large width and depth,"* *npj Quantum Information* **12**, 225 (2026), [arXiv:2502.06471](https://arxiv.org/abs/2502.06471).
+- J. A. Montanez-Barrera and K. Michielsen, *"Towards a universal QAOA protocol: Evidence of a scaling advantage in solving some combinatorial optimization problems,"* [arXiv:2405.09169](https://arxiv.org/abs/2405.09169) (2024).
+- Upstream benchmark repository & dataset: [alejomonbar/LR-QAOA-QPU-Benchmarking](https://github.com/alejomonbar/LR-QAOA-QPU-Benchmarking).
