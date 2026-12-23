@@ -24,12 +24,14 @@ from __future__ import annotations
 
 import argparse
 import cmath
+import concurrent.futures
 import csv
 import datetime
 import gc
 import inspect
 import json
 import math
+import multiprocessing
 import os
 import platform
 import re
@@ -446,6 +448,24 @@ def plan_resource_profile(
         )
         peak_est_mb = est_fb["peak_mb"]
 
+    cpu_limit = min(12, max(1, cpu_cores - 1) if cpu_cores >= 4 else max(1, cpu_cores))
+    if quick_demo:
+        recommended_workers = min(cpu_limit, 2)
+    elif use_gpu:
+        recommended_workers = max(
+            1,
+            min(
+                cpu_limit,
+                max(1, int(vram_budget_mb // 768.0)),
+                max(1, int(ram_budget_mb // 768.0)),
+            ),
+        )
+    else:
+        recommended_workers = max(
+            1,
+            min(cpu_limit, max(1, int(ram_budget_mb // 512.0))),
+        )
+
     return {
         "tier": tier,
         "use_gpu": bool(use_gpu),
@@ -463,6 +483,7 @@ def plan_resource_profile(
         "scale_shots": int(scale_shots),
         "ghost_max_mult": int(ghost_max_mult),
         "estimated_peak_mb": round(float(peak_est_mb), 4),
+        "recommended_workers": int(recommended_workers),
     }
 
 
@@ -3123,6 +3144,271 @@ def run_exact_validation_suite(
 # ---------------------------------------------------------------------------
 
 
+def _ensure_spawn_pythonpath() -> None:
+    """Ensure spawned worker processes can import ``aqft_engine`` (critical on Colab)."""
+    aqft_dir = str(Path(__file__).resolve().parent)
+    existing = os.environ.get("PYTHONPATH", "")
+    parts = [p for p in existing.split(os.pathsep) if p] if existing else []
+    if aqft_dir not in parts:
+        os.environ["PYTHONPATH"] = os.pathsep.join([aqft_dir] + parts) if parts else aqft_dir
+
+
+def _worker_init(env_overrides: Dict[str, str]) -> None:
+    """Initializer for ``spawn`` workers: pin BLAS/OpenMP threads and apply pre-import QRACK_* env."""
+    os.environ["OMP_NUM_THREADS"] = "1"
+    os.environ["OPENBLAS_NUM_THREADS"] = "1"
+    os.environ["MKL_NUM_THREADS"] = "1"
+    for k, v in env_overrides.items():
+        os.environ[k] = v
+
+
+def _run_single_benchmark_task(task: Dict[str, Any]) -> Dict[str, Any]:
+    """Execute one independent ``(n, b, backend)`` benchmark task and return its result row."""
+    backend = str(task["backend"])
+    mode = str(task["mode"])
+    n = int(task["n"])
+    b = int(task["b"])
+    shots = int(task["shots"])
+    is_gpu = task["is_gpu"]
+    L = math.ceil(n / b)
+    n_layers = max(1, 2 * L - 3)
+    x_test = ((1 << (n - 1)) | (1 << (n // 2)) | 1) & ((1 << n) - 1)
+    period_k = min(3, n - 2)
+    rss0 = _get_rss_mb()
+
+    if backend == "ace":
+        t0 = time.perf_counter()
+        eng = AQFTAceEngine(n=n, b=b, is_gpu=is_gpu, virtual_pi=bool(task.get("virtual_pi", True)))
+        eng.prepare_basis_state(x_test)
+        counts = eng.run_block_aqft(mode=mode)
+        wall_ms = (time.perf_counter() - t0) * 1000.0
+        ver = eng.analytical_uncompute_and_verify(x_test, shots=shots)
+        rss1 = _get_rss_mb()
+        del eng
+        eng_p = AQFTAceEngine(n=n, b=b, is_gpu=is_gpu, virtual_pi=bool(task.get("virtual_pi", True)))
+        eng_p.prepare_periodic_dyadic(period_k)
+        eng_p.run_block_aqft(mode=mode)
+        per = eng_p.periodic_peak_verify(period_k, shots=shots)
+        del eng_p
+        widest_tile = int(b)
+        total_ghosts = 0
+        ghost_coverage = 0.0
+        mean_ghost_drift = 0.0
+        peak_bonds = 0
+        truncations = 0
+        fidelity_estimate = 1.0
+    elif backend in ("ghost_loom", "loom_mean", "loom_cut"):
+        lm = str(task["loom_mode"])
+        hops = int(task["ghost_hops"])
+        wmax = min(int(task["ghost_max_width"]), n)
+        t0 = time.perf_counter()
+        eng_l = AQFTGhostLoomEngine(
+            n=n,
+            b=b,
+            loom_mode=lm,
+            ghost_hops=hops,
+            ghost_max_width=wmax,
+            is_gpu=is_gpu,
+            virtual_pi=True,
+        )
+        eng_l.prepare_basis_state(x_test)
+        counts = eng_l.run_block_aqft(mode=mode)
+        wall_ms = (time.perf_counter() - t0) * 1000.0
+        ver = eng_l.analytical_uncompute_and_verify(x_test, shots=shots)
+        rss1 = _get_rss_mb()
+        tel = eng_l.ghost_telemetry()
+        del eng_l
+        eng_lp = AQFTGhostLoomEngine(
+            n=n,
+            b=b,
+            loom_mode=lm,
+            ghost_hops=hops,
+            ghost_max_width=wmax,
+            is_gpu=is_gpu,
+            virtual_pi=True,
+        )
+        eng_lp.prepare_periodic_dyadic(period_k)
+        eng_lp.run_block_aqft(mode=mode)
+        per = eng_lp.periodic_peak_verify(period_k, shots=shots)
+        del eng_lp
+        widest_tile = int(tel["widest_tile"])
+        total_ghosts = int(tel["total_ghosts"])
+        ghost_coverage = float(tel["ghost_coverage"])
+        mean_ghost_drift = float(tel["mean_ghost_drift"])
+        peak_bonds = 0
+        truncations = 0
+        fidelity_estimate = 1.0
+    elif backend == "qrack_bridge":
+        max_bonds = int(task["bridge_max_bonds"])
+        t0 = time.perf_counter()
+        eng_br = AQFTBridgeEngine(
+            n=n,
+            b=b,
+            max_bonds=max_bonds,
+            is_gpu=is_gpu,
+            virtual_pi=True,
+        )
+        eng_br.prepare_basis_state(x_test)
+        counts = eng_br.run_block_aqft(mode=mode)
+        wall_ms = (time.perf_counter() - t0) * 1000.0
+        ver = eng_br.analytical_uncompute_and_verify(x_test, shots=shots)
+        rss1 = _get_rss_mb()
+        tel_br = eng_br.bridge_telemetry()
+        del eng_br
+        eng_br_p = AQFTBridgeEngine(
+            n=n,
+            b=b,
+            max_bonds=max_bonds,
+            is_gpu=is_gpu,
+            virtual_pi=True,
+        )
+        eng_br_p.prepare_periodic_dyadic(period_k)
+        eng_br_p.run_block_aqft(mode=mode)
+        per = eng_br_p.periodic_peak_verify(period_k, shots=shots)
+        del eng_br_p
+        widest_tile = int(tel_br["widest_tile"])
+        total_ghosts = 0
+        ghost_coverage = 0.0
+        mean_ghost_drift = 0.0
+        peak_bonds = int(tel_br["peak_bonds"])
+        truncations = int(tel_br["truncations"])
+        fidelity_estimate = float(tel_br["fidelity_estimate"])
+    else:
+        raise ValueError(f"Unknown benchmark backend: {backend!r}")
+
+    if widest_tile >= 18:
+        gc.collect()
+
+    row: Dict[str, Any] = {
+        "backend": backend,
+        "mode": mode,
+        "n": int(n),
+        "b": int(b),
+        "L": int(L),
+        "n_layers": int(n_layers),
+        "total_gates": int(sum(counts.values())),
+        "widest_tile": widest_tile,
+        "total_ghosts": total_ghosts,
+        "ghost_coverage": ghost_coverage,
+        "mean_ghost_drift": mean_ghost_drift,
+        "peak_bonds": peak_bonds,
+        "truncations": truncations,
+        "fidelity_estimate": fidelity_estimate,
+        "wall_ms": round(wall_ms, 3),
+        "ms_per_layer": round(wall_ms / float(n_layers), 3),
+        "rss_before_mb": rss0,
+        "rss_after_mb": rss1,
+        "rss_delta_mb": round(rss1 - rss0, 3),
+        "global_p0_shots": float(ver["global_p0_shots"]),
+        "mean_p_err": float(ver["mean_p_err"]),
+        "max_p_err": float(ver["max_p_err"]),
+        "mean_seam_err": float(ver["mean_seam_err"]),
+        "mean_bulk_err": float(ver["mean_bulk_err"]),
+        "periodic_peak_overlap": float(per["peak_overlap"]),
+        "periodic_xeb_norm": float(per["xeb_normalized"]),
+    }
+    return row
+
+
+def _run_single_benchmark_task_timed(task: Dict[str, Any]) -> Tuple[Dict[str, Any], float]:
+    """Run one benchmark task and return ``(row, full_task_wall_ms)``."""
+    t0 = time.perf_counter()
+    row = _run_single_benchmark_task(task)
+    return row, (time.perf_counter() - t0) * 1000.0
+
+
+def _resolve_worker_count(workers: Optional[int], is_gpu: bool) -> int:
+    if workers is None:
+        return 1
+    w = int(workers)
+    if w <= 0:
+        return int(plan_resource_profile(force_cpu=not is_gpu)["recommended_workers"])
+    return max(1, w)
+
+
+def _dispatch_benchmark_tasks(
+    tasks: List[Dict[str, Any]],
+    workers: int,
+    max_mem_mb: Optional[float],
+    is_gpu: bool,
+) -> Tuple[List[Dict[str, Any]], int, float, float]:
+    """Run benchmark tasks sequentially or across a memory-gated LPT ``spawn`` worker pool."""
+    if not tasks:
+        return [], 1, 0.0, 0.0
+
+    t_start = time.perf_counter()
+    if workers <= 1 or len(tasks) <= 1:
+        pairs = [_run_single_benchmark_task_timed(t) for t in tasks]
+        rows = [p[0] for p in pairs]
+        sum_total_ms = sum(p[1] for p in pairs)
+        return rows, 1, (time.perf_counter() - t_start) * 1000.0, sum_total_ms
+
+    _ensure_spawn_pythonpath()
+    n_workers = min(int(workers), len(tasks))
+    per_worker_overhead = 450.0 if is_gpu else 128.0
+    task_mem_budget: Optional[float] = (
+        max(512.0, float(max_mem_mb) - n_workers * per_worker_overhead)
+        if max_mem_mb is not None
+        else None
+    )
+
+    # Longest-Processing-Time / heaviest-first queue
+    queue = sorted(
+        tasks,
+        key=lambda t: (-float(t["_est_mem_mb"]), -int(t["b"]), -int(t["n"])),
+    )
+    env_snap = {
+        k: v
+        for k, v in os.environ.items()
+        if k.startswith("QRACK_") or k in ("AQFT_USE_CPU", "PYQRACK_SHARED_LIB_PATH")
+    }
+
+    results_by_idx: Dict[int, Dict[str, Any]] = {}
+    sum_total_ms = 0.0
+    in_flight: Dict[concurrent.futures.Future, Tuple[int, float]] = {}
+    in_flight_mem = 0.0
+
+    mp_ctx = multiprocessing.get_context("spawn")
+    with concurrent.futures.ProcessPoolExecutor(
+        max_workers=n_workers,
+        mp_context=mp_ctx,
+        initializer=_worker_init,
+        initargs=(env_snap,),
+    ) as pool:
+        while queue or in_flight:
+            dispatched = True
+            while queue and len(in_flight) < n_workers and dispatched:
+                dispatched = False
+                for idx_q, cand in enumerate(queue):
+                    est_mb = float(cand["_est_mem_mb"])
+                    if (
+                        task_mem_budget is None
+                        or (in_flight_mem + est_mb <= task_mem_budget)
+                        or len(in_flight) == 0
+                    ):
+                        task = queue.pop(idx_q)
+                        fut = pool.submit(_run_single_benchmark_task_timed, task)
+                        in_flight[fut] = (int(task["_order_idx"]), est_mb)
+                        in_flight_mem += est_mb
+                        dispatched = True
+                        break
+            if not in_flight:
+                break
+            done, _ = concurrent.futures.wait(
+                list(in_flight.keys()),
+                return_when=concurrent.futures.FIRST_COMPLETED,
+            )
+            for fut in done:
+                order_idx, est_mb = in_flight.pop(fut)
+                in_flight_mem = max(0.0, in_flight_mem - est_mb)
+                row, t_ms = fut.result()
+                results_by_idx[order_idx] = row
+                sum_total_ms += t_ms
+
+    ordered_rows = [results_by_idx[k] for k in sorted(results_by_idx.keys())]
+    return ordered_rows, n_workers, (time.perf_counter() - t_start) * 1000.0, sum_total_ms
+
+
 def run_scaling_benchmark(
     n_list: Sequence[int] = (20, 24, 32, 48, 64),
     b_list: Sequence[int] = (4, 6, 8),
@@ -3130,80 +3416,77 @@ def run_scaling_benchmark(
     is_gpu: Optional[bool] = None,
     mode: str = "overlapping_pairs",
     max_mem_mb: Optional[float] = None,
+    workers: int = 1,
 ) -> Dict[str, Any]:
     """Scale ``AQFTAceEngine`` across wide registers using only scalable readouts.
 
     Strictly avoids ``out_ket()`` / ``in_ket()``; verifies via analytical
     product-state uncomputation to ``|0^n>`` and periodic dyadic peak overlap.
+    Set ``workers=0`` for auto-sized ``spawn`` parallelism, ``1`` for sequential.
     """
-    rows: List[Dict[str, Any]] = []
     skipped_pairs: List[Dict[str, Any]] = []
+    tasks: List[Dict[str, Any]] = []
     max_paging_qb = int(os.environ.get("QRACK_MAX_PAGING_QB", "24"))
+    use_gpu_eff = (
+        (os.environ.get("AQFT_USE_CPU", "0") != "1") if is_gpu is None else bool(is_gpu)
+    )
 
+    order_idx = 0
     for b in b_list:
         if 2 * b > max_paging_qb:
             continue
         for n in n_list:
-            if max_mem_mb is not None:
-                est = estimate_aqft_pair_memory_mb(n, b, ghost_max_mult=2, max_paging_qb=max_paging_qb)
-                if est["ace_mb"] > max_mem_mb:
-                    skipped_pairs.append(
-                        {
-                            "n": int(n),
-                            "b": int(b),
-                            "estimated_peak_mb": est["ace_mb"],
-                            "max_mem_mb": round(float(max_mem_mb), 2),
-                            "reason": "exceeds_memory_budget",
-                        }
-                    )
-                    continue
-            L = math.ceil(n / b)
-            x_test = ((1 << (n - 1)) | (1 << (n // 2)) | 1) & ((1 << n) - 1)
-            rss0 = _get_rss_mb()
-
-            t0 = time.perf_counter()
-            eng = AQFTAceEngine(n=n, b=b, is_gpu=is_gpu)
-            eng.prepare_basis_state(x_test)
-            counts = eng.run_block_aqft(mode=mode)
-            t1 = time.perf_counter()
-            wall_ms = (t1 - t0) * 1000.0
-            n_layers = max(1, 2 * L - 3)
-            ms_per_layer = wall_ms / float(n_layers)
-
-            ver = eng.analytical_uncompute_and_verify(x_test, shots=shots)
-            rss1 = _get_rss_mb()
-            del eng
-
-            # Periodic dyadic state test (r = 2^3 = 8 peaks)
-            period_k = min(3, n - 2)
-            eng_p = AQFTAceEngine(n=n, b=b, is_gpu=is_gpu)
-            eng_p.prepare_periodic_dyadic(period_k)
-            eng_p.run_block_aqft(mode=mode)
-            per = eng_p.periodic_peak_verify(period_k, shots=shots)
-            del eng_p
-
-            total_gates = sum(counts.values())
-            rows.append(
+            est = estimate_aqft_pair_memory_mb(n, b, ghost_max_mult=2, max_paging_qb=max_paging_qb)
+            if max_mem_mb is not None and est["ace_mb"] > max_mem_mb:
+                skipped_pairs.append(
+                    {
+                        "n": int(n),
+                        "b": int(b),
+                        "estimated_peak_mb": est["ace_mb"],
+                        "max_mem_mb": round(float(max_mem_mb), 2),
+                        "reason": "exceeds_memory_budget",
+                    }
+                )
+                continue
+            tasks.append(
                 {
-                    "n": n,
-                    "b": b,
-                    "L": L,
-                    "n_layers": n_layers,
-                    "total_gates": total_gates,
-                    "wall_ms": round(wall_ms, 3),
-                    "ms_per_layer": round(ms_per_layer, 3),
-                    "rss_before_mb": rss0,
-                    "rss_after_mb": rss1,
-                    "rss_delta_mb": round(rss1 - rss0, 3),
-                    "global_p0_shots": ver["global_p0_shots"],
-                    "mean_p_err": ver["mean_p_err"],
-                    "max_p_err": ver["max_p_err"],
-                    "mean_seam_err": ver["mean_seam_err"],
-                    "mean_bulk_err": ver["mean_bulk_err"],
-                    "periodic_peak_overlap": per["peak_overlap"],
-                    "periodic_xeb_norm": per["xeb_normalized"],
+                    "backend": "ace",
+                    "mode": mode,
+                    "n": int(n),
+                    "b": int(b),
+                    "shots": int(shots),
+                    "is_gpu": is_gpu,
+                    "virtual_pi": True,
+                    "_order_idx": order_idx,
+                    "_est_mem_mb": max(1.0, float(est["ace_mb"])),
                 }
             )
+            order_idx += 1
+
+    eff_workers = _resolve_worker_count(workers, use_gpu_eff)
+    full_rows, workers_used, batch_wall_ms, sum_task_total_ms = _dispatch_benchmark_tasks(
+        tasks, eff_workers, max_mem_mb, use_gpu_eff
+    )
+    ace_keys = (
+        "n",
+        "b",
+        "L",
+        "n_layers",
+        "total_gates",
+        "wall_ms",
+        "ms_per_layer",
+        "rss_before_mb",
+        "rss_after_mb",
+        "rss_delta_mb",
+        "global_p0_shots",
+        "mean_p_err",
+        "max_p_err",
+        "mean_seam_err",
+        "mean_bulk_err",
+        "periodic_peak_overlap",
+        "periodic_xeb_norm",
+    )
+    rows = [{k: r[k] for k in ace_keys} for r in full_rows]
 
     # Fit log-log runtime scaling slope vs n for each b
     slopes: Dict[str, float] = {}
@@ -3215,7 +3498,17 @@ def run_scaling_benchmark(
             slope = float(np.polyfit(xs, ys, 1)[0])
             slopes[f"b={b}"] = round(slope, 3)
 
-    return {"rows": rows, "log_log_slopes_vs_n": slopes, "skipped_pairs": skipped_pairs}
+    sum_task_wall_ms = round(float(sum_task_total_ms), 3)
+    parallel_speedup = round(sum_task_wall_ms / max(batch_wall_ms, 1e-6), 3)
+    return {
+        "rows": rows,
+        "log_log_slopes_vs_n": slopes,
+        "skipped_pairs": skipped_pairs,
+        "workers_used": int(workers_used),
+        "batch_wall_ms": round(float(batch_wall_ms), 3),
+        "sum_task_wall_ms": sum_task_wall_ms,
+        "parallel_speedup": parallel_speedup,
+    }
 
 
 def run_ace_vs_ghost_loom_entangled_audit(
@@ -3393,89 +3686,63 @@ def run_ace_vs_ghost_loom_benchmark(
     include_bridge: bool = True,
     bridge_mode: str = "direct_couplings",
     bridge_max_bonds: int = 4,
+    workers: int = 1,
 ) -> Dict[str, Any]:
-    """Head-to-head scaling benchmark comparing ACE, Ghost Loom, and QrackBridge."""
-    rows: List[Dict[str, Any]] = []
+    """Head-to-head scaling benchmark comparing ACE, Ghost Loom, and QrackBridge.
+
+    Set ``workers=0`` for auto-sized ``spawn`` parallelism, ``1`` for sequential.
+    """
     skipped_pairs: List[Dict[str, Any]] = []
+    tasks: List[Dict[str, Any]] = []
     max_paging_qb = int(os.environ.get("QRACK_MAX_PAGING_QB", "24"))
     has_bridge = bool(include_bridge and hasattr(import_pyqrack(), "QrackBridge"))
+    use_gpu_eff = (
+        (os.environ.get("AQFT_USE_CPU", "0") != "1") if is_gpu is None else bool(is_gpu)
+    )
 
+    order_idx = 0
     for b in b_list:
         if 2 * b > max_paging_qb:
             continue
         w_ghost = min(int(ghost_max_mult) * int(b), max_paging_qb)
         for n in n_list:
-            if max_mem_mb is not None:
-                est = estimate_aqft_pair_memory_mb(
-                    n,
-                    b,
-                    ghost_max_mult=ghost_max_mult,
-                    max_paging_qb=max_paging_qb,
-                    bridge_max_bonds=bridge_max_bonds,
+            est = estimate_aqft_pair_memory_mb(
+                n,
+                b,
+                ghost_max_mult=ghost_max_mult,
+                max_paging_qb=max_paging_qb,
+                bridge_max_bonds=bridge_max_bonds,
+            )
+            if max_mem_mb is not None and est["peak_mb"] > max_mem_mb:
+                skipped_pairs.append(
+                    {
+                        "n": int(n),
+                        "b": int(b),
+                        "estimated_peak_mb": est["peak_mb"],
+                        "max_mem_mb": round(float(max_mem_mb), 2),
+                        "reason": "exceeds_memory_budget",
+                    }
                 )
-                if est["peak_mb"] > max_mem_mb:
-                    skipped_pairs.append(
-                        {
-                            "n": int(n),
-                            "b": int(b),
-                            "estimated_peak_mb": est["peak_mb"],
-                            "max_mem_mb": round(float(max_mem_mb), 2),
-                            "reason": "exceeds_memory_budget",
-                        }
-                    )
-                    continue
+                continue
             L = math.ceil(n / b)
-            n_layers = max(1, 2 * L - 3)
-            x_test = ((1 << (n - 1)) | (1 << (n // 2)) | 1) & ((1 << n) - 1)
-            period_k = min(3, n - 2)
 
-            # 1. QrackAceBackend
-            rss0 = _get_rss_mb()
-            t0 = time.perf_counter()
-            eng_ace = AQFTAceEngine(n=n, b=b, is_gpu=is_gpu, virtual_pi=True)
-            eng_ace.prepare_basis_state(x_test)
-            counts_ace = eng_ace.run_block_aqft(mode=ace_mode)
-            wall_ace = (time.perf_counter() - t0) * 1000.0
-            ver_ace = eng_ace.analytical_uncompute_and_verify(x_test, shots=shots)
-            rss1 = _get_rss_mb()
-            del eng_ace
-            eng_ace_p = AQFTAceEngine(n=n, b=b, is_gpu=is_gpu, virtual_pi=True)
-            eng_ace_p.prepare_periodic_dyadic(period_k)
-            eng_ace_p.run_block_aqft(mode=ace_mode)
-            per_ace = eng_ace_p.periodic_peak_verify(period_k, shots=shots)
-            del eng_ace_p
-            rows.append(
+            # 1. QrackAceBackend task
+            tasks.append(
                 {
                     "backend": "ace",
                     "mode": ace_mode,
                     "n": int(n),
                     "b": int(b),
-                    "L": int(L),
-                    "n_layers": int(n_layers),
-                    "total_gates": int(sum(counts_ace.values())),
-                    "widest_tile": int(b),
-                    "total_ghosts": 0,
-                    "ghost_coverage": 0.0,
-                    "mean_ghost_drift": 0.0,
-                    "peak_bonds": 0,
-                    "truncations": 0,
-                    "fidelity_estimate": 1.0,
-                    "wall_ms": round(wall_ace, 3),
-                    "ms_per_layer": round(wall_ace / float(n_layers), 3),
-                    "rss_before_mb": rss0,
-                    "rss_after_mb": rss1,
-                    "rss_delta_mb": round(rss1 - rss0, 3),
-                    "global_p0_shots": float(ver_ace["global_p0_shots"]),
-                    "mean_p_err": float(ver_ace["mean_p_err"]),
-                    "max_p_err": float(ver_ace["max_p_err"]),
-                    "mean_seam_err": float(ver_ace["mean_seam_err"]),
-                    "mean_bulk_err": float(ver_ace["mean_bulk_err"]),
-                    "periodic_peak_overlap": float(per_ace["peak_overlap"]),
-                    "periodic_xeb_norm": float(per_ace["xeb_normalized"]),
+                    "shots": int(shots),
+                    "is_gpu": is_gpu,
+                    "virtual_pi": True,
+                    "_order_idx": order_idx,
+                    "_est_mem_mb": max(1.0, float(est["ace_mb"])),
                 }
             )
+            order_idx += 1
 
-            # 2. Ghost Loom (plus optional mean-field and cut baselines)
+            # 2. Ghost Loom (+ optional mean/cut) tasks
             loom_variants: List[Tuple[str, str, int, int]] = [
                 ("ghost_loom", "ghost", 1, w_ghost),
             ]
@@ -3487,136 +3754,51 @@ def run_ace_vs_ghost_loom_benchmark(
                     ]
                 )
             for label, lm, hops, wmax in loom_variants:
-                rss0 = _get_rss_mb()
-                t0 = time.perf_counter()
-                eng_l = AQFTGhostLoomEngine(
-                    n=n,
-                    b=b,
-                    loom_mode=lm,
-                    ghost_hops=hops,
-                    ghost_max_width=min(wmax, n),
-                    is_gpu=is_gpu,
-                    virtual_pi=True,
-                )
-                eng_l.prepare_basis_state(x_test)
-                counts_l = eng_l.run_block_aqft(mode=loom_mode)
-                wall_l = (time.perf_counter() - t0) * 1000.0
-                ver_l = eng_l.analytical_uncompute_and_verify(x_test, shots=shots)
-                rss1 = _get_rss_mb()
-                tel = eng_l.ghost_telemetry()
-                del eng_l
-                eng_lp = AQFTGhostLoomEngine(
-                    n=n,
-                    b=b,
-                    loom_mode=lm,
-                    ghost_hops=hops,
-                    ghost_max_width=min(wmax, n),
-                    is_gpu=is_gpu,
-                    virtual_pi=True,
-                )
-                eng_lp.prepare_periodic_dyadic(period_k)
-                eng_lp.run_block_aqft(mode=loom_mode)
-                per_l = eng_lp.periodic_peak_verify(period_k, shots=shots)
-                del eng_lp
-                rows.append(
+                tasks.append(
                     {
                         "backend": label,
                         "mode": loom_mode,
+                        "loom_mode": lm,
+                        "ghost_hops": int(hops),
+                        "ghost_max_width": min(int(wmax), int(n)),
                         "n": int(n),
                         "b": int(b),
-                        "L": int(L),
-                        "n_layers": int(n_layers),
-                        "total_gates": int(sum(counts_l.values())),
-                        "widest_tile": tel["widest_tile"],
-                        "total_ghosts": tel["total_ghosts"],
-                        "ghost_coverage": tel["ghost_coverage"],
-                        "mean_ghost_drift": tel["mean_ghost_drift"],
-                        "peak_bonds": 0,
-                        "truncations": 0,
-                        "fidelity_estimate": 1.0,
-                        "wall_ms": round(wall_l, 3),
-                        "ms_per_layer": round(wall_l / float(n_layers), 3),
-                        "rss_before_mb": rss0,
-                        "rss_after_mb": rss1,
-                        "rss_delta_mb": round(rss1 - rss0, 3),
-                        "global_p0_shots": float(ver_l["global_p0_shots"]),
-                        "mean_p_err": float(ver_l["mean_p_err"]),
-                        "max_p_err": float(ver_l["max_p_err"]),
-                        "mean_seam_err": float(ver_l["mean_seam_err"]),
-                        "mean_bulk_err": float(ver_l["mean_bulk_err"]),
-                        "periodic_peak_overlap": float(per_l["peak_overlap"]),
-                        "periodic_xeb_norm": float(per_l["xeb_normalized"]),
+                        "shots": int(shots),
+                        "is_gpu": is_gpu,
+                        "_order_idx": order_idx,
+                        "_est_mem_mb": max(1.0, float(est["ghost_mb"])),
                     }
                 )
+                order_idx += 1
 
-            # 3. QrackBridge (patch-and-bond teleportation)
+            # 3. QrackBridge task
             if has_bridge:
                 worst_patch_qb = (
                     n
                     if L == 1
-                    else math.ceil(n / L) + (int(bridge_max_bonds) if L == 2 else 2 * int(bridge_max_bonds))
+                    else math.ceil(n / L)
+                    + (int(bridge_max_bonds) if L == 2 else 2 * int(bridge_max_bonds))
                 )
                 if worst_patch_qb <= max_paging_qb:
-                    rss0 = _get_rss_mb()
-                    t0 = time.perf_counter()
-                    eng_br = AQFTBridgeEngine(
-                        n=n,
-                        b=b,
-                        max_bonds=int(bridge_max_bonds),
-                        is_gpu=is_gpu,
-                        virtual_pi=True,
-                    )
-                    eng_br.prepare_basis_state(x_test)
-                    counts_br = eng_br.run_block_aqft(mode=bridge_mode)
-                    wall_br = (time.perf_counter() - t0) * 1000.0
-                    ver_br = eng_br.analytical_uncompute_and_verify(x_test, shots=shots)
-                    rss1 = _get_rss_mb()
-                    tel_br = eng_br.bridge_telemetry()
-                    del eng_br
-                    eng_br_p = AQFTBridgeEngine(
-                        n=n,
-                        b=b,
-                        max_bonds=int(bridge_max_bonds),
-                        is_gpu=is_gpu,
-                        virtual_pi=True,
-                    )
-                    eng_br_p.prepare_periodic_dyadic(period_k)
-                    eng_br_p.run_block_aqft(mode=bridge_mode)
-                    per_br = eng_br_p.periodic_peak_verify(period_k, shots=shots)
-                    del eng_br_p
-                    rows.append(
+                    tasks.append(
                         {
                             "backend": "qrack_bridge",
                             "mode": bridge_mode,
+                            "bridge_max_bonds": int(bridge_max_bonds),
                             "n": int(n),
                             "b": int(b),
-                            "L": int(L),
-                            "n_layers": int(n_layers),
-                            "total_gates": int(sum(counts_br.values())),
-                            "widest_tile": tel_br["widest_tile"],
-                            "total_ghosts": 0,
-                            "ghost_coverage": 0.0,
-                            "mean_ghost_drift": 0.0,
-                            "peak_bonds": tel_br["peak_bonds"],
-                            "truncations": tel_br["truncations"],
-                            "fidelity_estimate": tel_br["fidelity_estimate"],
-                            "wall_ms": round(wall_br, 3),
-                            "ms_per_layer": round(wall_br / float(n_layers), 3),
-                            "rss_before_mb": rss0,
-                            "rss_after_mb": rss1,
-                            "rss_delta_mb": round(rss1 - rss0, 3),
-                            "global_p0_shots": float(ver_br["global_p0_shots"]),
-                            "mean_p_err": float(ver_br["mean_p_err"]),
-                            "max_p_err": float(ver_br["max_p_err"]),
-                            "mean_seam_err": float(ver_br["mean_seam_err"]),
-                            "mean_bulk_err": float(ver_br["mean_bulk_err"]),
-                            "periodic_peak_overlap": float(per_br["peak_overlap"]),
-                            "periodic_xeb_norm": float(per_br["xeb_normalized"]),
+                            "shots": int(shots),
+                            "is_gpu": is_gpu,
+                            "_order_idx": order_idx,
+                            "_est_mem_mb": max(1.0, float(est["bridge_mb"])),
                         }
                     )
+                    order_idx += 1
 
-            if w_ghost >= 18:
-                gc.collect()
+    eff_workers = _resolve_worker_count(workers, use_gpu_eff)
+    rows, workers_used, batch_wall_ms, sum_task_total_ms = _dispatch_benchmark_tasks(
+        tasks, eff_workers, max_mem_mb, use_gpu_eff
+    )
 
     # Fit log-log runtime slopes vs O(n) per (backend, b)
     slopes: Dict[str, float] = {}
@@ -3663,6 +3845,8 @@ def run_ace_vs_ghost_loom_benchmark(
             entry["bridge_fidelity_estimate"] = rb["fidelity_estimate"]
         pair_summary.append(entry)
 
+    sum_task_wall_ms = round(float(sum_task_total_ms), 3)
+    parallel_speedup = round(sum_task_wall_ms / max(batch_wall_ms, 1e-6), 3)
     return {
         "rows": rows,
         "skipped_pairs": skipped_pairs,
@@ -3673,6 +3857,10 @@ def run_ace_vs_ghost_loom_benchmark(
         "bridge_mode": bridge_mode,
         "ghost_max_mult": int(ghost_max_mult),
         "bridge_max_bonds": int(bridge_max_bonds),
+        "workers_used": int(workers_used),
+        "batch_wall_ms": round(float(batch_wall_ms), 3),
+        "sum_task_wall_ms": sum_task_wall_ms,
+        "parallel_speedup": parallel_speedup,
     }
 
 
@@ -4157,6 +4345,12 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     parser.add_argument("--ghost-max-mult", type=int, default=2, help="Max Ghost Loom tile width multiplier * b.")
     parser.add_argument("--bridge-max-bonds", type=int, default=4, help="Max QrackBridge bond qubits per cut.")
     parser.add_argument("--no-bridge", action="store_true", help="Skip QrackBridge in compare/all modes.")
+    parser.add_argument(
+        "--workers",
+        type=int,
+        default=None,
+        help="Parallel spawn workers (0 = auto from RAM/VRAM, 1 = sequential).",
+    )
     parser.add_argument("--bootstrap-env", action="store_true", help="Set default QRACK_* env vars if missing.")
     parser.add_argument("--auto-scale", action="store_true", help="Auto-size QRACK_* ceilings and sweeps from RAM/VRAM.")
     args = parser.parse_args(argv)
@@ -4174,7 +4368,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             f"paging_qb={resource_profile['qrack_max_paging_qb']} "
             f"cpu_qb={resource_profile['qrack_max_cpu_qb']} "
             f"alloc_mb={resource_profile['qrack_max_alloc_mb']} "
-            f"n={resource_profile['scale_ns']} b={resource_profile['scale_bs']} shots={resource_profile['scale_shots']}"
+            f"n={resource_profile['scale_ns']} b={resource_profile['scale_bs']} "
+            f"shots={resource_profile['scale_shots']} workers={resource_profile['recommended_workers']}"
         )
 
     if args.bootstrap_env or args.auto_scale:
@@ -4206,6 +4401,11 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         int(args.shots)
         if args.shots is not None
         else (int(resource_profile["scale_shots"]) if resource_profile is not None else 1024)
+    )
+    workers = (
+        int(args.workers)
+        if args.workers is not None
+        else (int(resource_profile["recommended_workers"]) if resource_profile is not None else 1)
     )
     max_mem_mb = float(resource_profile["effective_budget_mb"]) if resource_profile is not None else None
 
@@ -4270,10 +4470,12 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             shots=shots,
             is_gpu=is_gpu,
             max_mem_mb=max_mem_mb,
+            workers=workers,
         )
         print(
             f"[scale] rows={len(scale_res['rows'])} skipped={len(scale_res['skipped_pairs'])} "
-            f"slopes={scale_res['log_log_slopes_vs_n']}"
+            f"workers={scale_res['workers_used']} batch={scale_res['batch_wall_ms']:.1f}ms "
+            f"speedup={scale_res['parallel_speedup']:.2f}x slopes={scale_res['log_log_slopes_vs_n']}"
         )
 
     comp_res: Optional[Dict[str, Any]] = None
@@ -4289,6 +4491,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             max_mem_mb=max_mem_mb,
             include_bridge=include_bridge,
             bridge_max_bonds=args.bridge_max_bonds,
+            workers=workers,
         )
         scale_res = {
             "rows": [r for r in comp_res["rows"] if r["backend"] == "ace"],
@@ -4307,6 +4510,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         )
         print(
             f"[compare] rows={len(comp_res['rows'])} skipped={len(comp_res.get('skipped_pairs', []))} "
+            f"workers={comp_res['workers_used']} batch={comp_res['batch_wall_ms']:.1f}ms "
+            f"sum_task={comp_res['sum_task_wall_ms']:.1f}ms ({comp_res['parallel_speedup']:.2f}x) "
             f"slopes={comp_res['log_log_slopes_vs_n']} "
             f"entangled_hierarchy_passed={ent_res['hierarchy_passed']}"
         )

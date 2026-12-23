@@ -54,6 +54,7 @@ $$\|U_{n,b} - F_{2^n}\|_{\mathrm{op}} \le 2\pi \max\{L - 2, 0\}\, 2^{-b}.$$
   - `cpu_mid` (`>= 8 GB` RAM): `n=16..48`, `b=4..6`, `shots=1024`
   - `cpu_low` (`< 8 GB` RAM): `val_ns=(8,12)`, `n=16..32`, `b=(4,)`, `shots=512`
   Setting `MAX_PAGING_QB`, `MAX_CPU_QB`, or `MAX_ALLOC_MB` above `0` (or passing `--max-*` to `launch_aqft_jupyter.sh`) overrides the auto-sized ceiling; pairs exceeding `effective_budget_mb` are skipped gracefully and logged in `skipped_pairs`.
+- **Parallel benchmark workers (`WORKERS = 0`)**: `run_scaling_benchmark()` and `run_ace_vs_ghost_loom_benchmark()` dispatch independent `(n, b, backend)` tasks across a `multiprocessing.get_context("spawn")` `ProcessPoolExecutor` using Longest-Processing-Time (heaviest-first) + memory-gated scheduling. Each worker pins `OMP_NUM_THREADS=1`, `OPENBLAS_NUM_THREADS=1`, and `MKL_NUM_THREADS=1` before loading `pyqrack`, reserves per-worker OpenCL/process overhead (`450 MiB` GPU / `128 MiB` CPU) from `max_mem_mb`, and returns rows sorted into deterministic `(b, n, backend)` order with `workers_used`, `batch_wall_ms`, `sum_task_wall_ms`, and `parallel_speedup` metrics. Set `WORKERS = 0` (notebook) or `--workers 0` (CLI) to auto-size from `plan_resource_profile()["recommended_workers"]`, or `1` for sequential execution.
 
 ### Ghost Loom Alternative (`AQFTGhostLoomEngine`)
 
@@ -179,7 +180,7 @@ Log-log scaling slopes vs $O(n)$: `ace_b=4: 1.464`, `ghost_loom_b=4: 1.014`, `qr
 | [`launch_aqft_jupyter.sh`](./launch_aqft_jupyter.sh) | Pre-launch Bash wrapper that auto-sizes `QRACK_*` env vars from RAM/VRAM (or honors explicit overrides), writes `aqft_env_audit.json`, and launches Jupyter Lab |
 | [`aqft_engine.py`](./aqft_engine.py) | Core engine, RAM/VRAM resource probe & planner, exact `StatevectorRef`, `AQFTAceEngine`, `AQFTGhostLoomEngine`, `AQFTBridgeEngine`, Choi-state prototype, validation/scaling/3-way comparison suites, `QStabilizerHybrid` export, 4 dark-mode ASCII plots, JSON/CSV artifact export, and CLI |
 | [`pyqrack_ace_aqft.ipynb`](./pyqrack_ace_aqft.ipynb) | 10-cell (Cells 0–9) reproducible Jupyter/Colab notebook with `AUTO_SCALE` and 3-way ACE vs Ghost Loom vs `QrackBridge` comparison |
-| [`test_aqft.py`](./test_aqft.py) | Lightweight CPU `unittest` suite (28 tests) validating math, auto-scaling planner & memory guards, PyQrack ACE, Ghost Loom, `QrackBridge`, stabilizer integration, plotting, artifacts, and notebook syntax |
+| [`test_aqft.py`](./test_aqft.py) | Lightweight CPU `unittest` suite (29 tests) validating math, auto-scaling planner & memory guards, parallel `spawn` workers, PyQrack ACE, Ghost Loom, `QrackBridge`, stabilizer integration, plotting, artifacts, and notebook syntax |
 | [`Docs/`](./Docs/) | Attached specification PDFs (`2612.05861v1.pdf` and `PyQrack_ACE_Implementatieplan_AQFT.pdf`) |
 
 ---
@@ -195,20 +196,20 @@ cd algorithms/aqft
 ```
 
 ### 2. Google Colab
-Click **Open in Colab** at the top of this README. Cell 0 handles repository checkout, OpenCL/BLAS library installation, RAM/VRAM auto-scaling (`AUTO_SCALE = True`, `MAX_* = 0`), and pre-import `QRACK_*` bootstrapping. Set `QUICK_DEMO = False` for full GPU/CPU sweeps scaled to the attached runtime.
+Click **Open in Colab** at the top of this README. Cell 0 handles repository checkout, OpenCL/BLAS library installation, RAM/VRAM auto-scaling (`AUTO_SCALE = True`, `MAX_* = 0`), parallel worker auto-sizing (`WORKERS = 0`), and pre-import `QRACK_*` bootstrapping. Set `QUICK_DEMO = False` for full GPU/CPU sweeps scaled to the attached runtime.
 
 ### 3. CLI & Tests
 ```bash
 # Quick smoke test (ACE + Ghost Loom + QrackBridge, auto-sized from RAM/VRAM)
 python3 aqft_engine.py --mode smoke --cpu --bootstrap-env --auto-scale
 
-# 3-way ACE vs Ghost Loom vs QrackBridge scaling & entangled Bell-pair audit
-python3 aqft_engine.py --mode compare --cpu --bootstrap-env --n-list 12,16,20,32 --b-list 4 --shots 256 --ghost-max-mult 2 --bridge-max-bonds 4
+# 3-way ACE vs Ghost Loom vs QrackBridge scaling & entangled Bell-pair audit (parallel workers)
+python3 aqft_engine.py --mode compare --cpu --bootstrap-env --n-list 12,16,20,32 --b-list 4 --shots 256 --ghost-max-mult 2 --bridge-max-bonds 4 --workers 0
 
 # Exact validation + 3-way comparison + stabilizer export + 4 plots + JSON/CSV artifacts (auto-scaled)
-python3 aqft_engine.py --mode all --auto-scale --out-dir ./aqft_outputs
+python3 aqft_engine.py --mode all --auto-scale --workers 0 --out-dir ./aqft_outputs
 
-# Run unit tests (28 tests)
+# Run unit tests (29 tests)
 python3 -m unittest -v test_aqft.py
 ```
 

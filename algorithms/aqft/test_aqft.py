@@ -118,6 +118,9 @@ class TestPreImportEnvAndLauncher(unittest.TestCase):
         self.assertEqual(pt4["tier"], "gpu_mid")
         self.assertIn(96, pt4["scale_ns"])
         self.assertIn(10, pt4["scale_bs"])
+        self.assertGreaterEqual(p80["recommended_workers"], 4)
+        self.assertGreaterEqual(p80["recommended_workers"], pt4["recommended_workers"])
+        self.assertGreaterEqual(pt4["recommended_workers"], 1)
 
         p8g = aqft_engine.plan_resource_profile(hw=_hw(16384, 8, 8192, "RTX"))
         self.assertEqual(p8g["tier"], "gpu_entry")
@@ -551,6 +554,35 @@ class TestPyQrackIntegration(unittest.TestCase):
             eng_p.run_block_aqft(mode="direct_couplings")
             per = eng_p.periodic_peak_verify(3, shots=256)
             self.assertAlmostEqual(per["peak_overlap"], 1.0, places=9, msg=str(per))
+
+    def test_parallel_spawn_benchmark_matches_sequential(self) -> None:
+        res = aqft_engine.run_ace_vs_ghost_loom_benchmark(
+            n_list=(12, 16),
+            b_list=(4,),
+            shots=128,
+            is_gpu=False,
+            workers=2,
+        )
+        self.assertEqual(res["workers_used"], 2)
+        self.assertEqual(len(res["rows"]), 6)
+        order = [(r["n"], r["b"], r["backend"]) for r in res["rows"]]
+        self.assertEqual(
+            order,
+            [
+                (12, 4, "ace"),
+                (12, 4, "ghost_loom"),
+                (12, 4, "qrack_bridge"),
+                (16, 4, "ace"),
+                (16, 4, "ghost_loom"),
+                (16, 4, "qrack_bridge"),
+            ],
+        )
+        self.assertGreater(res["batch_wall_ms"], 0.0)
+        self.assertGreater(res["parallel_speedup"], 0.0)
+        for r in res["rows"]:
+            if r["backend"] in ("ghost_loom", "qrack_bridge"):
+                self.assertGreaterEqual(r["global_p0_shots"], 0.99, r)
+                self.assertAlmostEqual(r["periodic_peak_overlap"], 1.0, places=9, msg=str(r))
 
 
 class TestNotebookIntegrity(unittest.TestCase):
