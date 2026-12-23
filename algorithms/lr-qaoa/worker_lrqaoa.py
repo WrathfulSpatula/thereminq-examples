@@ -22,6 +22,7 @@ from pathlib import Path
 from typing import Any, Sequence
 
 SCRIPT_DIR = Path(__file__).resolve().parent
+JSON_SENTINEL = "__LRQAOA_JSON__"
 if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
@@ -226,7 +227,8 @@ def run_worker_cli(argv: Sequence[str] | None = None) -> int:
             except Exception as exc:
                 print(f"[worker_lrqaoa] Warning: parquet export failed: {exc}", file=sys.stderr)
 
-    print(json.dumps(rec))
+    sys.stdout.flush()
+    print(f"\n{JSON_SENTINEL}{json.dumps(rec)}", flush=True)
     return 0 if rec.get("status") == "ok" else 1
 
 
@@ -336,16 +338,32 @@ def dispatch_worker_point(
             io.append_jsonl(out_jsonl, rec)
         return rec
 
-    # Parse last JSON line emitted by worker stdout.
-    for line in reversed(proc.stdout.strip().splitlines()):
-        line = line.strip()
-        if line.startswith("{") and line.endswith("}"):
+    # Parse JSON_SENTINEL-prefixed lines first (immune to native C++/OpenCL stdout noise).
+    stdout_lines = proc.stdout.splitlines()
+    for line in reversed(stdout_lines):
+        stripped = line.strip()
+        if JSON_SENTINEL in stripped:
+            payload = stripped.split(JSON_SENTINEL, 1)[1].strip()
             try:
-                return json.loads(line)
+                return json.loads(payload)
+            except json.JSONDecodeError:
+                pass
+    # Fallback to raw JSON lines.
+    for line in reversed(stdout_lines):
+        stripped = line.strip()
+        if stripped.startswith("{") and stripped.endswith("}"):
+            try:
+                return json.loads(stripped)
             except json.JSONDecodeError:
                 pass
 
     status = "oom" if proc.returncode in (-9, 137) else "error"
+    err_parts = []
+    if proc.stderr and proc.stderr.strip():
+        err_parts.append(f"stderr: {proc.stderr.strip()[-500:]}")
+    if proc.stdout and proc.stdout.strip():
+        err_parts.append(f"stdout: {proc.stdout.strip()[-500:]}")
+    error_msg = " | ".join(err_parts) if err_parts else f"exit code {proc.returncode}"
     rec = {
         "backend": backend,
         "topology": topology,
@@ -358,7 +376,7 @@ def dispatch_worker_point(
         "returncode": proc.returncode,
         "wall_time_s": round(time.perf_counter() - t0, 3),
         "status": status,
-        "error": proc.stderr.strip()[-500:] if proc.stderr else f"exit code {proc.returncode}",
+        "error": error_msg,
         "timestamp_utc": dt.datetime.now(dt.timezone.utc).isoformat(),
     }
     if out_jsonl is not None:

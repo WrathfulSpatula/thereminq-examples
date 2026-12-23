@@ -318,3 +318,33 @@ def test_launcher_notebook_and_viz(tmp_path: Path):
     for p_str in paths.values():
         p = Path(p_str)
         assert p.exists() and p.stat().st_size > 10_000
+
+
+def test_worker_sentinel_parsing_with_stdout_noise(monkeypatch):
+    noisy_stdout = (
+        "No platforms found. Check OpenCL installation!\n"
+        f"native prefix {wk.JSON_SENTINEL}"
+        + json.dumps({"status": "ok", "r_exact": 0.827115, "backend": "exact"})
+        + "\ntrailing OpenCL warning line\n"
+    )
+    fake_proc = subprocess.CompletedProcess(
+        args=["python"], returncode=0, stdout=noisy_stdout, stderr=""
+    )
+    monkeypatch.setattr(wk.subprocess, "run", lambda *a, **kw: fake_proc)
+    rec = wk.dispatch_worker_point(topology="1D", nq=5, p=3, backend="exact")
+    assert rec["status"] == "ok"
+    assert math.isclose(rec["r_exact"], 0.827115, abs_tol=1e-9)
+
+    # Error fallback includes both stderr and stdout tails
+    fail_proc = subprocess.CompletedProcess(
+        args=["python"],
+        returncode=1,
+        stdout="some stdout clue",
+        stderr="OSError: libclblast.so.1: cannot open shared object file",
+    )
+    monkeypatch.setattr(wk.subprocess, "run", lambda *a, **kw: fail_proc)
+    err_rec = wk.dispatch_worker_point(topology="1D", nq=5, p=3, backend="exact")
+    assert err_rec["status"] == "error"
+    assert "libclblast.so.1" in err_rec["error"]
+    assert "some stdout clue" in err_rec["error"]
+
