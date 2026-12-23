@@ -57,79 +57,76 @@ It defaults to `mode="direct_couplings"` (Eq. 7, zero cross-tile SWAPs), also su
 
 ---
 
-## Verified Colab OpenCL GPU Benchmark (`4ce4008`)
+## Verified Colab OpenCL GPU Benchmark (`69180b5`)
 
 Executed in [`pyqrack_ace_aqft.ipynb`](./pyqrack_ace_aqft.ipynb) on Google Colab (OpenCL GPU, `PyQrack 2.34.2`, 12 CPU cores, 85 GB RAM, `QRACK_MAX_PAGING_QB=24`, `QRACK_MAX_ALLOC_MB=4096`):
 
-- **Bit-Order Self-Test (Cell 2):** Exact NumPy matrix errors `3.43e-15` (`n=4`), `1.40e-14` (`n=6`), `5.79e-14` (`n=8`); Appendix N LSB phase (`22.5000 deg` = $\pi/8$) error `6.01e-16`; PyQrack gate-level `2.31e-7`.
+- **Bit-Order Self-Test (Cell 2):** Exact NumPy matrix errors `3.43e-15` (`n=4`), `1.40e-14` (`n=6`), `5.79e-14` (`n=8`); Appendix N LSB phase (`22.5000 deg` = $\pi/8$) error `6.01e-16`; PyQrack gate-level `1.39e-7`.
+- **Smoke Test (Cell 3, `n=12, b=4`):** ACE `p0=0.9580`, `mean_p_err=4.225e-03`, `seam_err=1.882e-05`; Ghost Loom (`tiles=[8, 8, 8]`, `cov=0.46`) `p0=1.0000`, `mean_p_err=4.167e-06`.
 - **Adaptive Choi $|\tilde{F}_{5,2}\rangle$ (Cell 4):** Ideal control `P(s=0)=1.000000`, `F(s=0)=1.000000`; raw fidelity `0.542354` → post-selected `s=0` fidelity `0.594264` (**`+0.051910` gain** at `P(s=0)=0.508773`).
-- **`QStabilizerHybrid` Export (Cell 7, `n=8, b=4`):** Unitary build `3.038 ms`, `out_to_file()` `0.561 ms` (`2,413 bytes`, `65 lines`, `export_ok=True`); `file_to_qiskit_circuit()` skipped when `qiskit` is not installed.
+- **`QStabilizerHybrid` Export (Cell 7, `n=8, b=4`):** Unitary build `2.831 ms`, `out_to_file()` `0.622 ms` (`2,413 bytes`, `65 lines`, `export_ok=True`); `file_to_qiskit_circuit()` skipped when `qiskit` is not installed.
 
-### Exact Validation Suite (Cell 5, `QTensorNetwork` off — 10/10 PASS)
+### Exact Validation Suite (Cell 5, `QTensorNetwork` off, `virtual_pi=True` — 10/10 PASS)
 
 | `n` | `b` | `L` | Lemma III.1 Bound | `T1 \|0>` | `T2 \|2^(n-4)>` | `T3 Haar` | `ACE mean` | PASS |
 | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | :---: |
-| 8 | 2 | 4 | `3.142e+00` | `1.440e-07` | `1.965e-07` | `3.770e-01` | `2.975e-01` | True |
-| 8 | 4 | 2 | `0.000e+00` | `1.543e-07` | `3.789e-07` | `1.665e-16` | `1.556e-01` | True |
-| 8 | 8 | 1 | `0.000e+00` | `1.602e-07` | `2.692e-07` | `1.665e-16` | `0.000e+00` | True |
-| 12 | 4 | 3 | `3.927e-01` | `3.506e-07` | `2.604e-07` | `8.089e-02` | `1.503e-01` | True |
-| 12 | 6 | 2 | `0.000e+00` | `4.396e-08` | `7.344e-07` | `1.637e-16` | `8.410e-02` | True |
-| 12 | 12 | 1 | `0.000e+00` | `8.260e-09` | `5.562e-07` | `1.637e-16` | `0.000e+00` | True |
-| 16 | 4 | 4 | `7.854e-01` | `3.076e-07` | `4.837e-07` | `1.187e-01` | `1.339e-01` | True |
-| 16 | 6 | 3 | `9.817e-02` | `1.725e-07` | `1.290e-06` | `2.084e-02` | `2.115e-01` | True |
-| 16 | 8 | 2 | `0.000e+00` | `4.307e-07` | `5.210e-07` | `0.000e+00` | `6.257e-02` | True |
-| 16 | 10 | 2 | `0.000e+00` | `3.315e-07` | `3.788e-07` | `0.000e+00` | `2.543e-02` | True |
+| 8 | 2 | 4 | `3.142e+00` | `1.839e-07` | `1.882e-07` | `3.770e-01` | `1.385e-01` | True |
+| 8 | 4 | 2 | `0.000e+00` | `3.093e-07` | `1.329e-07` | `1.665e-16` | `3.013e-02` | True |
+| 8 | 8 | 1 | `0.000e+00` | `1.176e-07` | `2.852e-07` | `1.665e-16` | `0.000e+00` | True |
+| 12 | 4 | 3 | `3.927e-01` | `2.395e-07` | `3.884e-07` | `8.089e-02` | `1.133e-01` | True |
+| 12 | 6 | 2 | `0.000e+00` | `2.794e-07` | `6.486e-07` | `1.637e-16` | `2.372e-04` | True |
+| 12 | 12 | 1 | `0.000e+00` | `2.155e-07` | `2.353e-07` | `1.637e-16` | `0.000e+00` | True |
+| 16 | 4 | 4 | `7.854e-01` | `3.192e-07` | `4.611e-07` | `1.187e-01` | `3.487e-03` | True |
+| 16 | 6 | 3 | `9.817e-02` | `3.571e-07` | `4.147e-07` | `2.084e-02` | `8.614e-02` | True |
+| 16 | 8 | 2 | `0.000e+00` | `3.631e-07` | `5.115e-07` | `0.000e+00` | `4.862e-05` | True |
+| 16 | 10 | 2 | `0.000e+00` | `2.835e-07` | `5.725e-07` | `0.000e+00` | `3.129e-02` | True |
 
-### Wide-Register Scaling (Cell 6, pre-virtual-$\Pi$ physical SWAP baseline from `4ce4008`)
+> **Note on virtual $\Pi$:** Enabling `virtual_pi=True` removes the single-seam $\pi$-flip observed at $L=2$ in the pre-virtual-$\Pi$ `4ce4008` baseline (for example, `n=16, b=8` drops from `6.257e-02` to `4.862e-05`). Cell 6 exposes `ACE_MODE` (`"overlapping_pairs"` or `"direct_couplings"`) and `GHOST_MAX_MULT` so both pure ACE constructions and Ghost Loom can be compared cleanly.
 
-| `n` | `b` | `L` | Gates | Wall (ms) | ms/layer | dRSS (MB) | `p0` | `mean_err` |
-| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| 20 | 4 | 5 | 740 | 47.52 | 6.79 | 0.01 | 0.2820 | `3.651e-02` |
-| 32 | 4 | 8 | 1324 | 95.88 | 7.38 | 0.00 | 0.0002 | `7.206e-02` |
-| 64 | 4 | 16 | 2876 | 237.96 | 8.21 | 0.00 | 0.0000 | `5.660e-02` |
-| 20 | 8 | 3 | 1156 | 51.03 | 17.01 | -0.02 | 0.9749 | `1.097e-03` |
-| 64 | 8 | 8 | 5368 | 364.61 | 28.05 | 0.00 | 0.0000 | `3.126e-02` |
-| 24 | 10 | 3 | 1740 | 86.13 | 28.71 | 0.00 | 0.6804 | `1.401e-02` |
-| 32 | 10 | 4 | 2846 | 196.70 | 39.34 | -0.01 | 0.5034 | `1.969e-02` |
-| 48 | 10 | 5 | 4542 | 200.72 | 28.67 | -0.01 | 0.4846 | `1.323e-02` |
-| 64 | 10 | 7 | 6696 | 394.31 | 35.85 | 0.04 | 0.3845 | `1.209e-02` |
+### Wide-Register Scaling Comparison: `AQFTAceEngine` vs `AQFTGhostLoomEngine` (Cell 6)
 
-Log-log runtime slopes vs $O(n)$: `b=4: 1.43`, `b=6: 1.311`, `b=8: 1.668`, `b=10: 1.728`.
+Measured on Colab OpenCL GPU with `n in {20, 24, 32, 48, 64}`, `b in {4, 6, 8, 10}`, `shots=4096`, `GHOST_MAX_MULT=2`, `virtual_pi=True`, `ace_mode="overlapping_pairs"`, and `loom_mode="direct_couplings"`:
 
-> **Note on virtual $\Pi$ & ACE seam modes:** In the pre-virtual-$\Pi$ `4ce4008` baseline above, physical cross-patch `swap()` gates scrambled `periodic_peak_overlap` to `0.0000` and induced a single-seam $\pi$-flip at $L=2$ (`n=2b`, e.g. `0.06257 ≈ 1/16` at `n=16, b=8`). Enabling `virtual_pi=True` (now the default on `AQFTAceEngine`) eliminates physical cross-patch block-reversal SWAPs:
-> - Pure Eq. (B2) `overlapping_pairs` removes the $L=2$ seam flip (`n=16, b=8`: `mean_p_err ~ 2e-5`, `p0 = 1.0`; `n=20, b=10`: `mean_p_err ~ 5e-7`, `p0 = 1.0`).
-> - Pure Eq. (7) `direct_couplings` avoids overlapping-pair cross-seam permutations and recovers periodic dyadic peaks (`peak_overlap = 1.0` deterministically on `n=16, b=8`, and `0.16–1.0` stochastically across 3 seams on `n=16, b=4` vs `0.0000` pre-virtual-$\Pi$).
-> Cell 6 exposes `ACE_MODE` (`"overlapping_pairs"` or `"direct_couplings"`) and `GHOST_MAX_MULT` so both pure ACE constructions and Ghost Loom can be compared cleanly.
+| `n` | `b` | `w_max` | Ghost Cov | ACE Gates / Ghost Gates | ACE (ms) | Ghost (ms) | Speedup | ACE `p0` / Ghost `p0` | ACE `mean_p_err` | Ghost `mean_p_err` | Peak Ov (ACE / Ghost) |
+| ---: | ---: | ---: | ---: | :---: | ---: | ---: | ---: | :---: | ---: | ---: | :---: |
+| 20 | 4 | 8 | `0.37` | 732 / 742 | 43.22 | 15.63 | `2.77x` | `0.0000` / `0.9990` | `7.727e-02` | `4.258e-05` | `0.0000` / `1.0000` |
+| 24 | 4 | 8 | `0.35` | 924 / 892 | 64.88 | 19.21 | `3.38x` | `0.0000` / `1.0000` | `1.549e-01` | `4.176e-06` | `0.0000` / `1.0000` |
+| 32 | 4 | 8 | `0.33` | 1308 / 1174 | 80.36 | 25.89 | `3.10x` | `0.0000` / `1.0000` | `1.380e-01` | `3.137e-06` | `0.0000` / `1.0000` |
+| 48 | 4 | 8 | `0.32` | 2076 / 1742 | 147.75 | 38.92 | `3.80x` | `0.0000` / `0.9998` | `8.128e-02` | `2.091e-06` | `0.0000` / `1.0000` |
+| 64 | 4 | 8 | `0.31` | 2844 / 2310 | 207.15 | 52.15 | `3.97x` | `0.0000` / `0.9998` | `5.020e-02` | `1.568e-06` | `0.0000` / `1.0000` |
+| 20 | 6 | 12 | `0.41` | 1034 / 1176 | 48.41 | 32.81 | `1.48x` | `0.0000` / `1.0000` | `5.562e-02` | `2.509e-06` | `0.0000` / `1.0000` |
+| 24 | 6 | 12 | `0.40` | 1230 / 1377 | 58.40 | 36.76 | `1.59x` | `0.9978` / `1.0000` | `1.004e-04` | `7.659e-09` | `0.0000` / `1.0000` |
+| 32 | 6 | 12 | `0.35` | 1910 / 1854 | 105.96 | 48.48 | `2.19x` | `0.0000` / `1.0000` | `7.321e-02` | `1.666e-06` | `0.0000` / `1.0000` |
+| 48 | 6 | 12 | `0.33` | 2982 / 2709 | 173.51 | 73.90 | `2.35x` | `0.0000` / `1.0000` | `6.990e-02` | `7.660e-09` | `0.0000` / `1.0000` |
+| 64 | 6 | 12 | `0.32` | 4190 / 3580 | 252.92 | 96.78 | `2.61x` | `0.0000` / `0.9998` | `6.298e-02` | `8.330e-07` | `0.0000` / `1.0000` |
+| 20 | 8 | 16 | `0.53` | 1140 / 1594 | 46.71 | 53.41 | `0.88x` | `0.0000` / `1.0000` | `8.021e-02` | `9.189e-09` | `0.0000` / `1.0000` |
+| 24 | 8 | 16 | `0.46` | 1416 / 1880 | 60.82 | 60.96 | `1.00x` | `0.0000` / `1.0000` | `4.394e-02` | `0.000e+00` | `0.0000` / `1.0000` |
+| 32 | 8 | 16 | `0.40` | 2200 / 2476 | 97.89 | 87.66 | `1.12x` | `0.2871` / `1.0000` | `2.246e-02` | `0.000e+00` | `0.0000` / `1.0000` |
+| 48 | 8 | 16 | `0.35` | 3768 / 3688 | 211.55 | 134.93 | `1.57x` | `0.0000` / `1.0000` | `7.954e-02` | `0.000e+00` | `0.0000` / `1.0000` |
+| 64 | 8 | 16 | `0.33` | 5336 / 4876 | 276.25 | 181.49 | `1.52x` | `0.0000` / `1.0000` | `6.149e-02` | `0.000e+00` | `0.0000` / `1.0000` |
+| 20 | 10 | 20 | `1.00` | 990 / 1940 | 45.63 | 62.16 | `0.73x` | `1.0000` / `1.0000` | `5.416e-07` | `0.000e+00` | `0.0000` / `1.0000` |
+| 24 | 10 | 20 | `0.54` | 1718 / 2434 | 74.92 | 88.20 | `0.85x` | `0.0000` / `1.0000` | `6.472e-02` | `0.000e+00` | `0.0000` / `1.0000` |
+| 32 | 10 | 20 | `0.40` | 2818 / 3292 | 118.47 | 121.04 | `0.98x` | `0.0000` / `1.0000` | `4.765e-02` | `5.745e-09` | `0.0000` / `1.0000` |
+| 48 | 10 | 20 | `0.37` | 4498 / 4653 | 209.01 | 185.25 | `1.13x` | `0.0000` / `1.0000` | `2.776e-02` | `0.000e+00` | `0.0000` / `1.0000` |
+| 64 | 10 | 20 | `0.34` | 6638 / 6204 | 345.95 | 256.56 | `1.35x` | `0.0000` / `1.0000` | `4.426e-02` | `2.873e-09` | `0.0000` / `1.0000` |
 
----
-
-## Verified CPU Comparison: `AQFTAceEngine` vs `AQFTGhostLoomEngine`
-
-Measured with `run_ace_vs_ghost_loom_benchmark()` (`b=4`, `shots=256`, `virtual_pi=True`, `ace_mode="overlapping_pairs"`, `loom_mode="direct_couplings"`, `ghost_max_width=8`) on CPU (`pyqrack-cpu`):
-
-| `n` | `b` | ACE (ms) | Ghost Loom (ms) | Speedup | ACE `mean_p_err` | Ghost `mean_p_err` | Peak Overlap (ACE / Ghost) | Ghost Cov |
-| ---: | ---: | ---: | ---: | ---: | ---: | ---: | :---: | ---: |
-| 12 | 4 | 52.69 | 11.06 | `4.76x` | `1.133e-01` | `4.167e-06` | `0.00` / `1.00` | `0.46` |
-| 16 | 4 | 50.14 | 14.79 | `3.39x` | `1.284e-02` | `3.137e-06` | `0.00` / `1.00` | `0.40` |
-| 20 | 4 | 70.58 | 17.59 | `4.01x` | `8.029e-02` | `4.258e-05` | `0.00` / `1.00` | `0.37` |
-| 32 | 4 | 136.44 | 28.71 | `4.75x` | `1.587e-01` | `3.137e-06` | `0.00` / `1.00` | `0.33` |
-| 64 | 4 | 339.83 | 56.32 | `6.03x` | `8.259e-02` | `1.568e-06` | `0.00` / `1.00` | `0.31` |
-
-Log-log runtime slopes vs $O(n)$: `ace_b=4: 1.205`, `ghost_loom_b=4: 0.973`.
+Log-log scaling slopes vs $O(n)$:
+- `ace`: `b=4: 1.305`, `b=6: 1.452`, `b=8: 1.595`, `b=10: 1.662`
+- `ghost_loom`: `b=4: 1.030`, `b=6: 0.954`, `b=8: 1.077`, `b=10: 1.172`
 
 ### Cross-Seam Entangled Bell-Pair Audit (`n=12, b=4`, `direct_couplings`, `virtual_pi=True`)
 
-Evaluated against an exact FP64 `StatevectorRef` baseline with Bell pairs straddling every block seam `[(k*b - 1, k*b)]` (`hierarchy_passed=True`):
+Evaluated on Colab OpenCL GPU against an exact FP64 `StatevectorRef` baseline with Bell pairs straddling every block seam `[(k*b - 1, k*b)]` (`hierarchy_passed=True`):
 
-| Engine | Widest Tile `w` | Ghosts | Coverage | `MAE(pZ)` | `MAE(pX)` | Mean Drift | Wall (ms) |
-| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| `ace` | 4 | 0 | `0.00` | `6.245e-02` | `2.221e-01` | `0.00e+00` | 35.84 |
-| `loom_cut` | 4 | 0 | `0.00` | `7.958e-02` | `1.440e-01` | `0.00e+00` | 1.95 |
-| `loom_mean` | 4 | 0 | `0.00` | `9.732e-02` | `7.551e-02` | `0.00e+00` | 3.52 |
-| `loom_ghost_2b` | 8 | 12 | `0.47` | `3.291e-03` | `2.915e-03` | `1.94e-07` | 13.81 |
-| `loom_ghost_3b` | 12 | 16 | `0.67` | `1.080e-04` | `9.013e-08` | `8.29e-08` | 23.82 |
+| Engine | Widest Tile `w` | Coverage | `MAE(pZ)` | `MAE(pX)` | Wall (ms) |
+| :--- | ---: | ---: | ---: | ---: | ---: |
+| `ace` | 4 | `0.00` | `7.389e-02` | `3.538e-01` | 25.49 |
+| `loom_cut` | 4 | `0.00` | `7.958e-02` | `1.440e-01` | 1.24 |
+| `loom_mean` | 4 | `0.00` | `9.732e-02` | `7.551e-02` | 2.26 |
+| `loom_ghost_2b` | 8 | `0.47` | `3.291e-03` | `2.915e-03` | 11.38 |
+| `loom_ghost_3b` | 12 | `0.67` | `1.080e-04` | `1.668e-07` | 19.40 |
 
-For full GPU sweeps across `b in {4, 6, 8, 10}` and `n = 20..64`, run Cell 6 on Colab; Cell 8 generates a 4th dark-mode ASCII-only comparison figure (`aqft_ace_vs_ghost_loom.png`), and Cell 9 exports `aqft_ace_vs_ghost_loom.csv` alongside `aqft_benchmark_artifact.json` (`schema_version="1.1"`).
+Cells 8–9 rendered all 4 dark-mode ASCII-only figures (`aqft_error_vs_b.png`, `aqft_scaling_runtime_memory.png`, `aqft_seam_phase_heatmap.png`, and `aqft_ace_vs_ghost_loom.png`) and exported `aqft_benchmark_artifact.json`, `aqft_scaling_results.csv`, and `aqft_ace_vs_ghost_loom.csv`.
 
 ---
 
