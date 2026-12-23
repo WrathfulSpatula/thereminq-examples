@@ -44,6 +44,15 @@ $$\|U_{n,b} - F_{2^n}\|_{\mathrm{op}} \le 2\pi \max\{L - 2, 0\}\, 2^{-b}.$$
 - **Exact dense validation (`QTensorNetwork` off)**: `bit_order_self_test()` and `run_exact_validation_suite()` construct `QrackSimulator` with `is_tensor_network=False` to avoid silent ~`3.3e-4` small-angle pruning by `QTensorNetwork` on 16-qubit QFT blocks (`b >= 8`).
 - **Virtual block reversal $\Pi$ (`virtual_pi=True`)**: Both `AQFTAceEngine` and `AQFTGhostLoomEngine` default to patch-aligned `ace_aligned_blocks(n, b)`, placing MSB-to-LSB blocks directly on contiguous patches `[i*b, min(n, (i+1)*b))` and realizing the final block reversal $\Pi$ purely by classical wire relabeling (`in_phys` / `out_phys`) with zero physical cross-patch SWAPs.
 - **ACE defaults**: `is_error_detection=False` (avoids upstream NaN issue past ~4 cycles) and `use_crossbars=False` (preserves $O(L \cdot 2^b)$ memory scaling).
+- **RAM/VRAM auto-scaling (`AUTO_SCALE = True`)**: Before importing `pyqrack` or creating an OpenCL context, `probe_hardware_resources()` reads host RAM (`/proc/meminfo`) and GPU VRAM (`nvidia-smi` → AMD sysfs → `clinfo`), and `plan_resource_profile()` sizes `QRACK_MAX_PAGING_QB`, `QRACK_MAX_CPU_QB`, `QRACK_MAX_ALLOC_MB`, exact-validation widths `val_ns`, scaling sweeps (`scale_ns`, `scale_bs`, `scale_shots`), and per-`(n, b)` memory budgets (`max_mem_mb`):
+  - `gpu_ultra_80g` (`>= 60 GB` VRAM, `>= 48 GB` RAM): `val_ns=(8,12,16,18)`, `n=20..192`, `b=4..12`, `shots=4096`
+  - `gpu_ultra` / `gpu_high` (`>= 18 GB` VRAM): `n=20..128`, `b=4..12`, `shots=4096` (`val_ns` adds `18` when `>= 36 GB` VRAM & `>= 12 GB` RAM)
+  - `gpu_mid` (`>= 10 GB` VRAM, e.g., T4): `n=20..96`, `b=4..10`, `shots=4096`
+  - `gpu_entry` (`< 10 GB` VRAM): `n=20..64`, `b=4..8`, `shots=2048`
+  - `cpu_high` (`>= 24 GB` RAM, `>= 8` cores): `n=20..64`, `b=4..8`, `shots=2048`
+  - `cpu_mid` (`>= 8 GB` RAM): `n=16..48`, `b=4..6`, `shots=1024`
+  - `cpu_low` (`< 8 GB` RAM): `val_ns=(8,12)`, `n=16..32`, `b=(4,)`, `shots=512`
+  Setting `MAX_PAGING_QB`, `MAX_CPU_QB`, or `MAX_ALLOC_MB` above `0` (or passing `--max-*` to `launch_aqft_jupyter.sh`) overrides the auto-sized ceiling; pairs exceeding `effective_budget_mb` are skipped gracefully and logged in `skipped_pairs`.
 
 ### Ghost Loom Alternative (`AQFTGhostLoomEngine`)
 
@@ -134,10 +143,10 @@ Cells 8–9 rendered all 4 dark-mode ASCII-only figures (`aqft_error_vs_b.png`, 
 
 | File | Description |
 | :--- | :--- |
-| [`launch_aqft_jupyter.sh`](./launch_aqft_jupyter.sh) | Pre-launch Bash wrapper setting `QRACK_*` env vars, writing `aqft_env_audit.json`, and launching Jupyter Lab |
-| [`aqft_engine.py`](./aqft_engine.py) | Core engine, exact `StatevectorRef`, `AQFTAceEngine`, `AQFTGhostLoomEngine`, Choi-state prototype, validation/scaling/comparison suites, `QStabilizerHybrid` export, 4 dark-mode ASCII plots, JSON/CSV artifact export, and CLI |
-| [`pyqrack_ace_aqft.ipynb`](./pyqrack_ace_aqft.ipynb) | 10-cell (Cells 0–9) reproducible Jupyter/Colab notebook with ACE vs Ghost Loom comparison |
-| [`test_aqft.py`](./test_aqft.py) | Lightweight CPU `unittest` suite (23 tests) validating math, guards, PyQrack ACE, Ghost Loom, stabilizer integration, plotting, artifacts, and notebook syntax |
+| [`launch_aqft_jupyter.sh`](./launch_aqft_jupyter.sh) | Pre-launch Bash wrapper that auto-sizes `QRACK_*` env vars from RAM/VRAM (or honors explicit overrides), writes `aqft_env_audit.json`, and launches Jupyter Lab |
+| [`aqft_engine.py`](./aqft_engine.py) | Core engine, RAM/VRAM resource probe & planner, exact `StatevectorRef`, `AQFTAceEngine`, `AQFTGhostLoomEngine`, Choi-state prototype, validation/scaling/comparison suites, `QStabilizerHybrid` export, 4 dark-mode ASCII plots, JSON/CSV artifact export, and CLI |
+| [`pyqrack_ace_aqft.ipynb`](./pyqrack_ace_aqft.ipynb) | 10-cell (Cells 0–9) reproducible Jupyter/Colab notebook with `AUTO_SCALE` and ACE vs Ghost Loom comparison |
+| [`test_aqft.py`](./test_aqft.py) | Lightweight CPU `unittest` suite (26 tests) validating math, auto-scaling planner & memory guards, PyQrack ACE, Ghost Loom, stabilizer integration, plotting, artifacts, and notebook syntax |
 | [`Docs/`](./Docs/) | Attached specification PDFs (`2612.05861v1.pdf` and `PyQrack_ACE_Implementatieplan_AQFT.pdf`) |
 
 ---
@@ -147,26 +156,26 @@ Cells 8–9 rendered all 4 dark-mode ASCII-only figures (`aqft_error_vs_b.png`, 
 ### 1. Local Jupyter (Recommended pre-launch wrapper)
 ```bash
 cd algorithms/aqft
-./launch_aqft_jupyter.sh          # Auto-detects OpenCL GPU or falls back to CPU
-./launch_aqft_jupyter.sh --cpu    # Force CPU fallback
+./launch_aqft_jupyter.sh          # Auto-detects OpenCL GPU/VRAM & RAM
+./launch_aqft_jupyter.sh --cpu    # Force CPU fallback (auto-sized from RAM)
 ./launch_aqft_jupyter.sh --env-only --cpu   # Write aqft_env_audit.json only
 ```
 
 ### 2. Google Colab
-Click **Open in Colab** at the top of this README. Cell 0 handles repository checkout, OpenCL/BLAS library installation, and pre-import `QRACK_*` bootstrapping. Set `QUICK_DEMO = False` for full `n = 20..64+` GPU sweeps.
+Click **Open in Colab** at the top of this README. Cell 0 handles repository checkout, OpenCL/BLAS library installation, RAM/VRAM auto-scaling (`AUTO_SCALE = True`, `MAX_* = 0`), and pre-import `QRACK_*` bootstrapping. Set `QUICK_DEMO = False` for full GPU/CPU sweeps scaled to the attached runtime.
 
 ### 3. CLI & Tests
 ```bash
-# Quick smoke test (ACE + Ghost Loom, auto-bootstraps env vars)
-python3 aqft_engine.py --mode smoke --cpu --bootstrap-env
+# Quick smoke test (auto-sized from available RAM/VRAM)
+python3 aqft_engine.py --mode smoke --cpu --bootstrap-env --auto-scale
 
 # Head-to-head ACE vs Ghost Loom scaling & entangled Bell-pair audit
 python3 aqft_engine.py --mode compare --cpu --bootstrap-env --n-list 12,16,20,32 --b-list 4 --shots 256 --ghost-max-mult 2
 
-# Exact validation + ACE vs Ghost Loom + stabilizer export + 4 plots + JSON/CSV artifacts
-python3 aqft_engine.py --mode all --cpu --bootstrap-env --n-list 12,16,20 --b-list 4,6 --out-dir ./aqft_outputs
+# Exact validation + ACE vs Ghost Loom + stabilizer export + 4 plots + JSON/CSV artifacts (auto-scaled)
+python3 aqft_engine.py --mode all --auto-scale --out-dir ./aqft_outputs
 
-# Run unit tests (23 tests)
+# Run unit tests (26 tests)
 python3 -m unittest -v test_aqft.py
 ```
 

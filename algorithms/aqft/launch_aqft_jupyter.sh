@@ -26,9 +26,9 @@ NOTEBOOK_PATH="${SCRIPT_DIR}/pyqrack_ace_aqft.ipynb"
 
 FORCE_CPU="${AQFT_USE_CPU:-0}"
 EXPLICIT_DEVICE=""
-MAX_PAGING_QB="${QRACK_MAX_PAGING_QB:-24}"
-MAX_CPU_QB="${QRACK_MAX_CPU_QB:-24}"
-MAX_ALLOC_MB="${QRACK_MAX_ALLOC_MB:-4096}"
+MAX_PAGING_QB="${QRACK_MAX_PAGING_QB:-}"
+MAX_CPU_QB="${QRACK_MAX_CPU_QB:-}"
+MAX_ALLOC_MB="${QRACK_MAX_ALLOC_MB:-}"
 OUT_JSON="${AQFT_ENV_JSON:-${SCRIPT_DIR}/aqft_env_audit.json}"
 ENV_ONLY=0
 EXTRA_JUPYTER_ARGS=()
@@ -109,12 +109,9 @@ else
     AQFT_USE_CPU="1"
 fi
 
-# Export pre-import Qrack environment variables BEFORE Python/Jupyter starts.
+# Export base pre-import Qrack environment variables BEFORE Python/Jupyter starts.
 export QRACK_DEFAULT_DEVICE="${SELECTED_DEVICE}"
 export QRACK_OCL_DEFAULT_DEVICE="${SELECTED_DEVICE}"
-export QRACK_MAX_PAGING_QB="${MAX_PAGING_QB}"
-export QRACK_MAX_CPU_QB="${MAX_CPU_QB}"
-export QRACK_MAX_ALLOC_MB="${MAX_ALLOC_MB}"
 export QRACK_DISABLE_QUNIT_FIDELITY_GUARD="${QRACK_DISABLE_QUNIT_FIDELITY_GUARD:-1}"
 export AQFT_USE_CPU
 export AQFT_ENV_JSON="${OUT_JSON}"
@@ -123,22 +120,53 @@ if [[ -f "/usr/local/lib/qrack/libqrack_pinvoke.so" ]]; then
     export PYQRACK_SHARED_LIB_PATH="/usr/local/lib/qrack/libqrack_pinvoke.so"
 fi
 
-# Collect host hardware/OS metadata and serialize audit JSON via stdlib Python.
-# Note: does NOT import pyqrack.
+# Collect host hardware/OS/VRAM metadata, auto-size any unset QRACK_* ceilings
+# via aqft_engine.plan_resource_profile (does NOT import pyqrack), and write JSON.
 mkdir -p "$(dirname "${OUT_JSON}")"
-python3 - "${OUT_JSON}" "${OPENCL_DEVICES_SUMMARY}" "${HAS_OPENCL_GPU}" <<'PYEOF'
+AUTO_ENV_EXPORTS="$(python3 - "${SCRIPT_DIR}" "${OUT_JSON}" "${OPENCL_DEVICES_SUMMARY}" "${HAS_OPENCL_GPU}" "${MAX_PAGING_QB}" "${MAX_CPU_QB}" "${MAX_ALLOC_MB}" "${AQFT_USE_CPU}" <<'PYEOF'
 import datetime
 import json
 import os
 import platform
 import re
 import socket
-import subprocess
 import sys
 
-out_json = sys.argv[1]
-opencl_summary = sys.argv[2]
-has_opencl_gpu = sys.argv[3] == "1"
+script_dir = sys.argv[1]
+out_json = sys.argv[2]
+opencl_summary = sys.argv[3]
+has_opencl_gpu = sys.argv[4] == "1"
+ov_paging = int(sys.argv[5]) if sys.argv[5] else None
+ov_cpu = int(sys.argv[6]) if sys.argv[6] else None
+ov_alloc = int(sys.argv[7]) if sys.argv[7] else None
+force_cpu = sys.argv[8] == "1"
+
+if script_dir not in sys.path:
+    sys.path.insert(0, script_dir)
+
+resource_profile = None
+hw = None
+try:
+    import aqft_engine  # noqa: PLC0415
+    hw = aqft_engine.probe_hardware_resources()
+    resource_profile = aqft_engine.plan_resource_profile(
+        hw=hw,
+        force_cpu=force_cpu or (not has_opencl_gpu and not hw.get("has_gpu")),
+        max_paging_qb_override=ov_paging,
+        max_cpu_qb_override=ov_cpu,
+        max_alloc_mb_override=ov_alloc,
+    )
+    max_paging = resource_profile["qrack_max_paging_qb"]
+    max_cpu = resource_profile["qrack_max_cpu_qb"]
+    max_alloc = resource_profile["qrack_max_alloc_mb"]
+except Exception:
+    max_paging = ov_paging if ov_paging else 24
+    max_cpu = ov_cpu if ov_cpu else 24
+    max_alloc = ov_alloc if ov_alloc else 4096
+
+os.environ["QRACK_MAX_PAGING_QB"] = str(max_paging)
+os.environ["QRACK_MAX_CPU_QB"] = str(max_cpu)
+os.environ["QRACK_MAX_ALLOC_MB"] = str(max_alloc)
 
 # CPU / NUMA info
 cpu_logical = os.cpu_count() or 1
@@ -154,10 +182,10 @@ if os.path.isdir("/sys/devices/system/node"):
     except OSError:
         pass
 
-# Memory info from /proc/meminfo (Linux)
-mem_total_mb = None
-mem_avail_mb = None
-if os.path.exists("/proc/meminfo"):
+# Memory info from probe or /proc/meminfo (Linux)
+mem_total_mb = hw["ram_total_mb"] if hw else None
+mem_avail_mb = hw["ram_available_mb"] if hw else None
+if mem_total_mb is None and os.path.exists("/proc/meminfo"):
     with open("/proc/meminfo", "r", encoding="utf-8") as fh:
         for line in fh:
             if line.startswith("MemTotal:"):
@@ -165,7 +193,6 @@ if os.path.exists("/proc/meminfo"):
             elif line.startswith("MemAvailable:"):
                 mem_avail_mb = round(int(line.split()[1]) / 1024.0, 2)
 
-# Parse OpenCL devices list into structured entries
 opencl_devices = []
 if opencl_summary and opencl_summary != "none":
     opencl_devices = [s.strip() for s in opencl_summary.split(";") if s.strip()]
@@ -186,15 +213,26 @@ audit = {
     "numa_nodes": numa_nodes,
     "ram_total_mb": mem_total_mb,
     "ram_available_mb": mem_avail_mb,
+    "vram_total_mb": hw["vram_total_mb"] if hw else None,
+    "vram_available_mb": hw["vram_available_mb"] if hw else None,
+    "gpus": hw["gpus"] if hw else [],
     "has_opencl_gpu": has_opencl_gpu,
     "opencl_devices": opencl_devices,
     "pre_import_shell_env": True,
     "qrack_env": qrack_env,
+    "resource_profile": resource_profile,
 }
 
 with open(out_json, "w", encoding="utf-8") as fh:
     json.dump(audit, fh, indent=2)
+
+print(f"{max_paging} {max_cpu} {max_alloc}")
 PYEOF
+)"
+read -r MAX_PAGING_QB MAX_CPU_QB MAX_ALLOC_MB <<< "${AUTO_ENV_EXPORTS}"
+export QRACK_MAX_PAGING_QB="${MAX_PAGING_QB}"
+export QRACK_MAX_CPU_QB="${MAX_CPU_QB}"
+export QRACK_MAX_ALLOC_MB="${MAX_ALLOC_MB}"
 
 echo "[AQFT pre-launch] Wrote env audit JSON: ${OUT_JSON}"
 echo "[AQFT pre-launch] QRACK_DEFAULT_DEVICE=${QRACK_DEFAULT_DEVICE} AQFT_USE_CPU=${AQFT_USE_CPU} QRACK_MAX_PAGING_QB=${QRACK_MAX_PAGING_QB} QRACK_MAX_CPU_QB=${QRACK_MAX_CPU_QB} QRACK_MAX_ALLOC_MB=${QRACK_MAX_ALLOC_MB}"

@@ -25,13 +25,17 @@ from __future__ import annotations
 import argparse
 import csv
 import datetime
+import gc
 import inspect
 import json
 import math
 import os
 import platform
+import re
 import resource
+import shutil
 import socket
+import subprocess
 import sys
 import tempfile
 import time
@@ -67,15 +71,399 @@ def _get_rss_mb() -> float:
     return round(resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 1024.0, 3)
 
 
+def _parse_clinfo_mem_mb(text: str) -> Optional[float]:
+    """Parse a clinfo 'Global memory size' value into MiB."""
+    # Example: "Global memory size                              16106127360 (15GiB)"
+    m = re.search(r"Global memory size\s+(\d+)", text, flags=re.IGNORECASE)
+    if m:
+        return round(int(m.group(1)) / (1024.0 * 1024.0), 2)
+    m2 = re.search(r"Global memory size\s+([0-9.]+)\s*(KiB|MiB|GiB|TiB|KB|MB|GB|TB)", text, flags=re.IGNORECASE)
+    if m2:
+        val = float(m2.group(1))
+        unit = m2.group(2).lower()
+        scale = {
+            "kib": 1.0 / 1024.0,
+            "kb": 1.0 / 1000.0,
+            "mib": 1.0,
+            "mb": 1000.0 * 1000.0 / (1024.0 * 1024.0),
+            "gib": 1024.0,
+            "gb": 1000.0**3 / (1024.0 * 1024.0),
+            "tib": 1024.0 * 1024.0,
+            "tb": 1000.0**4 / (1024.0 * 1024.0),
+        }[unit]
+        return round(val * scale, 2)
+    return None
+
+
+def probe_hardware_resources() -> Dict[str, Any]:
+    """Probe host RAM, CPU cores, and GPU VRAM without initializing OpenCL or PyQrack."""
+    cpu_cores = os.cpu_count() or 1
+    ram_total_mb: Optional[float] = None
+    ram_avail_mb: Optional[float] = None
+    if os.path.exists("/proc/meminfo"):
+        try:
+            with open("/proc/meminfo", "r", encoding="utf-8") as fh:
+                for line in fh:
+                    if line.startswith("MemTotal:"):
+                        ram_total_mb = round(int(line.split()[1]) / 1024.0, 2)
+                    elif line.startswith("MemAvailable:"):
+                        ram_avail_mb = round(int(line.split()[1]) / 1024.0, 2)
+        except OSError:
+            pass
+    if ram_total_mb is None:
+        try:
+            page_sz = os.sysconf("SC_PAGE_SIZE")
+            phys_pages = os.sysconf("SC_PHYS_PAGES")
+            ram_total_mb = round((page_sz * phys_pages) / (1024.0 * 1024.0), 2)
+        except (OSError, ValueError, AttributeError):
+            ram_total_mb = None
+    if ram_avail_mb is None:
+        ram_avail_mb = ram_total_mb
+
+    gpus: List[Dict[str, Any]] = []
+
+    # 1. NVIDIA via nvidia-smi (does not create an OpenCL context)
+    if shutil.which("nvidia-smi"):
+        try:
+            res = subprocess.run(
+                [
+                    "nvidia-smi",
+                    "--query-gpu=index,name,memory.total,memory.free",
+                    "--format=csv,noheader,nounits",
+                ],
+                capture_output=True,
+                text=True,
+                timeout=5,
+            )
+            if res.returncode == 0:
+                for ln in res.stdout.splitlines():
+                    parts = [p.strip() for p in ln.split(",")]
+                    if len(parts) < 4:
+                        continue
+                    try:
+                        idx = int(parts[0])
+                        tot_mb = round(float(parts[2]), 2)
+                        free_mb = round(float(parts[3]), 2)
+                    except ValueError:
+                        continue
+                    gpus.append(
+                        {
+                            "index": idx,
+                            "name": parts[1],
+                            "vram_total_mb": tot_mb,
+                            "vram_available_mb": free_mb,
+                            "source": "nvidia-smi",
+                        }
+                    )
+        except (OSError, subprocess.SubprocessError):
+            pass
+
+    # 2. Fallback: AMD sysfs DRM VRAM counters
+    if not gpus:
+        drm_dir = Path("/sys/class/drm")
+        if drm_dir.is_dir():
+            idx = 0
+            for card in sorted(drm_dir.glob("card[0-9]*")):
+                dev_dir = card / "device"
+                tot_file = dev_dir / "mem_info_vram_total"
+                if not tot_file.is_file():
+                    continue
+                try:
+                    tot_bytes = int(tot_file.read_text(encoding="utf-8").strip())
+                except (OSError, ValueError):
+                    continue
+                used_bytes = 0
+                used_file = dev_dir / "mem_info_vram_used"
+                if used_file.is_file():
+                    try:
+                        used_bytes = int(used_file.read_text(encoding="utf-8").strip())
+                    except (OSError, ValueError):
+                        used_bytes = 0
+                name = card.name
+                prod_file = dev_dir / "product_name"
+                if prod_file.is_file():
+                    try:
+                        pname = prod_file.read_text(encoding="utf-8").strip()
+                        if pname:
+                            name = pname
+                    except OSError:
+                        pass
+                tot_mb = round(tot_bytes / (1024.0 * 1024.0), 2)
+                avail_mb = round(max(0, tot_bytes - used_bytes) / (1024.0 * 1024.0), 2)
+                gpus.append(
+                    {
+                        "index": idx,
+                        "name": name,
+                        "vram_total_mb": tot_mb,
+                        "vram_available_mb": avail_mb,
+                        "source": "sysfs",
+                    }
+                )
+                idx += 1
+
+    # 3. Fallback: clinfo global memory size for non-CPU OpenCL devices
+    if not gpus and shutil.which("clinfo"):
+        try:
+            res = subprocess.run(
+                ["clinfo"],
+                capture_output=True,
+                text=True,
+                timeout=8,
+            )
+            if res.returncode == 0 and res.stdout:
+                blocks = re.split(r"(?m)^\s*Device Name\s+", res.stdout)
+                idx = 0
+                for blk in blocks[1:]:
+                    first_line = blk.splitlines()[0].strip() if blk.splitlines() else ""
+                    low = first_line.lower()
+                    if any(tok in low for tok in ("cpu", "pthread", "pocl")):
+                        continue
+                    # Also verify Device Type is not purely CPU
+                    m_type = re.search(r"Device Type\s+([^\n]+)", blk, flags=re.IGNORECASE)
+                    if m_type and "cpu" in m_type.group(1).lower() and "gpu" not in m_type.group(1).lower():
+                        continue
+                    mem_mb = _parse_clinfo_mem_mb(blk)
+                    if mem_mb is None or mem_mb <= 0:
+                        continue
+                    gpus.append(
+                        {
+                            "index": idx,
+                            "name": first_line,
+                            "vram_total_mb": mem_mb,
+                            "vram_available_mb": mem_mb,
+                            "source": "clinfo",
+                        }
+                    )
+                    idx += 1
+        except (OSError, subprocess.SubprocessError):
+            pass
+
+    primary = gpus[0] if gpus else None
+    return {
+        "cpu_logical_cores": int(cpu_cores),
+        "ram_total_mb": ram_total_mb,
+        "ram_available_mb": ram_avail_mb,
+        "gpus": gpus,
+        "gpu_count": len(gpus),
+        "has_gpu": bool(gpus),
+        "primary_gpu_name": primary["name"] if primary else None,
+        "vram_total_mb": primary["vram_total_mb"] if primary else None,
+        "vram_available_mb": primary["vram_available_mb"] if primary else None,
+    }
+
+
+def estimate_aqft_pair_memory_mb(
+    n: int,
+    b: int,
+    ghost_max_mult: int = 2,
+    max_paging_qb: int = 24,
+    amp_bytes: int = 8,
+) -> Dict[str, Any]:
+    """Estimate peak working memory (MiB) for an ``(n, b)`` ACE + Ghost Loom benchmark pair."""
+    n_i = int(n)
+    b_i = int(b)
+    L = math.ceil(n_i / max(1, b_i))
+    w_ghost = min(int(ghost_max_mult) * b_i, n_i, int(max_paging_qb))
+    mib = float(1024 * 1024)
+    # 2.5x safety factor covers clone / scratch / OpenCL transfer buffers
+    ghost_mb = 2.5 * L * (1 << w_ghost) * int(amp_bytes) / mib
+    ace_mb = 2.5 * (L * (1 << b_i) + (1 << min(2 * b_i, n_i))) * int(amp_bytes) / mib
+    peak_mb = max(ghost_mb, ace_mb)
+    return {
+        "n": n_i,
+        "b": b_i,
+        "L": int(L),
+        "w_ghost": int(w_ghost),
+        "ghost_mb": round(float(ghost_mb), 4),
+        "ace_mb": round(float(ace_mb), 4),
+        "peak_mb": round(float(peak_mb), 4),
+    }
+
+
+def plan_resource_profile(
+    hw: Optional[Dict[str, Any]] = None,
+    *,
+    force_cpu: bool = False,
+    quick_demo: bool = False,
+    ghost_max_mult: int = 2,
+    amp_bytes: int = 8,
+    max_paging_qb_override: Optional[int] = None,
+    max_cpu_qb_override: Optional[int] = None,
+    max_alloc_mb_override: Optional[int] = None,
+) -> Dict[str, Any]:
+    """Compute RAM- and VRAM-aware ``QRACK_*`` ceilings and AQFT benchmark sweeps.
+
+    Pure with respect to ``os.environ`` when ``hw`` is supplied so tests are
+    fully deterministic across hosts.
+    """
+    if hw is None:
+        hw = probe_hardware_resources()
+
+    cpu_cores = int(hw.get("cpu_logical_cores") or 1)
+    ram_total_mb = float(hw.get("ram_total_mb") or 4096.0)
+    ram_avail_mb = float(hw.get("ram_available_mb") or ram_total_mb)
+    ram_budget_mb = max(512.0, min(ram_avail_mb * 0.80, ram_total_mb * 0.75) - 512.0)
+
+    raw_vram = hw.get("vram_available_mb") or hw.get("vram_total_mb") or 0.0
+    use_gpu = (not force_cpu) and bool(hw.get("has_gpu")) and float(raw_vram) > 0.0
+    vram_eff_mb = float(raw_vram) if use_gpu else 0.0
+    vram_budget_mb = max(512.0, vram_eff_mb * 0.80 - 512.0) if use_gpu else 0.0
+
+    primary_budget_mb = vram_budget_mb if use_gpu else ram_budget_mb
+    effective_budget_mb = min(vram_budget_mb, ram_budget_mb) if use_gpu else ram_budget_mb
+
+    def _qb_cap(budget_mb: float, lo: int, hi: int) -> int:
+        raw_q = math.floor(
+            math.log2(max(1.0, (budget_mb * 1024.0 * 1024.0) / (4.0 * float(amp_bytes))))
+        )
+        return max(lo, min(hi, int(raw_q)))
+
+    if max_alloc_mb_override is not None and int(max_alloc_mb_override) > 0:
+        qrack_max_alloc_mb = int(max_alloc_mb_override)
+    else:
+        qrack_max_alloc_mb = int(max(1024, min(int(primary_budget_mb // 256) * 256, 131072)))
+
+    if max_paging_qb_override is not None and int(max_paging_qb_override) > 0:
+        qrack_max_paging_qb = int(max_paging_qb_override)
+    else:
+        qrack_max_paging_qb = _qb_cap(primary_budget_mb, 18, 30 if use_gpu else 26)
+
+    if max_cpu_qb_override is not None and int(max_cpu_qb_override) > 0:
+        qrack_max_cpu_qb = int(max_cpu_qb_override)
+    else:
+        qrack_max_cpu_qb = _qb_cap(ram_budget_mb, 18, 28 if use_gpu else 26)
+
+    full_val_b_map: Dict[int, List[int]] = {
+        8: [2, 4, 8],
+        12: [4, 6, 12],
+        16: [4, 6, 8, 10],
+        18: [6, 9, 12],
+    }
+
+    if quick_demo:
+        tier = "quick_demo"
+        val_ns = (8, 12)
+        scale_ns = (16, 20)
+        cand_bs = (4, 6)
+        scale_shots = 512
+    elif use_gpu and vram_eff_mb >= 60000 and ram_avail_mb >= 48000:
+        tier = "gpu_ultra_80g"
+        val_ns = (8, 12, 16, 18)
+        scale_ns = (20, 24, 32, 48, 64, 96, 128, 192)
+        cand_bs = (4, 6, 8, 10, 12)
+        scale_shots = 4096
+    elif use_gpu and vram_eff_mb >= 36000:
+        tier = "gpu_ultra"
+        val_ns = (8, 12, 16, 18) if ram_avail_mb >= 12000 else (8, 12, 16)
+        scale_ns = (20, 24, 32, 48, 64, 96, 128)
+        cand_bs = (4, 6, 8, 10, 12)
+        scale_shots = 4096
+    elif use_gpu and vram_eff_mb >= 18000:
+        tier = "gpu_high"
+        val_ns = (8, 12, 16)
+        scale_ns = (20, 24, 32, 48, 64, 96, 128)
+        cand_bs = (4, 6, 8, 10, 12)
+        scale_shots = 4096
+    elif use_gpu and vram_eff_mb >= 10000:
+        tier = "gpu_mid"
+        val_ns = (8, 12, 16)
+        scale_ns = (20, 24, 32, 48, 64, 96)
+        cand_bs = (4, 6, 8, 10)
+        scale_shots = 4096
+    elif use_gpu:
+        tier = "gpu_entry"
+        val_ns = (8, 12, 16)
+        scale_ns = (20, 24, 32, 48, 64)
+        cand_bs = (4, 6, 8)
+        scale_shots = 2048
+    elif ram_avail_mb >= 24000 and cpu_cores >= 8:
+        tier = "cpu_high"
+        val_ns = (8, 12, 16)
+        scale_ns = (20, 24, 32, 48, 64)
+        cand_bs = (4, 6, 8)
+        scale_shots = 2048
+    elif ram_avail_mb >= 8000:
+        tier = "cpu_mid"
+        val_ns = (8, 12, 16) if ram_avail_mb >= 10000 else (8, 12)
+        scale_ns = (16, 20, 24, 32, 48)
+        cand_bs = (4, 6)
+        scale_shots = 1024
+    else:
+        tier = "cpu_low"
+        val_ns = (8, 12)
+        scale_ns = (16, 20, 24, 32)
+        cand_bs = (4,)
+        scale_shots = 512
+
+    val_b_map: Dict[int, List[int]] = {
+        int(n): [int(bv) for bv in full_val_b_map[n] if bv <= n]
+        for n in val_ns
+    }
+
+    # Filter candidate b values by paging guard and estimated memory budget
+    feasible_bs: List[int] = []
+    peak_est_mb = 0.0
+    for b in cand_bs:
+        if 2 * b > qrack_max_paging_qb:
+            continue
+        any_fit = False
+        for n in scale_ns:
+            est = estimate_aqft_pair_memory_mb(
+                n,
+                b,
+                ghost_max_mult=ghost_max_mult,
+                max_paging_qb=qrack_max_paging_qb,
+                amp_bytes=amp_bytes,
+            )
+            if est["peak_mb"] <= effective_budget_mb:
+                any_fit = True
+                if est["peak_mb"] > peak_est_mb:
+                    peak_est_mb = est["peak_mb"]
+        if any_fit:
+            feasible_bs.append(int(b))
+    if not feasible_bs and 2 * 4 <= qrack_max_paging_qb:
+        feasible_bs = [4]
+        est_fb = estimate_aqft_pair_memory_mb(
+            scale_ns[0],
+            4,
+            ghost_max_mult=ghost_max_mult,
+            max_paging_qb=qrack_max_paging_qb,
+            amp_bytes=amp_bytes,
+        )
+        peak_est_mb = est_fb["peak_mb"]
+
+    return {
+        "tier": tier,
+        "use_gpu": bool(use_gpu),
+        "hardware": hw,
+        "ram_budget_mb": round(ram_budget_mb, 2),
+        "vram_budget_mb": round(vram_budget_mb, 2),
+        "effective_budget_mb": round(effective_budget_mb, 2),
+        "qrack_max_paging_qb": int(qrack_max_paging_qb),
+        "qrack_max_cpu_qb": int(qrack_max_cpu_qb),
+        "qrack_max_alloc_mb": int(qrack_max_alloc_mb),
+        "val_ns": [int(n) for n in val_ns],
+        "val_b_map": val_b_map,
+        "scale_ns": [int(n) for n in scale_ns],
+        "scale_bs": feasible_bs,
+        "scale_shots": int(scale_shots),
+        "ghost_max_mult": int(ghost_max_mult),
+        "estimated_peak_mb": round(float(peak_est_mb), 4),
+    }
+
+
 def bootstrap_colab_env(
     use_cpu: Optional[bool] = None,
-    max_paging_qb: int = 24,
-    max_cpu_qb: int = 24,
-    max_alloc_mb: int = 4096,
+    max_paging_qb: Optional[int] = 24,
+    max_cpu_qb: Optional[int] = 24,
+    max_alloc_mb: Optional[int] = 4096,
+    auto_scale: bool = False,
 ) -> Dict[str, str]:
     """Set required pre-import ``QRACK_*`` variables inside a fresh kernel.
 
     Call ONLY before ``import pyqrack`` (e.g. in Colab or in-kernel bootstrap).
+    When ``auto_scale=True``, any argument passed as ``None`` or ``<= 0`` is
+    sized automatically from available host RAM and GPU VRAM.
     """
     if "pyqrack" in sys.modules:
         raise RuntimeError(
@@ -85,6 +473,22 @@ def bootstrap_colab_env(
         os.environ.setdefault("PYQRACK_SHARED_LIB_PATH", QRACK_LIB_PATH)
     if use_cpu is None:
         use_cpu = os.environ.get("AQFT_USE_CPU", "0") == "1"
+
+    if auto_scale:
+        prof = plan_resource_profile(
+            force_cpu=bool(use_cpu),
+            max_paging_qb_override=max_paging_qb if (max_paging_qb and max_paging_qb > 0) else None,
+            max_cpu_qb_override=max_cpu_qb if (max_cpu_qb and max_cpu_qb > 0) else None,
+            max_alloc_mb_override=max_alloc_mb if (max_alloc_mb and max_alloc_mb > 0) else None,
+        )
+        max_paging_qb = prof["qrack_max_paging_qb"]
+        max_cpu_qb = prof["qrack_max_cpu_qb"]
+        max_alloc_mb = prof["qrack_max_alloc_mb"]
+    else:
+        max_paging_qb = 24 if (max_paging_qb is None or max_paging_qb <= 0) else int(max_paging_qb)
+        max_cpu_qb = 24 if (max_cpu_qb is None or max_cpu_qb <= 0) else int(max_cpu_qb)
+        max_alloc_mb = 4096 if (max_alloc_mb is None or max_alloc_mb <= 0) else int(max_alloc_mb)
+
     dev = "-1" if use_cpu else os.environ.get("QRACK_DEFAULT_DEVICE", "0")
     os.environ.setdefault("QRACK_DEFAULT_DEVICE", dev)
     os.environ.setdefault("QRACK_OCL_DEFAULT_DEVICE", dev)
@@ -135,15 +539,7 @@ def audit_pre_import_env(
         with open(candidate, "r", encoding="utf-8") as fh:
             json_data = json.load(fh)
 
-    mem_total_mb = None
-    mem_avail_mb = None
-    if os.path.exists("/proc/meminfo"):
-        with open("/proc/meminfo", "r", encoding="utf-8") as fh:
-            for line in fh:
-                if line.startswith("MemTotal:"):
-                    mem_total_mb = round(int(line.split()[1]) / 1024.0, 2)
-                elif line.startswith("MemAvailable:"):
-                    mem_avail_mb = round(int(line.split()[1]) / 1024.0, 2)
+    hw = probe_hardware_resources()
 
     qrack_env = {
         k: v
@@ -158,9 +554,13 @@ def audit_pre_import_env(
         "kernel": platform.release(),
         "architecture": platform.machine(),
         "python_version": sys.version.split()[0],
-        "cpu_logical_cores": os.cpu_count() or 1,
-        "ram_total_mb": mem_total_mb,
-        "ram_available_mb": mem_avail_mb,
+        "cpu_logical_cores": hw["cpu_logical_cores"],
+        "ram_total_mb": hw["ram_total_mb"],
+        "ram_available_mb": hw["ram_available_mb"],
+        "vram_total_mb": hw["vram_total_mb"],
+        "vram_available_mb": hw["vram_available_mb"],
+        "primary_gpu_name": hw["primary_gpu_name"],
+        "gpus": hw["gpus"],
         "pyqrack_already_imported": already_imported,
         "missing_env": missing,
         "qrack_env": qrack_env,
@@ -2359,6 +2759,7 @@ def run_scaling_benchmark(
     shots: int = 1024,
     is_gpu: Optional[bool] = None,
     mode: str = "overlapping_pairs",
+    max_mem_mb: Optional[float] = None,
 ) -> Dict[str, Any]:
     """Scale ``AQFTAceEngine`` across wide registers using only scalable readouts.
 
@@ -2366,12 +2767,26 @@ def run_scaling_benchmark(
     product-state uncomputation to ``|0^n>`` and periodic dyadic peak overlap.
     """
     rows: List[Dict[str, Any]] = []
+    skipped_pairs: List[Dict[str, Any]] = []
     max_paging_qb = int(os.environ.get("QRACK_MAX_PAGING_QB", "24"))
 
     for b in b_list:
         if 2 * b > max_paging_qb:
             continue
         for n in n_list:
+            if max_mem_mb is not None:
+                est = estimate_aqft_pair_memory_mb(n, b, ghost_max_mult=2, max_paging_qb=max_paging_qb)
+                if est["ace_mb"] > max_mem_mb:
+                    skipped_pairs.append(
+                        {
+                            "n": int(n),
+                            "b": int(b),
+                            "estimated_peak_mb": est["ace_mb"],
+                            "max_mem_mb": round(float(max_mem_mb), 2),
+                            "reason": "exceeds_memory_budget",
+                        }
+                    )
+                    continue
             L = math.ceil(n / b)
             x_test = ((1 << (n - 1)) | (1 << (n // 2)) | 1) & ((1 << n) - 1)
             rss0 = _get_rss_mb()
@@ -2387,6 +2802,7 @@ def run_scaling_benchmark(
 
             ver = eng.analytical_uncompute_and_verify(x_test, shots=shots)
             rss1 = _get_rss_mb()
+            del eng
 
             # Periodic dyadic state test (r = 2^3 = 8 peaks)
             period_k = min(3, n - 2)
@@ -2394,6 +2810,7 @@ def run_scaling_benchmark(
             eng_p.prepare_periodic_dyadic(period_k)
             eng_p.run_block_aqft(mode=mode)
             per = eng_p.periodic_peak_verify(period_k, shots=shots)
+            del eng_p
 
             total_gates = sum(counts.values())
             rows.append(
@@ -2428,7 +2845,7 @@ def run_scaling_benchmark(
             slope = float(np.polyfit(xs, ys, 1)[0])
             slopes[f"b={b}"] = round(slope, 3)
 
-    return {"rows": rows, "log_log_slopes_vs_n": slopes}
+    return {"rows": rows, "log_log_slopes_vs_n": slopes, "skipped_pairs": skipped_pairs}
 
 
 def run_ace_vs_ghost_loom_entangled_audit(
@@ -2553,9 +2970,11 @@ def run_ace_vs_ghost_loom_benchmark(
     loom_mode: str = "direct_couplings",
     ghost_max_mult: int = 2,
     include_mean_cut: bool = False,
+    max_mem_mb: Optional[float] = None,
 ) -> Dict[str, Any]:
     """Head-to-head scaling benchmark comparing ``AQFTAceEngine`` vs ``AQFTGhostLoomEngine``."""
     rows: List[Dict[str, Any]] = []
+    skipped_pairs: List[Dict[str, Any]] = []
     max_paging_qb = int(os.environ.get("QRACK_MAX_PAGING_QB", "24"))
 
     for b in b_list:
@@ -2563,6 +2982,21 @@ def run_ace_vs_ghost_loom_benchmark(
             continue
         w_ghost = min(int(ghost_max_mult) * int(b), max_paging_qb)
         for n in n_list:
+            if max_mem_mb is not None:
+                est = estimate_aqft_pair_memory_mb(
+                    n, b, ghost_max_mult=ghost_max_mult, max_paging_qb=max_paging_qb
+                )
+                if est["peak_mb"] > max_mem_mb:
+                    skipped_pairs.append(
+                        {
+                            "n": int(n),
+                            "b": int(b),
+                            "estimated_peak_mb": est["peak_mb"],
+                            "max_mem_mb": round(float(max_mem_mb), 2),
+                            "reason": "exceeds_memory_budget",
+                        }
+                    )
+                    continue
             L = math.ceil(n / b)
             n_layers = max(1, 2 * L - 3)
             x_test = ((1 << (n - 1)) | (1 << (n // 2)) | 1) & ((1 << n) - 1)
@@ -2577,10 +3011,12 @@ def run_ace_vs_ghost_loom_benchmark(
             wall_ace = (time.perf_counter() - t0) * 1000.0
             ver_ace = eng_ace.analytical_uncompute_and_verify(x_test, shots=shots)
             rss1 = _get_rss_mb()
+            del eng_ace
             eng_ace_p = AQFTAceEngine(n=n, b=b, is_gpu=is_gpu, virtual_pi=True)
             eng_ace_p.prepare_periodic_dyadic(period_k)
             eng_ace_p.run_block_aqft(mode=ace_mode)
             per_ace = eng_ace_p.periodic_peak_verify(period_k, shots=shots)
+            del eng_ace_p
             rows.append(
                 {
                     "backend": "ace",
@@ -2637,6 +3073,8 @@ def run_ace_vs_ghost_loom_benchmark(
                 wall_l = (time.perf_counter() - t0) * 1000.0
                 ver_l = eng_l.analytical_uncompute_and_verify(x_test, shots=shots)
                 rss1 = _get_rss_mb()
+                tel = eng_l.ghost_telemetry()
+                del eng_l
                 eng_lp = AQFTGhostLoomEngine(
                     n=n,
                     b=b,
@@ -2649,7 +3087,7 @@ def run_ace_vs_ghost_loom_benchmark(
                 eng_lp.prepare_periodic_dyadic(period_k)
                 eng_lp.run_block_aqft(mode=loom_mode)
                 per_l = eng_lp.periodic_peak_verify(period_k, shots=shots)
-                tel = eng_l.ghost_telemetry()
+                del eng_lp
                 rows.append(
                     {
                         "backend": label,
@@ -2677,6 +3115,8 @@ def run_ace_vs_ghost_loom_benchmark(
                         "periodic_xeb_norm": float(per_l["xeb_normalized"]),
                     }
                 )
+            if w_ghost >= 18:
+                gc.collect()
 
     # Fit log-log runtime slopes vs O(n) per (backend, b)
     slopes: Dict[str, float] = {}
@@ -2715,6 +3155,7 @@ def run_ace_vs_ghost_loom_benchmark(
 
     return {
         "rows": rows,
+        "skipped_pairs": skipped_pairs,
         "log_log_slopes_vs_n": slopes,
         "pair_summary": pair_summary,
         "ace_mode": ace_mode,
@@ -3096,6 +3537,7 @@ def export_benchmark_artifacts(
     seed: int = 42,
     comparison_res: Optional[Dict[str, Any]] = None,
     entangled_res: Optional[Dict[str, Any]] = None,
+    resource_profile: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, str]:
     """Export all structured metrics and metadata as JSON + CSV artifacts."""
     out_path = Path(out_dir)
@@ -3114,6 +3556,8 @@ def export_benchmark_artifacts(
         "stabilizer_hybrid_export": stabilizer_res,
         "plot_paths": list(plot_paths),
     }
+    if resource_profile is not None:
+        artifact["resource_profile"] = resource_profile
     if comparison_res is not None:
         artifact["ace_vs_ghost_loom_benchmark"] = comparison_res
     if entangled_res is not None:
@@ -3188,22 +3632,64 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     )
     parser.add_argument("--cpu", action="store_true", help="Force CPU fallback.")
     parser.add_argument("--out-dir", default=".", help="Output directory for artifacts.")
-    parser.add_argument("--n-list", default="12,16,20", help="Comma-separated widths for scaling.")
-    parser.add_argument("--b-list", default="4,6", help="Comma-separated block widths for scaling.")
-    parser.add_argument("--shots", type=int, default=1024)
+    parser.add_argument("--n-list", default=None, help="Comma-separated widths for scaling (default: 12,16,20 or auto).")
+    parser.add_argument("--b-list", default=None, help="Comma-separated block widths for scaling (default: 4,6 or auto).")
+    parser.add_argument("--shots", type=int, default=None, help="Shots per verification run (default: 1024 or auto).")
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--ghost-max-mult", type=int, default=2, help="Max Ghost Loom tile width multiplier * b.")
     parser.add_argument("--bootstrap-env", action="store_true", help="Set default QRACK_* env vars if missing.")
+    parser.add_argument("--auto-scale", action="store_true", help="Auto-size QRACK_* ceilings and sweeps from RAM/VRAM.")
     args = parser.parse_args(argv)
 
-    if args.bootstrap_env:
-        bootstrap_colab_env(use_cpu=args.cpu)
+    resource_profile: Optional[Dict[str, Any]] = None
+    if args.auto_scale:
+        resource_profile = plan_resource_profile(
+            force_cpu=args.cpu,
+            ghost_max_mult=args.ghost_max_mult,
+        )
+        print(
+            f"[auto-scale] tier={resource_profile['tier']} gpu={resource_profile['use_gpu']} "
+            f"ram_budget={resource_profile['ram_budget_mb']:.0f}MiB "
+            f"vram_budget={resource_profile['vram_budget_mb']:.0f}MiB "
+            f"paging_qb={resource_profile['qrack_max_paging_qb']} "
+            f"cpu_qb={resource_profile['qrack_max_cpu_qb']} "
+            f"alloc_mb={resource_profile['qrack_max_alloc_mb']} "
+            f"n={resource_profile['scale_ns']} b={resource_profile['scale_bs']} shots={resource_profile['scale_shots']}"
+        )
+
+    if args.bootstrap_env or args.auto_scale:
+        if resource_profile is not None:
+            bootstrap_colab_env(
+                use_cpu=not resource_profile["use_gpu"],
+                max_paging_qb=resource_profile["qrack_max_paging_qb"],
+                max_cpu_qb=resource_profile["qrack_max_cpu_qb"],
+                max_alloc_mb=resource_profile["qrack_max_alloc_mb"],
+            )
+        else:
+            bootstrap_colab_env(use_cpu=args.cpu)
     if args.cpu:
         os.environ["AQFT_USE_CPU"] = "1"
         os.environ["QRACK_DEFAULT_DEVICE"] = "-1"
         os.environ["QRACK_OCL_DEFAULT_DEVICE"] = "-1"
 
-    env_audit = audit_pre_import_env(strict=not args.bootstrap_env)
+    n_list = (
+        _parse_int_list(args.n_list)
+        if args.n_list is not None
+        else (list(resource_profile["scale_ns"]) if resource_profile is not None else [12, 16, 20])
+    )
+    b_list = (
+        _parse_int_list(args.b_list)
+        if args.b_list is not None
+        else (list(resource_profile["scale_bs"]) if resource_profile is not None else [4, 6])
+    )
+    shots = (
+        int(args.shots)
+        if args.shots is not None
+        else (int(resource_profile["scale_shots"]) if resource_profile is not None else 1024)
+    )
+    max_mem_mb = float(resource_profile["effective_budget_mb"]) if resource_profile is not None else None
+
+    env_audit = audit_pre_import_env(strict=not (args.bootstrap_env or args.auto_scale))
     api = introspect_pyqrack_api()
     is_gpu = not args.cpu and os.environ.get("AQFT_USE_CPU", "0") != "1"
 
@@ -3213,7 +3699,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         eng = AQFTAceEngine(n=12, b=4, is_gpu=is_gpu)
         eng.prepare_basis_state(1)
         eng.run_block_aqft()
-        ver = eng.analytical_uncompute_and_verify(1, shots=min(args.shots, 512))
+        ver = eng.analytical_uncompute_and_verify(1, shots=min(shots, 512))
         print(
             f"[smoke] ACE n=12, b=4 seams={eng.seam_qubits} "
             f"p0={ver['global_p0_shots']:.4f} mean_p_err={ver['mean_p_err']:.3e}"
@@ -3221,7 +3707,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         gl = AQFTGhostLoomEngine(n=12, b=4, ghost_max_width=8, is_gpu=is_gpu)
         gl.prepare_basis_state(1)
         gl.run_block_aqft()
-        ver_gl = gl.analytical_uncompute_and_verify(1, shots=min(args.shots, 512))
+        ver_gl = gl.analytical_uncompute_and_verify(1, shots=min(shots, 512))
         print(
             f"[smoke] GhostLoom n=12, b=4 tiles={gl.chip_widths} cov={ver_gl['ghost_coverage']:.2f} "
             f"p0={ver_gl['global_p0_shots']:.4f} mean_p_err={ver_gl['mean_p_err']:.3e}"
@@ -3231,33 +3717,45 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
     val_res: Dict[str, Any] = {"records": [], "seam_phase_profiles": [], "all_passed": True}
     if args.mode in ("validate", "all"):
+        val_ns = tuple(resource_profile["val_ns"]) if resource_profile is not None else (8, 12)
+        val_b_map = (
+            {int(k): v for k, v in resource_profile["val_b_map"].items()}
+            if resource_profile is not None
+            else None
+        )
         val_res = run_exact_validation_suite(
-            n_values=(8, 12),
+            n_values=val_ns,
+            b_map=val_b_map,
             seed=args.seed,
             use_pyqrack=True,
             is_gpu=is_gpu,
         )
         print(f"[validate] all_passed={val_res['all_passed']} ({len(val_res['records'])} configs)")
 
-    scale_res: Dict[str, Any] = {"rows": [], "log_log_slopes_vs_n": {}}
+    scale_res: Dict[str, Any] = {"rows": [], "log_log_slopes_vs_n": {}, "skipped_pairs": []}
     if args.mode == "scale":
         scale_res = run_scaling_benchmark(
-            n_list=_parse_int_list(args.n_list),
-            b_list=_parse_int_list(args.b_list),
-            shots=args.shots,
+            n_list=n_list,
+            b_list=b_list,
+            shots=shots,
             is_gpu=is_gpu,
+            max_mem_mb=max_mem_mb,
         )
-        print(f"[scale] rows={len(scale_res['rows'])} slopes={scale_res['log_log_slopes_vs_n']}")
+        print(
+            f"[scale] rows={len(scale_res['rows'])} skipped={len(scale_res['skipped_pairs'])} "
+            f"slopes={scale_res['log_log_slopes_vs_n']}"
+        )
 
     comp_res: Optional[Dict[str, Any]] = None
     ent_res: Optional[Dict[str, Any]] = None
     if args.mode in ("compare", "all"):
         comp_res = run_ace_vs_ghost_loom_benchmark(
-            n_list=_parse_int_list(args.n_list),
-            b_list=_parse_int_list(args.b_list),
-            shots=args.shots,
+            n_list=n_list,
+            b_list=b_list,
+            shots=shots,
             is_gpu=is_gpu,
             ghost_max_mult=args.ghost_max_mult,
+            max_mem_mb=max_mem_mb,
         )
         scale_res = {
             "rows": [r for r in comp_res["rows"] if r["backend"] == "ace"],
@@ -3266,10 +3764,12 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 for k, v in comp_res["log_log_slopes_vs_n"].items()
                 if k.startswith("ace_")
             },
+            "skipped_pairs": list(comp_res.get("skipped_pairs", [])),
         }
         ent_res = run_ace_vs_ghost_loom_entangled_audit(n=12, b=4, is_gpu=is_gpu)
         print(
-            f"[compare] rows={len(comp_res['rows'])} slopes={comp_res['log_log_slopes_vs_n']} "
+            f"[compare] rows={len(comp_res['rows'])} skipped={len(comp_res.get('skipped_pairs', []))} "
+            f"slopes={comp_res['log_log_slopes_vs_n']} "
             f"entangled_hierarchy_passed={ent_res['hierarchy_passed']}"
         )
         for ps in comp_res["pair_summary"]:
@@ -3310,6 +3810,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             seed=args.seed,
             comparison_res=comp_res,
             entangled_res=ent_res,
+            resource_profile=resource_profile,
         )
         print(f"[all] exported artifacts: {artifacts}")
 

@@ -70,6 +70,98 @@ class TestPreImportEnvAndLauncher(unittest.TestCase):
         res = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True)
         self.assertEqual(res.returncode, 0, res.stderr)
 
+    def test_probe_hardware_resources_contract(self) -> None:
+        code = (
+            "import sys\n"
+            f"sys.path.insert(0, {str(AQFT_DIR)!r})\n"
+            "import aqft_engine\n"
+            "hw = aqft_engine.probe_hardware_resources()\n"
+            "assert 'pyqrack' not in sys.modules\n"
+            "for k in ('cpu_logical_cores', 'ram_total_mb', 'ram_available_mb', 'gpus', 'gpu_count', 'has_gpu', 'primary_gpu_name', 'vram_total_mb', 'vram_available_mb'):\n"
+            "    assert k in hw, k\n"
+            "assert hw['cpu_logical_cores'] >= 1\n"
+            "assert hw['ram_total_mb'] is not None and hw['ram_total_mb'] > 0\n"
+            "assert hw['ram_available_mb'] is not None and hw['ram_available_mb'] > 0\n"
+            "assert isinstance(hw['gpus'], list)\n"
+        )
+        res = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True)
+        self.assertEqual(res.returncode, 0, f"stderr={res.stderr} stdout={res.stdout}")
+
+    def test_plan_resource_profile_tiers_ram_vram(self) -> None:
+        def _hw(ram_mb: float, cpu: int, vram_mb: float = 0.0, gpu_name: str = ""):
+            has_gpu = vram_mb > 0.0
+            return {
+                "cpu_logical_cores": cpu,
+                "ram_total_mb": ram_mb,
+                "ram_available_mb": ram_mb,
+                "gpus": (
+                    [{"index": 0, "name": gpu_name, "vram_total_mb": vram_mb, "vram_available_mb": vram_mb, "source": "synthetic"}]
+                    if has_gpu
+                    else []
+                ),
+                "gpu_count": 1 if has_gpu else 0,
+                "has_gpu": has_gpu,
+                "primary_gpu_name": gpu_name if has_gpu else None,
+                "vram_total_mb": vram_mb if has_gpu else None,
+                "vram_available_mb": vram_mb if has_gpu else None,
+            }
+
+        p80 = aqft_engine.plan_resource_profile(hw=_hw(87040, 12, 81920, "A100-80GB"))
+        self.assertEqual(p80["tier"], "gpu_ultra_80g")
+        self.assertTrue(p80["use_gpu"])
+        self.assertIn(192, p80["scale_ns"])
+        self.assertIn(12, p80["scale_bs"])
+        self.assertIn(18, p80["val_ns"])
+        self.assertGreaterEqual(p80["qrack_max_paging_qb"], 29)
+
+        pt4 = aqft_engine.plan_resource_profile(hw=_hw(13000, 4, 15360, "T4"))
+        self.assertEqual(pt4["tier"], "gpu_mid")
+        self.assertIn(96, pt4["scale_ns"])
+        self.assertIn(10, pt4["scale_bs"])
+
+        p8g = aqft_engine.plan_resource_profile(hw=_hw(16384, 8, 8192, "RTX"))
+        self.assertEqual(p8g["tier"], "gpu_entry")
+        self.assertIn(8, p8g["scale_bs"])
+        self.assertNotIn(10, p8g["scale_bs"])
+
+        pcm = aqft_engine.plan_resource_profile(hw=_hw(12288, 4))
+        self.assertEqual(pcm["tier"], "cpu_mid")
+        self.assertFalse(pcm["use_gpu"])
+        self.assertIn(48, pcm["scale_ns"])
+        self.assertEqual(pcm["scale_bs"], [4, 6])
+
+        pcl = aqft_engine.plan_resource_profile(hw=_hw(4096, 2))
+        self.assertEqual(pcl["tier"], "cpu_low")
+        self.assertEqual(pcl["scale_bs"], [4])
+
+        pqd = aqft_engine.plan_resource_profile(hw=_hw(87040, 12, 81920, "A100-80GB"), quick_demo=True)
+        self.assertEqual(pqd["tier"], "quick_demo")
+        self.assertEqual(pqd["scale_ns"], [16, 20])
+        self.assertEqual(pqd["scale_bs"], [4, 6])
+
+        # Explicit overrides are respected verbatim
+        pov = aqft_engine.plan_resource_profile(
+            hw=_hw(87040, 12, 81920, "A100-80GB"),
+            max_paging_qb_override=22,
+            max_cpu_qb_override=20,
+            max_alloc_mb_override=2048,
+        )
+        self.assertEqual(pov["qrack_max_paging_qb"], 22)
+        self.assertEqual(pov["qrack_max_cpu_qb"], 20)
+        self.assertEqual(pov["qrack_max_alloc_mb"], 2048)
+
+        # Higher ghost_max_mult respects the effective memory budget:
+        # on 12 GB GPU (~9 GiB budget), b=10 fits at n=20 (w=20) but (96, 10) with ghost_max_mult=3 exceeds budget
+        pm2 = aqft_engine.plan_resource_profile(hw=_hw(4096, 2, 1024, "TinyGPU"), ghost_max_mult=2)
+        pm3 = aqft_engine.plan_resource_profile(hw=_hw(4096, 2, 1024, "TinyGPU"), ghost_max_mult=3)
+        self.assertLessEqual(max(pm3["scale_bs"]), max(pm2["scale_bs"]))
+        p10 = aqft_engine.plan_resource_profile(hw=_hw(16384, 8, 12000, "T4-like"), ghost_max_mult=3)
+        self.assertLessEqual(p10["estimated_peak_mb"], p10["effective_budget_mb"])
+        est_96_10 = aqft_engine.estimate_aqft_pair_memory_mb(
+            96, 10, ghost_max_mult=3, max_paging_qb=p10["qrack_max_paging_qb"]
+        )
+        self.assertGreater(est_96_10["peak_mb"], p10["effective_budget_mb"])
+
 
 class TestExactMathAndBlockAQFT(unittest.TestCase):
     def test_partition_blocks_convention(self) -> None:
@@ -401,6 +493,23 @@ class TestPyQrackIntegration(unittest.TestCase):
             with open(arts["comparison_csv"], "r", encoding="utf-8") as fh:
                 comp_rows = list(csv.DictReader(fh))
             self.assertEqual(len(comp_rows), 4)
+
+    def test_benchmark_skips_pairs_over_memory_budget(self) -> None:
+        res = aqft_engine.run_ace_vs_ghost_loom_benchmark(
+            n_list=(12, 16),
+            b_list=(4, 8),
+            shots=64,
+            is_gpu=False,
+            max_mem_mb=0.5,
+        )
+        ran_pairs = {(r["n"], r["b"]) for r in res["rows"]}
+        skipped_pairs = {(p["n"], p["b"]) for p in res["skipped_pairs"]}
+        self.assertIn((12, 4), ran_pairs)
+        self.assertIn((16, 4), ran_pairs)
+        # (12, 8) caps w_ghost at n=12 (~0.16 MiB <= 0.5 MiB), while (16, 8) needs ~2.5 MiB
+        self.assertIn((12, 8), ran_pairs)
+        self.assertIn((16, 8), skipped_pairs)
+        self.assertNotIn((16, 8), ran_pairs)
 
 
 class TestNotebookIntegrity(unittest.TestCase):
