@@ -142,7 +142,7 @@ Evaluated against an exact FP64 `StatevectorRef` baseline with Bell pairs stradd
 | `bridge_b1` | 6 | `0.00` | 2 | 5 | `0.9969` | `3.013e-05` | `1.547e-04` | 6.10 |
 | `bridge_b4` | 7 | `0.00` | 2 | 0 | `1.0000` | `3.594e-06` | `3.503e-06` | 6.75 |
 
-Cells 8–9 rendered all 4 dark-mode ASCII-only figures (`aqft_error_vs_b.png`, `aqft_scaling_runtime_memory.png`, `aqft_seam_phase_heatmap.png`, and `aqft_ace_vs_ghost_loom.png`) and exported `aqft_benchmark_artifact.json`, `aqft_scaling_results.csv`, and `aqft_ace_vs_ghost_loom.csv`.
+Cells 8–9 rendered the first 4 dark-mode ASCII-only figures in `19f883a` (`aqft_error_vs_b.png`, `aqft_scaling_runtime_memory.png`, `aqft_seam_phase_heatmap.png`, and `aqft_ace_vs_ghost_loom.png`) and exported `aqft_benchmark_artifact.json`, `aqft_scaling_results.csv`, and `aqft_ace_vs_ghost_loom.csv`. Newly added **Figure 5** (`aqft_resource_heatmap.png`) plots per-iteration `(n, b)` × variant RAM RSS and GPU VRAM heatmaps alongside per-task `vram_before_mb`, `vram_after_mb`, `vram_delta_mb`, `vram_scope`, and `est_mem_mb` columns.
 
 ---
 
@@ -151,9 +151,9 @@ Cells 8–9 rendered all 4 dark-mode ASCII-only figures (`aqft_error_vs_b.png`, 
 | File | Description |
 | :--- | :--- |
 | [`launch_aqft_jupyter.sh`](./launch_aqft_jupyter.sh) | Pre-launch Bash wrapper that auto-sizes `QRACK_*` env vars from RAM/VRAM (or honors explicit overrides), writes `aqft_env_audit.json`, and launches Jupyter Lab |
-| [`aqft_engine.py`](./aqft_engine.py) | Core engine, RAM/VRAM resource probe & planner, exact `StatevectorRef`, `AQFTAceEngine`, `AQFTGhostLoomEngine`, `AQFTBridgeEngine`, Choi-state prototype, validation/scaling/3-way comparison suites, `QStabilizerHybrid` export, 4 dark-mode ASCII plots, JSON/CSV artifact export, and CLI |
-| [`pyqrack_ace_aqft.ipynb`](./pyqrack_ace_aqft.ipynb) | 10-cell (Cells 0–9) reproducible Jupyter/Colab notebook with `AUTO_SCALE` and 3-way ACE vs Ghost Loom vs `QrackBridge` comparison |
-| [`test_aqft.py`](./test_aqft.py) | Lightweight CPU `unittest` suite (29 tests) validating math, auto-scaling planner & memory guards, parallel `spawn` workers, PyQrack ACE, Ghost Loom, `QrackBridge`, stabilizer integration, plotting, artifacts, and notebook syntax |
+| [`aqft_engine.py`](./aqft_engine.py) | Core engine, RAM/VRAM resource probe & planner, live per-task RSS/VRAM telemetry, exact `StatevectorRef`, `AQFTAceEngine`, `AQFTGhostLoomEngine`, `AQFTBridgeEngine`, Choi-state prototype, validation/scaling/3-way comparison suites, `QStabilizerHybrid` export, 5 dark-mode ASCII plots (incl. `aqft_resource_heatmap.png`), JSON/CSV artifact export, and CLI |
+| [`pyqrack_ace_aqft.ipynb`](./pyqrack_ace_aqft.ipynb) | 10-cell (Cells 0–9) reproducible Jupyter/Colab notebook with `AUTO_SCALE`, peak RAM/VRAM summaries, and 3-way ACE vs Ghost Loom vs `QrackBridge` comparison |
+| [`test_aqft.py`](./test_aqft.py) | Lightweight CPU `unittest` suite (30 tests) validating math, auto-scaling planner & memory guards, VRAM parsers, parallel `spawn` workers, PyQrack ACE, Ghost Loom, `QrackBridge`, stabilizer integration, plotting, artifacts, and notebook syntax |
 | [`Docs/`](./Docs/) | Attached specification PDFs (`2612.05861v1.pdf` and `PyQrack_ACE_Implementatieplan_AQFT.pdf`) |
 
 ---
@@ -179,10 +179,10 @@ python3 aqft_engine.py --mode smoke --cpu --bootstrap-env --auto-scale
 # 3-way ACE vs Ghost Loom vs QrackBridge scaling & entangled Bell-pair audit (parallel workers)
 python3 aqft_engine.py --mode compare --cpu --bootstrap-env --n-list 12,16,20,32 --b-list 4 --shots 256 --ghost-max-mult 2 --bridge-max-bonds 4 --workers 0
 
-# Exact validation + 3-way comparison + stabilizer export + 4 plots + JSON/CSV artifacts (auto-scaled)
+# Exact validation + 3-way comparison + stabilizer export + 5 plots + JSON/CSV artifacts (auto-scaled)
 python3 aqft_engine.py --mode all --auto-scale --workers 0 --out-dir ./aqft_outputs
 
-# Run unit tests (29 tests)
+# Run unit tests (30 tests)
 python3 -m unittest -v test_aqft.py
 ```
 

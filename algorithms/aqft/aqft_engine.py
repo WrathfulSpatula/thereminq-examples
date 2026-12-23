@@ -74,6 +74,112 @@ def _get_rss_mb() -> float:
     return round(resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 1024.0, 3)
 
 
+def _parse_nvidia_smi_compute_apps(text: str, pid: int) -> Optional[float]:
+    """Parse ``nvidia-smi --query-compute-apps=pid,used_gpu_memory`` for a PID (MiB)."""
+    total = 0.0
+    matched = False
+    target = int(pid)
+    for raw_line in text.splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        parts = [p.strip() for p in line.split(",")]
+        if len(parts) < 2:
+            continue
+        try:
+            row_pid = int(parts[0])
+        except ValueError:
+            continue
+        if row_pid != target:
+            continue
+        mem_tok = parts[1]
+        if mem_tok.upper() in ("[N/A]", "N/A", "[NOT SUPPORTED]"):
+            continue
+        try:
+            total += float(mem_tok)
+            matched = True
+        except ValueError:
+            continue
+    return round(total, 3) if matched else None
+
+
+def _parse_nvidia_smi_mem_used(text: str, device_idx: int = 0) -> Optional[float]:
+    """Parse ``nvidia-smi --query-gpu=memory.used`` CSV output for a GPU index (MiB)."""
+    vals: List[float] = []
+    for raw_line in text.splitlines():
+        tok = raw_line.strip()
+        if not tok or tok.upper() in ("[N/A]", "N/A", "[NOT SUPPORTED]"):
+            continue
+        try:
+            vals.append(float(tok))
+        except ValueError:
+            continue
+    if not vals:
+        return None
+    idx = int(device_idx) if 0 <= int(device_idx) < len(vals) else 0
+    return round(vals[idx], 3)
+
+
+def _get_vram_mb(use_gpu: bool = True, pid: Optional[int] = None) -> Tuple[float, str]:
+    """Return ``(used_vram_mb, scope)`` where scope is ``pid``, ``device``, ``amd_sysfs``, or ``none``."""
+    if not use_gpu:
+        return 0.0, "none"
+    target_pid = os.getpid() if pid is None else int(pid)
+    raw_dev = os.environ.get("QRACK_DEFAULT_DEVICE", os.environ.get("QRACK_OCL_DEFAULT_DEVICE", "0"))
+    try:
+        device_idx = max(0, int(raw_dev))
+    except ValueError:
+        device_idx = 0
+
+    if shutil.which("nvidia-smi"):
+        try:
+            proc_apps = subprocess.run(
+                [
+                    "nvidia-smi",
+                    "--query-compute-apps=pid,used_gpu_memory",
+                    "--format=csv,noheader,nounits",
+                ],
+                capture_output=True,
+                text=True,
+                timeout=2,
+                check=False,
+            )
+            if proc_apps.returncode == 0:
+                pid_mb = _parse_nvidia_smi_compute_apps(proc_apps.stdout, target_pid)
+                if pid_mb is not None:
+                    return pid_mb, "pid"
+        except (OSError, subprocess.SubprocessError):
+            pass
+
+        try:
+            proc_gpu = subprocess.run(
+                [
+                    "nvidia-smi",
+                    "--query-gpu=memory.used",
+                    "--format=csv,noheader,nounits",
+                ],
+                capture_output=True,
+                text=True,
+                timeout=2,
+                check=False,
+            )
+            if proc_gpu.returncode == 0:
+                dev_mb = _parse_nvidia_smi_mem_used(proc_gpu.stdout, device_idx=device_idx)
+                if dev_mb is not None:
+                    return dev_mb, "device"
+        except (OSError, subprocess.SubprocessError):
+            pass
+
+    for used_file in sorted(Path("/sys/class/drm").glob("card*/device/mem_info_vram_used")):
+        try:
+            raw_bytes = int(used_file.read_text(encoding="utf-8").strip())
+            return round(raw_bytes / (1024.0 * 1024.0), 3), "amd_sysfs"
+        except (OSError, ValueError):
+            continue
+
+    return 0.0, "none"
+
+
 def _parse_clinfo_mem_mb(text: str) -> Optional[float]:
     """Parse a clinfo 'Global memory size' value into MiB."""
     # Example: "Global memory size                              16106127360 (15GiB)"
@@ -3170,11 +3276,15 @@ def _run_single_benchmark_task(task: Dict[str, Any]) -> Dict[str, Any]:
     b = int(task["b"])
     shots = int(task["shots"])
     is_gpu = task["is_gpu"]
+    use_gpu_eff = (
+        (os.environ.get("AQFT_USE_CPU", "0") != "1") if is_gpu is None else bool(is_gpu)
+    )
     L = math.ceil(n / b)
     n_layers = max(1, 2 * L - 3)
     x_test = ((1 << (n - 1)) | (1 << (n // 2)) | 1) & ((1 << n) - 1)
     period_k = min(3, n - 2)
     rss0 = _get_rss_mb()
+    vram0, vram_scope0 = _get_vram_mb(use_gpu=use_gpu_eff)
 
     if backend == "ace":
         t0 = time.perf_counter()
@@ -3182,12 +3292,20 @@ def _run_single_benchmark_task(task: Dict[str, Any]) -> Dict[str, Any]:
         eng.prepare_basis_state(x_test)
         counts = eng.run_block_aqft(mode=mode)
         wall_ms = (time.perf_counter() - t0) * 1000.0
+        rss_live = _get_rss_mb()
+        vram_live, vram_scope1 = _get_vram_mb(use_gpu=use_gpu_eff)
         ver = eng.analytical_uncompute_and_verify(x_test, shots=shots)
-        rss1 = _get_rss_mb()
+        rss1 = max(rss_live, _get_rss_mb())
+        vram_after_ver, vram_scope2 = _get_vram_mb(use_gpu=use_gpu_eff)
+        vram1 = max(vram_live, vram_after_ver)
         del eng
         eng_p = AQFTAceEngine(n=n, b=b, is_gpu=is_gpu, virtual_pi=bool(task.get("virtual_pi", True)))
         eng_p.prepare_periodic_dyadic(period_k)
         eng_p.run_block_aqft(mode=mode)
+        rss_p = _get_rss_mb()
+        vram_p, vram_scope_p = _get_vram_mb(use_gpu=use_gpu_eff)
+        rss1 = max(rss1, rss_p)
+        vram1 = max(vram1, vram_p)
         per = eng_p.periodic_peak_verify(period_k, shots=shots)
         del eng_p
         widest_tile = int(b)
@@ -3214,8 +3332,12 @@ def _run_single_benchmark_task(task: Dict[str, Any]) -> Dict[str, Any]:
         eng_l.prepare_basis_state(x_test)
         counts = eng_l.run_block_aqft(mode=mode)
         wall_ms = (time.perf_counter() - t0) * 1000.0
+        rss_live = _get_rss_mb()
+        vram_live, vram_scope1 = _get_vram_mb(use_gpu=use_gpu_eff)
         ver = eng_l.analytical_uncompute_and_verify(x_test, shots=shots)
-        rss1 = _get_rss_mb()
+        rss1 = max(rss_live, _get_rss_mb())
+        vram_after_ver, vram_scope2 = _get_vram_mb(use_gpu=use_gpu_eff)
+        vram1 = max(vram_live, vram_after_ver)
         tel = eng_l.ghost_telemetry()
         del eng_l
         eng_lp = AQFTGhostLoomEngine(
@@ -3229,6 +3351,10 @@ def _run_single_benchmark_task(task: Dict[str, Any]) -> Dict[str, Any]:
         )
         eng_lp.prepare_periodic_dyadic(period_k)
         eng_lp.run_block_aqft(mode=mode)
+        rss_p = _get_rss_mb()
+        vram_p, vram_scope_p = _get_vram_mb(use_gpu=use_gpu_eff)
+        rss1 = max(rss1, rss_p)
+        vram1 = max(vram1, vram_p)
         per = eng_lp.periodic_peak_verify(period_k, shots=shots)
         del eng_lp
         widest_tile = int(tel["widest_tile"])
@@ -3251,8 +3377,12 @@ def _run_single_benchmark_task(task: Dict[str, Any]) -> Dict[str, Any]:
         eng_br.prepare_basis_state(x_test)
         counts = eng_br.run_block_aqft(mode=mode)
         wall_ms = (time.perf_counter() - t0) * 1000.0
+        rss_live = _get_rss_mb()
+        vram_live, vram_scope1 = _get_vram_mb(use_gpu=use_gpu_eff)
         ver = eng_br.analytical_uncompute_and_verify(x_test, shots=shots)
-        rss1 = _get_rss_mb()
+        rss1 = max(rss_live, _get_rss_mb())
+        vram_after_ver, vram_scope2 = _get_vram_mb(use_gpu=use_gpu_eff)
+        vram1 = max(vram_live, vram_after_ver)
         tel_br = eng_br.bridge_telemetry()
         del eng_br
         eng_br_p = AQFTBridgeEngine(
@@ -3264,6 +3394,10 @@ def _run_single_benchmark_task(task: Dict[str, Any]) -> Dict[str, Any]:
         )
         eng_br_p.prepare_periodic_dyadic(period_k)
         eng_br_p.run_block_aqft(mode=mode)
+        rss_p = _get_rss_mb()
+        vram_p, vram_scope_p = _get_vram_mb(use_gpu=use_gpu_eff)
+        rss1 = max(rss1, rss_p)
+        vram1 = max(vram1, vram_p)
         per = eng_br_p.periodic_peak_verify(period_k, shots=shots)
         del eng_br_p
         widest_tile = int(tel_br["widest_tile"])
@@ -3275,6 +3409,11 @@ def _run_single_benchmark_task(task: Dict[str, Any]) -> Dict[str, Any]:
         fidelity_estimate = float(tel_br["fidelity_estimate"])
     else:
         raise ValueError(f"Unknown benchmark backend: {backend!r}")
+
+    vram_scope = next(
+        (s for s in (vram_scope1, vram_scope2, vram_scope_p, vram_scope0) if s != "none"),
+        "none",
+    )
 
     if widest_tile >= 18:
         gc.collect()
@@ -3299,6 +3438,11 @@ def _run_single_benchmark_task(task: Dict[str, Any]) -> Dict[str, Any]:
         "rss_before_mb": rss0,
         "rss_after_mb": rss1,
         "rss_delta_mb": round(rss1 - rss0, 3),
+        "vram_before_mb": vram0,
+        "vram_after_mb": vram1,
+        "vram_delta_mb": round(vram1 - vram0, 3),
+        "vram_scope": vram_scope,
+        "est_mem_mb": round(float(task.get("_est_mem_mb", 0.0)), 3),
         "global_p0_shots": float(ver["global_p0_shots"]),
         "mean_p_err": float(ver["mean_p_err"]),
         "max_p_err": float(ver["max_p_err"]),
@@ -3530,6 +3674,11 @@ def run_scaling_benchmark(
         "rss_before_mb",
         "rss_after_mb",
         "rss_delta_mb",
+        "vram_before_mb",
+        "vram_after_mb",
+        "vram_delta_mb",
+        "vram_scope",
+        "est_mem_mb",
         "global_p0_shots",
         "mean_p_err",
         "max_p_err",
@@ -4293,6 +4442,152 @@ def generate_telemetry_plots(
         plt.close(fig4)
         saved.append(str(p4))
 
+    # Figure 5: Resource heatmap per iteration (n, b) and variant (RAM RSS / GPU VRAM)
+    res_rows = comp_rows if comp_rows else scale_rows
+    if res_rows:
+        known_order = ("ace", "ghost_loom", "qrack_bridge", "loom_mean", "loom_cut")
+        present = {str(r.get("backend", "ace")) for r in res_rows}
+        variants = [v for v in known_order if v in present] + sorted(present - set(known_order))
+        ns_grid = sorted({int(r["n"]) for r in res_rows})
+        bs_grid = sorted({int(r["b"]) for r in res_rows})
+        n_idx = {nv: i for i, nv in enumerate(ns_grid)}
+        b_idx = {bv: i for i, bv in enumerate(bs_grid)}
+
+        has_vram = any(float(r.get("vram_after_mb", 0.0)) > 0.0 for r in res_rows)
+        n_vars = len(variants)
+        ram_mats: Dict[str, np.ndarray] = {}
+        bot_mats: Dict[str, np.ndarray] = {}
+        for var in variants:
+            m_ram = np.full((len(bs_grid), len(ns_grid)), np.nan, dtype=np.float64)
+            m_bot = np.full((len(bs_grid), len(ns_grid)), np.nan, dtype=np.float64)
+            for r in res_rows:
+                if str(r.get("backend", "ace")) != var:
+                    continue
+                ri = b_idx[int(r["b"])]
+                ci = n_idx[int(r["n"])]
+                ram_val = float(r.get("rss_after_mb", 0.0))
+                bot_val = (
+                    float(r.get("vram_after_mb", 0.0))
+                    if has_vram
+                    else float(r.get("est_mem_mb", 0.0))
+                )
+                m_ram[ri, ci] = max(ram_val, m_ram[ri, ci]) if not np.isnan(m_ram[ri, ci]) else ram_val
+                m_bot[ri, ci] = max(bot_val, m_bot[ri, ci]) if not np.isnan(m_bot[ri, ci]) else bot_val
+            ram_mats[var] = m_ram
+            bot_mats[var] = m_bot
+
+        def _range_for(mats: Dict[str, np.ndarray]) -> Tuple[float, float]:
+            stacked = np.concatenate([m.ravel() for m in mats.values()])
+            valid = stacked[~np.isnan(stacked)]
+            if valid.size == 0:
+                return 0.0, 1.0
+            vmin = float(np.min(valid))
+            vmax = float(np.max(valid))
+            if vmax <= vmin:
+                vmax = vmin + 1.0
+            return vmin, vmax
+
+        ram_vmin, ram_vmax = _range_for(ram_mats)
+        bot_vmin, bot_vmax = _range_for(bot_mats)
+
+        cmap_ram = plt.get_cmap("viridis").copy()
+        cmap_ram.set_bad("#21262d")
+        cmap_bot = plt.get_cmap("inferno").copy()
+        cmap_bot.set_bad("#21262d")
+
+        fig5, axes = plt.subplots(
+            2,
+            n_vars,
+            figsize=(max(6.2, 4.8 * n_vars), 7.6),
+            dpi=130,
+            squeeze=False,
+        )
+        fig5.suptitle(
+            "Resource Heatmap per Iteration (n, b) and Variant (RAM / VRAM)",
+            fontsize=12,
+            color="#c9d1d9",
+            y=0.97,
+        )
+
+        row_specs = [
+            (0, ram_mats, ram_vmin, ram_vmax, cmap_ram, "RAM RSS (MiB)", "Measured Host RAM RSS (MiB)"),
+            (
+                1,
+                bot_mats,
+                bot_vmin,
+                bot_vmax,
+                cmap_bot,
+                "GPU VRAM (MiB)" if has_vram else "VRAM N/A (CPU) | Est. MiB",
+                "Measured GPU VRAM (MiB)" if has_vram else "Est. Statevector Footprint (MiB)",
+            ),
+        ]
+
+        im_by_row: Dict[int, Any] = {}
+        for row_i, mats, vmin, vmax, cmap, col_suffix, _cbar_lbl in row_specs:
+            denom = max(vmax - vmin, 1e-9)
+            for col_i, var in enumerate(variants):
+                ax = axes[row_i, col_i]
+                mat = mats[var]
+                im = ax.imshow(
+                    mat,
+                    aspect="auto",
+                    cmap=cmap,
+                    vmin=vmin,
+                    vmax=vmax,
+                    interpolation="nearest",
+                    origin="lower",
+                )
+                im_by_row[row_i] = im
+                ax.set_title(f"{var} - {col_suffix}", fontsize=10)
+                ax.set_xticks(range(len(ns_grid)))
+                ax.set_xticklabels([str(nv) for nv in ns_grid], fontsize=8)
+                ax.set_yticks(range(len(bs_grid)))
+                ax.set_yticklabels([str(bv) for bv in bs_grid], fontsize=8)
+                if row_i == 1:
+                    ax.set_xlabel("Register width n (qubits)", fontsize=9)
+                if col_i == 0:
+                    ax.set_ylabel("Block width b", fontsize=9)
+                for ri in range(len(bs_grid)):
+                    for ci in range(len(ns_grid)):
+                        val = mat[ri, ci]
+                        if np.isnan(val):
+                            txt = "skip"
+                            txt_color = "#8b949e"
+                        else:
+                            txt = f"{val:.0f}" if val >= 100.0 else f"{val:.1f}"
+                            norm_val = (val - vmin) / denom
+                            txt_color = "#0d1117" if norm_val > 0.62 else "#f0f6fc"
+                        ax.text(
+                            ci,
+                            ri,
+                            txt,
+                            ha="center",
+                            va="center",
+                            fontsize=7.5 if len(ns_grid) <= 7 else 6.5,
+                            color=txt_color,
+                            fontweight="bold",
+                        )
+
+        right_edge = 0.84 if n_vars == 1 else 0.89
+        fig5.subplots_adjust(
+            left=0.09 if n_vars == 1 else 0.06,
+            right=right_edge,
+            top=0.88,
+            bottom=0.10,
+            wspace=0.22,
+            hspace=0.34,
+        )
+        for row_i, _mats, _vmin, _vmax, _cmap, _col_suffix, cbar_lbl in row_specs:
+            pos_right = axes[row_i, -1].get_position()
+            cax = fig5.add_axes([right_edge + 0.018, pos_right.y0, 0.018, pos_right.height])
+            cbar = fig5.colorbar(im_by_row[row_i], cax=cax)
+            cbar.set_label(cbar_lbl, fontsize=9)
+
+        p5 = out_path / "aqft_resource_heatmap.png"
+        fig5.savefig(p5)
+        plt.close(fig5)
+        saved.append(str(p5))
+
     return saved
 
 
@@ -4360,6 +4655,11 @@ def export_benchmark_artifacts(
             "rss_before_mb",
             "rss_after_mb",
             "rss_delta_mb",
+            "vram_before_mb",
+            "vram_after_mb",
+            "vram_delta_mb",
+            "vram_scope",
+            "est_mem_mb",
             "global_p0_shots",
             "mean_p_err",
             "max_p_err",

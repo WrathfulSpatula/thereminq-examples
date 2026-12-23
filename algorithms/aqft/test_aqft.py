@@ -87,6 +87,29 @@ class TestPreImportEnvAndLauncher(unittest.TestCase):
         res = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True)
         self.assertEqual(res.returncode, 0, f"stderr={res.stderr} stdout={res.stdout}")
 
+    def test_vram_parsers_and_cpu_fallback(self) -> None:
+        apps_out = "\n".join(
+            [
+                "1234, 512",
+                "5678, 128",
+                "1234, 256",
+                "1234, [N/A]",
+                "bad, line",
+            ]
+        )
+        self.assertEqual(aqft_engine._parse_nvidia_smi_compute_apps(apps_out, 1234), 768.0)
+        self.assertEqual(aqft_engine._parse_nvidia_smi_compute_apps(apps_out, 5678), 128.0)
+        self.assertIsNone(aqft_engine._parse_nvidia_smi_compute_apps(apps_out, 9999))
+        self.assertIsNone(aqft_engine._parse_nvidia_smi_compute_apps("1234, [N/A]", 1234))
+
+        gpu_out = "1024\n2048.5\n[N/A]\n"
+        self.assertEqual(aqft_engine._parse_nvidia_smi_mem_used(gpu_out, device_idx=0), 1024.0)
+        self.assertEqual(aqft_engine._parse_nvidia_smi_mem_used(gpu_out, device_idx=1), 2048.5)
+        self.assertEqual(aqft_engine._parse_nvidia_smi_mem_used(gpu_out, device_idx=9), 1024.0)
+        self.assertIsNone(aqft_engine._parse_nvidia_smi_mem_used("[N/A]\n", device_idx=0))
+
+        self.assertEqual(aqft_engine._get_vram_mb(use_gpu=False), (0.0, "none"))
+
     def test_plan_resource_profile_tiers_ram_vram(self) -> None:
         def _hw(ram_mb: float, cpu: int, vram_mb: float = 0.0, gpu_name: str = ""):
             has_gpu = vram_mb > 0.0
@@ -382,7 +405,8 @@ class TestPyQrackIntegration(unittest.TestCase):
                 progress=False,
             )
             plots = aqft_engine.generate_telemetry_plots(val_res, scale_res, td)
-            self.assertEqual(len(plots), 3)
+            self.assertEqual(len(plots), 4)
+            self.assertTrue(any(Path(p).name == "aqft_resource_heatmap.png" for p in plots))
             for p in plots:
                 self.assertTrue(Path(p).exists())
                 self.assertGreater(Path(p).stat().st_size, 1000)
@@ -401,6 +425,8 @@ class TestPyQrackIntegration(unittest.TestCase):
             with open(arts["csv"], "r", encoding="utf-8") as fh:
                 rows = list(csv.DictReader(fh))
             self.assertEqual(len(rows), 2)
+            for col in ("rss_after_mb", "vram_after_mb", "vram_delta_mb", "est_mem_mb"):
+                self.assertIn(col, rows[0])
 
     def test_ghost_loom_guards_and_clone(self) -> None:
         eng = aqft_engine.AQFTGhostLoomEngine(n=12, b=4, ghost_max_width=8, is_gpu=False)
@@ -475,10 +501,31 @@ class TestPyQrackIntegration(unittest.TestCase):
                 comparison_result=comp_res,
                 entangled_result=ent_res,
             )
-            self.assertEqual(len(plots), 4)
+            self.assertEqual(len(plots), 5)
+            self.assertTrue(any(Path(p).name == "aqft_resource_heatmap.png" for p in plots))
             for p in plots:
                 self.assertTrue(Path(p).exists())
                 self.assertGreater(Path(p).stat().st_size, 1000)
+
+            # Verify GPU VRAM heatmap branch renders cleanly when vram_after_mb > 0
+            gpu_comp_res = dict(comp_res)
+            gpu_comp_res["rows"] = [
+                {**r, "vram_after_mb": 256.0 + 16.0 * i, "vram_delta_mb": 64.0, "vram_scope": "pid"}
+                for i, r in enumerate(comp_res["rows"])
+            ]
+            with tempfile.TemporaryDirectory() as td_gpu:
+                gpu_plots = aqft_engine.generate_telemetry_plots(
+                    val_res,
+                    scale_res,
+                    td_gpu,
+                    comparison_result=gpu_comp_res,
+                    entangled_result=ent_res,
+                )
+                self.assertEqual(len(gpu_plots), 5)
+                hm_gpu = Path(td_gpu) / "aqft_resource_heatmap.png"
+                self.assertTrue(hm_gpu.exists())
+                self.assertGreater(hm_gpu.stat().st_size, 1000)
+
             env_audit = aqft_engine.audit_pre_import_env(strict=False)
             bo = aqft_engine.bit_order_self_test(use_pyqrack=False)
             choi = aqft_engine.run_choi_syndrome_prototype(p=5, w=2, use_pyqrack=False)
@@ -502,6 +549,8 @@ class TestPyQrackIntegration(unittest.TestCase):
             with open(arts["comparison_csv"], "r", encoding="utf-8") as fh:
                 comp_rows = list(csv.DictReader(fh))
             self.assertEqual(len(comp_rows), 6)
+            for col in ("vram_after_mb", "vram_delta_mb", "vram_scope", "est_mem_mb"):
+                self.assertIn(col, comp_rows[0])
 
     def test_benchmark_skips_pairs_over_memory_budget(self) -> None:
         res = aqft_engine.run_ace_vs_ghost_loom_benchmark(
