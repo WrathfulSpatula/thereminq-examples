@@ -24,6 +24,7 @@ $$\|U_{n,b} - F_{2^n}\|_{\mathrm{op}} \le 2\pi \max\{L - 2, 0\}\, 2^{-b}.$$
 | :--- | :--- |
 | Block partition $A_1, \dots, A_L$ of width $b$ | `partition_blocks(n, b)` & `AQFTAceEngine` (`is_1d_chain=True`, `is_torus=False`, `long_range_columns=b-1`) |
 | Ghost Loom multi-tile alternative (`ghost` / `mean` / `cut`) | `AQFTGhostLoomEngine` (exact `QrackSimulator` tiles, `is_tensor_network=False`, weight-ranked halo up to `ghost_max_width`, `virtual_pi=True`, `ghost_coverage` & `mean_ghost_drift` telemetry) |
+| `QrackBridge` patch-and-bond alternative (3rd benchmark backend) | `AQFTBridgeEngine` (native `QrackBridge`, `L` patches, `wrap=False`, `is_tensor_network=False`, 1-bond `mcmtrx` controlled-phase, `max_bonds` cap, `peak_bonds`/`truncations`/`fidelity_estimate` telemetry) |
 | Overlapping pairs $W_i \widehat{F}_i^\dagger$ (Eq. B2) & direct couplings (Eq. 7) | `apply_block_aqft(..., mode="overlapping_pairs" \| "direct_couplings")` |
 | Optimal $\{H, T, \mathrm{CNOT}\}$ / Clifford+$R_Z$ decomposition (Theorems I.1 & I.2) | `apply_cp()` + `run_stabilizer_hybrid_export()` (`QStabilizerHybrid`, `QUnit` disabled) |
 | Imperfect Fourier-Choi state $|\tilde{F}_{5,2}\rangle$ & syndrome extraction | `run_choi_syndrome_prototype(p=5, w=2)` (`+R_d` on `R_c`, `-S_c` on `S_d`, `s=(t-r) mod 32`) |
@@ -38,11 +39,11 @@ $$\|U_{n,b} - F_{2^n}\|_{\mathrm{op}} \le 2\pi \max\{L - 2, 0\}\, 2^{-b}.$$
 ### Key PyQrack Guardrails
 
 - **Pre-import env vars**: `launch_aqft_jupyter.sh` exports `QRACK_DEFAULT_DEVICE`, `QRACK_OCL_DEFAULT_DEVICE`, `QRACK_MAX_PAGING_QB`, `QRACK_MAX_CPU_QB`, and `QRACK_MAX_ALLOC_MB` before Python loads `libqrack_pinvoke.so`, writing `aqft_env_audit.json`. `aqft_engine.py` imports `pyqrack` lazily.
-- **v1.x / v2.x signature adapter**: `introspect_pyqrack_api()` inspects `QrackSimulator` and `QrackAceBackend` with `inspect.signature` and transparently maps camelCase (v1.x) and snake_case (v2.33.0+) constructor arguments.
+- **v1.x / v2.x signature adapter**: `introspect_pyqrack_api()` inspects `QrackSimulator`, `QrackAceBackend`, and `QrackBridge` with `inspect.signature` and transparently maps camelCase (v1.x) and snake_case (v2.33.0+) constructor arguments.
 - **`QUnit` disabled on export**: `run_stabilizer_hybrid_export()` uses `is_near_clifford_tableau_writer=True` (v2.33.0+) or disables `isSchmidtDecompose` / `isTensorNetwork` (v1.x) so `out_to_file()` succeeds, and separates timing of unitary build, export, and measurement.
-- **Statevector guard**: `out_ket()` and `in_ket()` are strictly forbidden on `QrackAceBackend`, `AQFTGhostLoomEngine`, and for `n > 18`.
+- **Statevector guard**: `out_ket()` and `in_ket()` are strictly forbidden on `QrackAceBackend`, `AQFTGhostLoomEngine`, `AQFTBridgeEngine`, and for `n > 18`.
 - **Exact dense validation (`QTensorNetwork` off)**: `bit_order_self_test()` and `run_exact_validation_suite()` construct `QrackSimulator` with `is_tensor_network=False` to avoid silent ~`3.3e-4` small-angle pruning by `QTensorNetwork` on 16-qubit QFT blocks (`b >= 8`).
-- **Virtual block reversal $\Pi$ (`virtual_pi=True`)**: Both `AQFTAceEngine` and `AQFTGhostLoomEngine` default to patch-aligned `ace_aligned_blocks(n, b)`, placing MSB-to-LSB blocks directly on contiguous patches `[i*b, min(n, (i+1)*b))` and realizing the final block reversal $\Pi$ purely by classical wire relabeling (`in_phys` / `out_phys`) with zero physical cross-patch SWAPs.
+- **Virtual block reversal $\Pi$ (`virtual_pi=True`)**: `AQFTAceEngine`, `AQFTGhostLoomEngine`, and `AQFTBridgeEngine` all default to patch-aligned `ace_aligned_blocks(n, b)`, placing MSB-to-LSB blocks directly on contiguous patches `[i*b, min(n, (i+1)*b))` and realizing the final block reversal $\Pi$ purely by classical wire relabeling (`in_phys` / `out_phys`) with zero physical cross-patch SWAPs.
 - **ACE defaults**: `is_error_detection=False` (avoids upstream NaN issue past ~4 cycles) and `use_crossbars=False` (preserves $O(L \cdot 2^b)$ memory scaling).
 - **RAM/VRAM auto-scaling (`AUTO_SCALE = True`)**: Before importing `pyqrack` or creating an OpenCL context, `probe_hardware_resources()` reads host RAM (`/proc/meminfo`) and GPU VRAM (`nvidia-smi` → AMD sysfs → `clinfo`), and `plan_resource_profile()` sizes `QRACK_MAX_PAGING_QB`, `QRACK_MAX_CPU_QB`, `QRACK_MAX_ALLOC_MB`, exact-validation widths `val_ns`, scaling sweeps (`scale_ns`, `scale_bs`, `scale_shots`), and per-`(n, b)` memory budgets (`max_mem_mb`):
   - `gpu_ultra_80g` (`>= 60 GB` VRAM, `>= 48 GB` RAM): `val_ns=(8,12,16,18)`, `n=20..192`, `b=4..12`, `shots=4096`
@@ -63,6 +64,10 @@ $$\|U_{n,b} - F_{2^n}\|_{\mathrm{op}} \le 2\pi \max\{L - 2, 0\}\, 2^{-b}.$$
 - **`loom_mode="cut"`:** No ghost qubits (`w = b`); cross-seam two-qubit gates dropped entirely.
 
 It defaults to `mode="direct_couplings"` (Eq. 7, zero cross-tile SWAPs), also supports `mode="overlapping_pairs"` (Eq. B2), enforces the same `QRACK_MAX_PAGING_QB` and `out_ket()`/`in_ket()` guards as `AQFTAceEngine`, and reports `ghost_coverage` and `mean_ghost_drift` telemetry.
+
+### `QrackBridge` Alternative (`AQFTBridgeEngine`)
+
+`AQFTBridgeEngine` wraps PyQrack's native `QrackBridge` as the third benchmarked backend (`qrack_bridge`). It partitions the $n$-qubit register across `L = ceil(n / b)` exact patches (`wrap=False`, `is_tensor_network=False`) joined by teleported bond qubits capped at `max_bonds` (default `4`), applies controlled-phase gates directly via 1-bond `mcmtrx` (defaulting to Eq. (7) `direct_couplings` with `virtual_pi=True`), enforces the same `QRACK_MAX_PAGING_QB` and `out_ket()`/`in_ket()` guards, and reports `peak_bonds`, `truncations`, `widest_tile`, and `fidelity_estimate`.
 
 ---
 
@@ -90,7 +95,7 @@ Executed in [`pyqrack_ace_aqft.ipynb`](./pyqrack_ace_aqft.ipynb) on Google Colab
 | 16 | 8 | 2 | `0.000e+00` | `3.631e-07` | `5.115e-07` | `0.000e+00` | `4.862e-05` | True |
 | 16 | 10 | 2 | `0.000e+00` | `2.835e-07` | `5.725e-07` | `0.000e+00` | `3.129e-02` | True |
 
-> **Note on virtual $\Pi$:** Enabling `virtual_pi=True` removes the single-seam $\pi$-flip observed at $L=2$ in the pre-virtual-$\Pi$ `4ce4008` baseline (for example, `n=16, b=8` drops from `6.257e-02` to `4.862e-05`). Cell 6 exposes `ACE_MODE` (`"overlapping_pairs"` or `"direct_couplings"`) and `GHOST_MAX_MULT` so both pure ACE constructions and Ghost Loom can be compared cleanly.
+> **Note on virtual $\Pi$:** Enabling `virtual_pi=True` removes the single-seam $\pi$-flip observed at $L=2$ in the pre-virtual-$\Pi$ `4ce4008` baseline (for example, `n=16, b=8` drops from `6.257e-02` to `4.862e-05`). Cell 6 exposes `ACE_MODE`, `GHOST_MAX_MULT`, and `BRIDGE_MAX_BONDS` so all three backends can be compared cleanly.
 
 ### Wide-Register Scaling Comparison: `AQFTAceEngine` vs `AQFTGhostLoomEngine` (Cell 6)
 
@@ -139,14 +144,42 @@ Cells 8–9 rendered all 4 dark-mode ASCII-only figures (`aqft_error_vs_b.png`, 
 
 ---
 
+## Verified CPU 3-Way Comparison: ACE vs Ghost Loom vs `QrackBridge`
+
+Measured with `run_ace_vs_ghost_loom_benchmark()` (`b=4`, `shots=256`, `virtual_pi=True`, `ghost_max_width=8`, `bridge_max_bonds=4`) on CPU (`pyqrack-cpu`):
+
+| `n` | `b` | ACE (ms) | Ghost Loom (ms) | `QrackBridge` (ms) | Bridge vs ACE / Ghost | `mean_p_err` (ACE / Ghost / Bridge) | Peak Ov (ACE / Ghost / Bridge) | Bridge `pk_b` / `tr` / `fid` |
+| ---: | ---: | ---: | ---: | ---: | :---: | :---: | :---: | :---: |
+| 12 | 4 | 26.43 | 9.80 | 4.45 | `5.94x` / `2.20x` | `1.13e-01` / `4.17e-06` / `4.17e-06` | `0.00` / `1.00` / `1.00` | `0` / `0` / `1.0000` |
+| 16 | 4 | 40.89 | 13.08 | 6.26 | `6.54x` / `2.09x` | `2.05e-02` / `3.14e-06` / `3.14e-06` | `0.00` / `1.00` / `1.00` | `0` / `0` / `1.0000` |
+| 20 | 4 | 60.53 | 16.37 | 8.02 | `7.55x` / `2.04x` | `6.97e-02` / `4.26e-05` / `4.26e-05` | `0.00` / `1.00` / `1.00` | `0` / `0` / `1.0000` |
+| 32 | 4 | 118.11 | 27.38 | 13.35 | `8.85x` / `2.05x` | `1.13e-01` / `3.14e-06` / `3.14e-06` | `0.00` / `1.00` / `1.00` | `0` / `0` / `1.0000` |
+| 64 | 4 | 307.43 | 52.88 | 28.02 | `10.97x` / `1.89x` | `7.46e-02` / `1.57e-06` / `1.57e-06` | `0.00` / `1.00` / `1.00` | `0` / `0` / `1.0000` |
+
+Log-log scaling slopes vs $O(n)$: `ace_b=4: 1.464`, `ghost_loom_b=4: 1.014`, `qrack_bridge_b=4: 1.094`.
+
+### Cross-Seam Entangled Bell-Pair Audit (`n=12, b=4`, CPU, `hierarchy_passed=True`)
+
+| Engine | Widest Tile `w` | Cov | `pk_b` | `trunc` | `fid_est` | `MAE(pZ)` | `MAE(pX)` | Wall (ms) |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `ace` | 4 | `0.00` | 0 | 0 | `1.0000` | `7.661e-02` | `1.633e-01` | 25.67 |
+| `loom_cut` | 4 | `0.00` | 0 | 0 | `1.0000` | `7.958e-02` | `1.440e-01` | 1.72 |
+| `loom_mean` | 4 | `0.00` | 0 | 0 | `1.0000` | `9.732e-02` | `7.551e-02` | 3.19 |
+| `loom_ghost_2b` | 8 | `0.47` | 0 | 0 | `1.0000` | `3.291e-03` | `2.915e-03` | 11.26 |
+| `loom_ghost_3b` | 12 | `0.67` | 0 | 0 | `1.0000` | `1.080e-04` | `1.382e-07` | 19.12 |
+| `bridge_b1` | 6 | `0.00` | 2 | 5 | `0.9969` | `3.013e-05` | `1.547e-04` | 5.99 |
+| `bridge_b4` | 7 | `0.00` | 2 | 0 | `1.0000` | `3.594e-06` | `3.503e-06` | 6.67 |
+
+---
+
 ## Files
 
 | File | Description |
 | :--- | :--- |
 | [`launch_aqft_jupyter.sh`](./launch_aqft_jupyter.sh) | Pre-launch Bash wrapper that auto-sizes `QRACK_*` env vars from RAM/VRAM (or honors explicit overrides), writes `aqft_env_audit.json`, and launches Jupyter Lab |
-| [`aqft_engine.py`](./aqft_engine.py) | Core engine, RAM/VRAM resource probe & planner, exact `StatevectorRef`, `AQFTAceEngine`, `AQFTGhostLoomEngine`, Choi-state prototype, validation/scaling/comparison suites, `QStabilizerHybrid` export, 4 dark-mode ASCII plots, JSON/CSV artifact export, and CLI |
-| [`pyqrack_ace_aqft.ipynb`](./pyqrack_ace_aqft.ipynb) | 10-cell (Cells 0–9) reproducible Jupyter/Colab notebook with `AUTO_SCALE` and ACE vs Ghost Loom comparison |
-| [`test_aqft.py`](./test_aqft.py) | Lightweight CPU `unittest` suite (26 tests) validating math, auto-scaling planner & memory guards, PyQrack ACE, Ghost Loom, stabilizer integration, plotting, artifacts, and notebook syntax |
+| [`aqft_engine.py`](./aqft_engine.py) | Core engine, RAM/VRAM resource probe & planner, exact `StatevectorRef`, `AQFTAceEngine`, `AQFTGhostLoomEngine`, `AQFTBridgeEngine`, Choi-state prototype, validation/scaling/3-way comparison suites, `QStabilizerHybrid` export, 4 dark-mode ASCII plots, JSON/CSV artifact export, and CLI |
+| [`pyqrack_ace_aqft.ipynb`](./pyqrack_ace_aqft.ipynb) | 10-cell (Cells 0–9) reproducible Jupyter/Colab notebook with `AUTO_SCALE` and 3-way ACE vs Ghost Loom vs `QrackBridge` comparison |
+| [`test_aqft.py`](./test_aqft.py) | Lightweight CPU `unittest` suite (28 tests) validating math, auto-scaling planner & memory guards, PyQrack ACE, Ghost Loom, `QrackBridge`, stabilizer integration, plotting, artifacts, and notebook syntax |
 | [`Docs/`](./Docs/) | Attached specification PDFs (`2612.05861v1.pdf` and `PyQrack_ACE_Implementatieplan_AQFT.pdf`) |
 
 ---
@@ -166,16 +199,16 @@ Click **Open in Colab** at the top of this README. Cell 0 handles repository che
 
 ### 3. CLI & Tests
 ```bash
-# Quick smoke test (auto-sized from available RAM/VRAM)
+# Quick smoke test (ACE + Ghost Loom + QrackBridge, auto-sized from RAM/VRAM)
 python3 aqft_engine.py --mode smoke --cpu --bootstrap-env --auto-scale
 
-# Head-to-head ACE vs Ghost Loom scaling & entangled Bell-pair audit
-python3 aqft_engine.py --mode compare --cpu --bootstrap-env --n-list 12,16,20,32 --b-list 4 --shots 256 --ghost-max-mult 2
+# 3-way ACE vs Ghost Loom vs QrackBridge scaling & entangled Bell-pair audit
+python3 aqft_engine.py --mode compare --cpu --bootstrap-env --n-list 12,16,20,32 --b-list 4 --shots 256 --ghost-max-mult 2 --bridge-max-bonds 4
 
-# Exact validation + ACE vs Ghost Loom + stabilizer export + 4 plots + JSON/CSV artifacts (auto-scaled)
+# Exact validation + 3-way comparison + stabilizer export + 4 plots + JSON/CSV artifacts (auto-scaled)
 python3 aqft_engine.py --mode all --auto-scale --out-dir ./aqft_outputs
 
-# Run unit tests (26 tests)
+# Run unit tests (28 tests)
 python3 -m unittest -v test_aqft.py
 ```
 

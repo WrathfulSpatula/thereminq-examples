@@ -23,6 +23,7 @@ Key architectural rules enforced here:
 from __future__ import annotations
 
 import argparse
+import cmath
 import csv
 import datetime
 import gc
@@ -258,24 +259,37 @@ def estimate_aqft_pair_memory_mb(
     ghost_max_mult: int = 2,
     max_paging_qb: int = 24,
     amp_bytes: int = 8,
+    bridge_max_bonds: int = 4,
 ) -> Dict[str, Any]:
-    """Estimate peak working memory (MiB) for an ``(n, b)`` ACE + Ghost Loom benchmark pair."""
+    """Estimate peak working memory (MiB) for an ``(n, b)`` ACE + Ghost Loom + QrackBridge tuple."""
     n_i = int(n)
     b_i = int(b)
     L = math.ceil(n_i / max(1, b_i))
     w_ghost = min(int(ghost_max_mult) * b_i, n_i, int(max_paging_qb))
+    w_bridge = (
+        n_i
+        if L == 1
+        else min(
+            math.ceil(n_i / L) + (int(bridge_max_bonds) if L == 2 else 2 * int(bridge_max_bonds)),
+            n_i,
+            int(max_paging_qb),
+        )
+    )
     mib = float(1024 * 1024)
     # 2.5x safety factor covers clone / scratch / OpenCL transfer buffers
     ghost_mb = 2.5 * L * (1 << w_ghost) * int(amp_bytes) / mib
     ace_mb = 2.5 * (L * (1 << b_i) + (1 << min(2 * b_i, n_i))) * int(amp_bytes) / mib
-    peak_mb = max(ghost_mb, ace_mb)
+    bridge_mb = 2.5 * L * (1 << w_bridge) * int(amp_bytes) / mib
+    peak_mb = max(ghost_mb, ace_mb, bridge_mb)
     return {
         "n": n_i,
         "b": b_i,
         "L": int(L),
         "w_ghost": int(w_ghost),
+        "w_bridge": int(w_bridge),
         "ghost_mb": round(float(ghost_mb), 4),
         "ace_mb": round(float(ace_mb), 4),
+        "bridge_mb": round(float(bridge_mb), 4),
         "peak_mb": round(float(peak_mb), 4),
     }
 
@@ -584,6 +598,7 @@ def introspect_pyqrack_api() -> Dict[str, Any]:
     pq = import_pyqrack()
     sim_cls = getattr(pq, "QrackSimulator")
     ace_cls = getattr(pq, "QrackAceBackend", None)
+    bridge_cls = getattr(pq, "QrackBridge", None)
     pauli_cls = getattr(pq, "Pauli", None)
 
     def _sig(obj: Any) -> Optional[str]:
@@ -648,6 +663,35 @@ def introspect_pyqrack_api() -> Dict[str, Any]:
         ):
             ace_methods[name] = _sig(getattr(ace_cls, name, None))
 
+    bridge_methods = {}
+    if bridge_cls is not None:
+        for name in (
+            "__init__",
+            "clone",
+            "h",
+            "x",
+            "z",
+            "s",
+            "adjs",
+            "t",
+            "adjt",
+            "u",
+            "mtrx",
+            "mcmtrx",
+            "mcx",
+            "cx",
+            "cz",
+            "swap",
+            "prob",
+            "m",
+            "measure_shots",
+            "num_qubits",
+            "patch_of",
+            "deferred",
+            "flush",
+        ):
+            bridge_methods[name] = _sig(getattr(bridge_cls, name, None))
+
     sim_init_params = list(inspect.signature(sim_cls.__init__).parameters.keys())
     convention = "camelCase" if "qubitCount" in sim_init_params else "snake_case"
 
@@ -670,9 +714,11 @@ def introspect_pyqrack_api() -> Dict[str, Any]:
         "pyqrack_file": getattr(pq, "__file__", None),
         "param_convention": convention,
         "has_QrackAceBackend": ace_cls is not None,
+        "has_QrackBridge": bridge_cls is not None,
         "has_Pauli": pauli_cls is not None,
         "QrackSimulator_methods": sim_methods,
         "QrackAceBackend_methods": ace_methods,
+        "QrackBridge_methods": bridge_methods,
     }
 
 
@@ -2383,6 +2429,330 @@ class AQFTGhostLoomEngine:
 
 
 # ---------------------------------------------------------------------------
+# QrackBridge Patch-and-Bond Engine (3rd benchmark backend)
+# ---------------------------------------------------------------------------
+
+
+@dataclass
+class AQFTBridgeEngine:
+    """Wrapper around PyQrack's native ``QrackBridge`` for block-wise AQFT.
+
+    Partitions the ``n``-qubit register across ``L = ceil(n / b)`` exact
+    ``QrackBridge`` patches (``is_tensor_network=False``, ``wrap=False``) linked
+    by teleported bond qubits capped at ``max_bonds``, applying controlled-phase
+    gates via native 1-bond ``mcmtrx``.
+    """
+
+    n: int
+    b: int
+    max_bonds: int = 4
+    truncation: str = "greedy"
+    is_gpu: Optional[bool] = None
+    enforce_paging_guard: bool = True
+    virtual_pi: bool = True
+    seed: Optional[int] = None
+    blocks: List[List[int]] = field(init=False)
+    in_phys: List[int] = field(init=False)
+    out_phys: List[int] = field(init=False)
+    L: int = field(init=False)
+    patch_widths: List[int] = field(init=False)
+    seam_qubits: List[int] = field(init=False)
+    backend: Any = field(init=False)
+    rss_before_mb: float = field(init=False)
+    rss_after_init_mb: float = field(init=False)
+    gate_counts: Dict[str, int] = field(default_factory=dict, init=False)
+
+    def __post_init__(self) -> None:
+        self.rss_before_mb = _get_rss_mb()
+        if self.virtual_pi:
+            self.blocks, self.in_phys, self.out_phys = ace_aligned_blocks(self.n, self.b)
+        else:
+            self.blocks = partition_blocks(self.n, self.b)
+            self.in_phys = list(range(self.n))
+            self.out_phys = list(range(self.n))
+        self.L = len(self.blocks)
+
+        max_paging_qb = int(os.environ.get("QRACK_MAX_PAGING_QB", "24"))
+        worst_patch_qb = (
+            self.n
+            if self.L == 1
+            else math.ceil(self.n / self.L) + (int(self.max_bonds) if self.L == 2 else 2 * int(self.max_bonds))
+        )
+        if self.enforce_paging_guard and worst_patch_qb > max_paging_qb:
+            raise ValueError(
+                f"QrackBridge worst_patch_qb={worst_patch_qb} exceeds "
+                f"QRACK_MAX_PAGING_QB={max_paging_qb}."
+            )
+
+        pq = import_pyqrack()
+        bridge_cls = getattr(pq, "QrackBridge", None)
+        if bridge_cls is None:
+            raise RuntimeError("Installed pyqrack does not expose QrackBridge.")
+        use_gpu = (
+            (os.environ.get("AQFT_USE_CPU", "0") != "1")
+            if self.is_gpu is None
+            else bool(self.is_gpu)
+        )
+        kw = {
+            "qubit_count": int(self.n),
+            "max_bonds": int(self.max_bonds),
+            "truncation": self.truncation,
+            "patches": int(self.L),
+            "wrap": False,
+            "seed": self.seed,
+            "is_tensor_network": False,
+            "is_gpu": use_gpu,
+        }
+        filtered = {
+            k: v
+            for k, v in _filter_kwargs_for_callable(bridge_cls.__init__, kw).items()
+            if k != "qubit_count"
+        }
+        self.backend = bridge_cls(int(self.n), **filtered)
+
+        part = getattr(self.backend, "part", None)
+        if part is not None:
+            self.patch_widths = [len(p) for p in part]
+        else:
+            self.patch_widths = [math.ceil(self.n / self.L)] * self.L
+
+        patch_of = getattr(self.backend, "patch_of", None)
+        if callable(patch_of):
+            p_ids = [int(patch_of(q)) for q in range(self.n)]
+            seams: List[int] = []
+            for q in range(self.n):
+                if (q > 0 and p_ids[q] != p_ids[q - 1]) or (q + 1 < self.n and p_ids[q] != p_ids[q + 1]):
+                    seams.append(q)
+            self.seam_qubits = seams
+        else:
+            self.seam_qubits = []
+        self.rss_after_init_mb = _get_rss_mb()
+
+    def clone(self) -> "AQFTBridgeEngine":
+        obj = AQFTBridgeEngine.__new__(AQFTBridgeEngine)
+        obj.n = self.n
+        obj.b = self.b
+        obj.max_bonds = self.max_bonds
+        obj.truncation = self.truncation
+        obj.is_gpu = self.is_gpu
+        obj.enforce_paging_guard = self.enforce_paging_guard
+        obj.virtual_pi = self.virtual_pi
+        obj.seed = self.seed
+        obj.blocks = [list(blk) for blk in self.blocks]
+        obj.in_phys = list(self.in_phys)
+        obj.out_phys = list(self.out_phys)
+        obj.L = self.L
+        obj.patch_widths = list(self.patch_widths)
+        obj.seam_qubits = list(self.seam_qubits)
+        obj.rss_before_mb = _get_rss_mb()
+        obj.backend = self.backend.clone()
+        obj.rss_after_init_mb = _get_rss_mb()
+        obj.gate_counts = dict(self.gate_counts)
+        return obj
+
+    def out_ket(self) -> Any:
+        raise ValueError(
+            "out_ket() is forbidden on AQFTBridgeEngine / wide registers. "
+            "Use measure_shots(), prob(), or QrackSimulator with n <= 18."
+        )
+
+    def in_ket(self, _ket: Any) -> Any:
+        raise ValueError("in_ket() is forbidden on AQFTBridgeEngine registers.")
+
+    def _bump(self, key: str, inc: int = 1) -> None:
+        self.gate_counts[key] = self.gate_counts.get(key, 0) + inc
+
+    def _apply_rz(self, q: int, theta: float) -> None:
+        qi = int(q)
+        th = float(theta)
+        if abs(th) < 1e-12:
+            return
+        if hasattr(self.backend, "mtrx"):
+            self.backend.mtrx([cmath.exp(-0.5j * th), 0.0, 0.0, cmath.exp(0.5j * th)], qi)
+        else:
+            self.backend.u(qi, 0.0, 0.0, th)
+
+    def _apply_cp(self, ctrl: int, tgt: int, phi: float) -> None:
+        ph = float(phi)
+        if abs(ph) < 1e-12:
+            return
+        self.backend.mcmtrx([int(ctrl)], [1.0, 0.0, 0.0, cmath.exp(1j * ph)], int(tgt))
+        self._bump("cp")
+
+    def _apply_qft_block(self, qs: Sequence[int], inverse: bool = False) -> None:
+        m = len(qs)
+        if not inverse:
+            for k in range(m - 1, -1, -1):
+                self.backend.h(int(qs[k]))
+                self._bump("h")
+                for j in range(k - 1, -1, -1):
+                    self._apply_cp(qs[j], qs[k], 2.0 * math.pi / float(1 << (k - j + 1)))
+            for i in range(m // 2):
+                self.backend.swap(int(qs[i]), int(qs[m - 1 - i]))
+                self._bump("swap")
+        else:
+            for i in range(m // 2):
+                self.backend.swap(int(qs[i]), int(qs[m - 1 - i]))
+                self._bump("swap")
+            for k in range(m):
+                for j in range(k):
+                    self._apply_cp(qs[j], qs[k], -2.0 * math.pi / float(1 << (k - j + 1)))
+                self.backend.h(int(qs[k]))
+                self._bump("h")
+
+    def _apply_permutation(self, src: Sequence[int], dst: Sequence[int]) -> None:
+        cur = [int(q) for q in src]
+        target = [int(q) for q in dst]
+        pos = {q: i for i, q in enumerate(cur)}
+        for i in range(len(target)):
+            want = target[i]
+            j = pos[want]
+            if i != j:
+                qi, qj = cur[i], cur[j]
+                self.backend.swap(qi, qj)
+                self._bump("swap")
+                cur[i], cur[j] = qj, qi
+                pos[qj] = i
+                pos[qi] = j
+
+    def prepare_basis_state(self, x: int) -> None:
+        for k in range(self.n):
+            if (int(x) >> k) & 1:
+                self.backend.x(int(self.in_phys[k]))
+
+    def prepare_periodic_dyadic(self, period_power: int) -> None:
+        if period_power < 0 or period_power >= self.n:
+            raise ValueError(f"period_power must be in [0, {self.n - 1}].")
+        for k in range(period_power, self.n):
+            self.backend.h(int(self.in_phys[k]))
+
+    def prepare_seam_bell_pairs(self, seam_pairs: Sequence[Tuple[int, int]]) -> None:
+        for a, c in seam_pairs:
+            qa, qc = int(self.in_phys[a]), int(self.in_phys[c])
+            self.backend.h(qa)
+            self.backend.mcx([qa], qc)
+
+    def run_block_aqft(
+        self,
+        mode: str = "direct_couplings",
+        with_block_reversal: Optional[bool] = None,
+    ) -> Dict[str, int]:
+        if with_block_reversal is None:
+            with_block_reversal = not self.virtual_pi
+        self.gate_counts = {}
+
+        if self.L == 1:
+            self._apply_qft_block(self.blocks[0], inverse=False)
+            return dict(self.gate_counts)
+
+        if mode == "direct_couplings":
+            for i in range(self.L):
+                self._apply_qft_block(self.blocks[i], inverse=False)
+                if i < self.L - 1:
+                    bi, bn = self.blocks[i], self.blocks[i + 1]
+                    tot = len(bi) + len(bn)
+                    for p, qp in enumerate(bi):
+                        for r, qr in enumerate(bn):
+                            ep = tot - (p + r)
+                            if ep > 0:
+                                self._apply_cp(qp, qr, 2.0 * math.pi / float(1 << ep))
+        elif mode == "overlapping_pairs":
+            for i in range(self.L - 1):
+                if i > 0:
+                    self._apply_qft_block(self.blocks[i], inverse=True)
+                pair_qubits = self.blocks[i + 1] + self.blocks[i]
+                self._apply_qft_block(pair_qubits, inverse=False)
+                self._apply_permutation(pair_qubits, self.blocks[i] + self.blocks[i + 1])
+        else:
+            raise ValueError(f"Unknown mode: {mode!r}")
+
+        if with_block_reversal:
+            src_order = [q for blk in self.blocks for q in blk]
+            self._apply_permutation(src_order, sorted(src_order))
+        return dict(self.gate_counts)
+
+    def prob(self, q: int) -> float:
+        return float(self.backend.prob(int(q)))
+
+    def bridge_telemetry(self) -> Dict[str, Any]:
+        return {
+            "max_bonds": int(self.max_bonds),
+            "widest_tile": int(getattr(self.backend, "peak_patch_qubits", max(self.patch_widths))),
+            "peak_bonds": int(getattr(self.backend, "peak_bonds", 0)),
+            "truncations": int(getattr(self.backend, "truncations", 0)),
+            "fidelity_estimate": float(getattr(self.backend, "fidelity_estimate", 1.0)),
+            "patch_widths": [int(w) for w in self.patch_widths],
+        }
+
+    def measure_per_qubit_phase_errors(self, x: int) -> Dict[str, Any]:
+        ideal_phases = exact_qft_basis_phases(self.n, x)
+        cl = self.clone()
+        for k in range(self.n):
+            phys = cl.out_phys[k]
+            if abs(ideal_phases[k]) > 1e-12:
+                cl._apply_rz(phys, -ideal_phases[k])
+            cl.backend.h(int(phys))
+        errors = [cl.prob(cl.out_phys[k]) for k in range(self.n)]
+        return {
+            "per_qubit_p_err": errors,
+            "mean_p_err": float(np.mean(errors)),
+            "max_p_err": float(np.max(errors)),
+            "seam_qubits": self.seam_qubits,
+            **self.bridge_telemetry(),
+        }
+
+    def analytical_uncompute_and_verify(
+        self,
+        x: int,
+        shots: int = 4096,
+    ) -> Dict[str, Any]:
+        ideal_phases = exact_qft_basis_phases(self.n, x)
+        for k in range(self.n):
+            phys = self.out_phys[k]
+            if abs(ideal_phases[k]) > 1e-12:
+                self._apply_rz(phys, -ideal_phases[k])
+            self.backend.h(int(phys))
+        per_qubit_err = [self.prob(self.out_phys[k]) for k in range(self.n)]
+        samples = self.backend.measure_shots(self.out_phys, int(shots))
+        p0_shots = sum(1 for s in samples if s == 0) / float(len(samples))
+        seam_set = set(self.seam_qubits)
+        seam_errs = [per_qubit_err[k] for k in range(self.n) if self.out_phys[k] in seam_set]
+        bulk_errs = [per_qubit_err[k] for k in range(self.n) if self.out_phys[k] not in seam_set]
+        return {
+            "x": int(x),
+            "shots": int(shots),
+            "global_p0_shots": p0_shots,
+            "per_qubit_p_err": per_qubit_err,
+            "mean_p_err": float(np.mean(per_qubit_err)),
+            "max_p_err": float(np.max(per_qubit_err)),
+            "mean_seam_err": float(np.mean(seam_errs)) if seam_errs else 0.0,
+            "mean_bulk_err": float(np.mean(bulk_errs)) if bulk_errs else 0.0,
+            **self.bridge_telemetry(),
+        }
+
+    def periodic_peak_verify(
+        self,
+        period_power: int,
+        shots: int = 2048,
+    ) -> Dict[str, Any]:
+        r = 1 << period_power
+        step = 1 << (self.n - period_power)
+        samples = self.backend.measure_shots(self.out_phys, int(shots))
+        hits = sum(1 for s in samples if (s % step) == 0)
+        peak_overlap = hits / float(len(samples))
+        ratio = float(1 << (self.n - period_power))
+        xeb_norm = (ratio * peak_overlap - 1.0) / max(ratio - 1.0, 1.0)
+        return {
+            "period_r": r,
+            "peak_step": step,
+            "shots": int(shots),
+            "peak_overlap": peak_overlap,
+            "xeb_normalized": float(xeb_norm),
+            **self.bridge_telemetry(),
+        }
+
+
+# ---------------------------------------------------------------------------
 # Adaptive Fourier-Choi State & Syndrome Extraction Prototype (Cell 4)
 # ---------------------------------------------------------------------------
 
@@ -2852,8 +3222,10 @@ def run_ace_vs_ghost_loom_entangled_audit(
     n: int = 12,
     b: int = 4,
     is_gpu: bool = False,
+    include_bridge: bool = True,
+    bridge_bonds: Sequence[int] = (1, 4),
 ) -> Dict[str, Any]:
-    """Compare ACE vs Ghost Loom (cut / mean / ghost 2b / ghost 3b) on cross-seam Bell pairs.
+    """Compare ACE vs Ghost Loom (cut/mean/ghost 2b/3b) vs QrackBridge on cross-seam Bell pairs.
 
     Prepares Bell pairs straddling every block seam ``(k*b - 1, k*b)``, runs
     pure Eq. (7) ``direct_couplings`` with virtual block reversal ``Pi``, and
@@ -2898,6 +3270,9 @@ def run_ace_vs_ghost_loom_entangled_audit(
             "total_ghosts": 0,
             "ghost_coverage": 0.0,
             "mean_ghost_drift": 0.0,
+            "peak_bonds": 0,
+            "truncations": 0,
+            "fidelity_estimate": 1.0,
             "mae_pz": float(np.mean(np.abs(ace_pz - ref_pz))),
             "mae_px": float(np.mean(np.abs(ace_px - ref_px))),
             "wall_ms": round(ace_wall_ms, 3),
@@ -2940,11 +3315,51 @@ def run_ace_vs_ghost_loom_entangled_audit(
                 "total_ghosts": tel["total_ghosts"],
                 "ghost_coverage": tel["ghost_coverage"],
                 "mean_ghost_drift": tel["mean_ghost_drift"],
+                "peak_bonds": 0,
+                "truncations": 0,
+                "fidelity_estimate": 1.0,
                 "mae_pz": float(np.mean(np.abs(pz - ref_pz))),
                 "mae_px": float(np.mean(np.abs(px - ref_px))),
                 "wall_ms": round(wall_ms, 3),
             }
         )
+
+    # 3. QrackBridge variants (e.g., max_bonds=1, 4)
+    if include_bridge and hasattr(import_pyqrack(), "QrackBridge"):
+        for mb in bridge_bonds:
+            t0 = time.perf_counter()
+            eng_br = AQFTBridgeEngine(
+                n=n,
+                b=b,
+                max_bonds=int(mb),
+                is_gpu=is_gpu,
+                virtual_pi=True,
+            )
+            eng_br.prepare_seam_bell_pairs(seam_pairs)
+            eng_br.run_block_aqft(mode="direct_couplings")
+            wall_ms = (time.perf_counter() - t0) * 1000.0
+            pz = np.array([eng_br.prob(q) for q in eng_br.out_phys], dtype=np.float64)
+            eng_brx = eng_br.clone()
+            for q in eng_brx.out_phys:
+                eng_brx.backend.h(int(q))
+            px = np.array([eng_brx.prob(q) for q in eng_brx.out_phys], dtype=np.float64)
+            tel_br = eng_br.bridge_telemetry()
+            rows.append(
+                {
+                    "engine": f"bridge_b{int(mb)}",
+                    "widest_tile": tel_br["widest_tile"],
+                    "total_ghosts": 0,
+                    "ghost_coverage": 0.0,
+                    "mean_ghost_drift": 0.0,
+                    "peak_bonds": tel_br["peak_bonds"],
+                    "truncations": tel_br["truncations"],
+                    "fidelity_estimate": tel_br["fidelity_estimate"],
+                    "mae_pz": float(np.mean(np.abs(pz - ref_pz))),
+                    "mae_px": float(np.mean(np.abs(px - ref_px))),
+                    "wall_ms": round(wall_ms, 3),
+                }
+            )
+            del eng_br, eng_brx
 
     by_name = {r["engine"]: r for r in rows}
     hierarchy_ok = bool(
@@ -2952,6 +3367,10 @@ def run_ace_vs_ghost_loom_entangled_audit(
         and by_name["loom_ghost_2b"]["mae_px"] < by_name["loom_mean"]["mae_px"]
         and by_name["loom_ghost_2b"]["mae_px"] < by_name["ace"]["mae_px"]
     )
+    if bridge_bonds:
+        top_key = f"bridge_b{int(max(bridge_bonds))}"
+        if top_key in by_name:
+            hierarchy_ok = hierarchy_ok and bool(by_name[top_key]["mae_px"] < by_name["ace"]["mae_px"])
     return {
         "n": int(n),
         "b": int(b),
@@ -2971,11 +3390,15 @@ def run_ace_vs_ghost_loom_benchmark(
     ghost_max_mult: int = 2,
     include_mean_cut: bool = False,
     max_mem_mb: Optional[float] = None,
+    include_bridge: bool = True,
+    bridge_mode: str = "direct_couplings",
+    bridge_max_bonds: int = 4,
 ) -> Dict[str, Any]:
-    """Head-to-head scaling benchmark comparing ``AQFTAceEngine`` vs ``AQFTGhostLoomEngine``."""
+    """Head-to-head scaling benchmark comparing ACE, Ghost Loom, and QrackBridge."""
     rows: List[Dict[str, Any]] = []
     skipped_pairs: List[Dict[str, Any]] = []
     max_paging_qb = int(os.environ.get("QRACK_MAX_PAGING_QB", "24"))
+    has_bridge = bool(include_bridge and hasattr(import_pyqrack(), "QrackBridge"))
 
     for b in b_list:
         if 2 * b > max_paging_qb:
@@ -2984,7 +3407,11 @@ def run_ace_vs_ghost_loom_benchmark(
         for n in n_list:
             if max_mem_mb is not None:
                 est = estimate_aqft_pair_memory_mb(
-                    n, b, ghost_max_mult=ghost_max_mult, max_paging_qb=max_paging_qb
+                    n,
+                    b,
+                    ghost_max_mult=ghost_max_mult,
+                    max_paging_qb=max_paging_qb,
+                    bridge_max_bonds=bridge_max_bonds,
                 )
                 if est["peak_mb"] > max_mem_mb:
                     skipped_pairs.append(
@@ -3030,6 +3457,9 @@ def run_ace_vs_ghost_loom_benchmark(
                     "total_ghosts": 0,
                     "ghost_coverage": 0.0,
                     "mean_ghost_drift": 0.0,
+                    "peak_bonds": 0,
+                    "truncations": 0,
+                    "fidelity_estimate": 1.0,
                     "wall_ms": round(wall_ace, 3),
                     "ms_per_layer": round(wall_ace / float(n_layers), 3),
                     "rss_before_mb": rss0,
@@ -3101,6 +3531,9 @@ def run_ace_vs_ghost_loom_benchmark(
                         "total_ghosts": tel["total_ghosts"],
                         "ghost_coverage": tel["ghost_coverage"],
                         "mean_ghost_drift": tel["mean_ghost_drift"],
+                        "peak_bonds": 0,
+                        "truncations": 0,
+                        "fidelity_estimate": 1.0,
                         "wall_ms": round(wall_l, 3),
                         "ms_per_layer": round(wall_l / float(n_layers), 3),
                         "rss_before_mb": rss0,
@@ -3115,6 +3548,73 @@ def run_ace_vs_ghost_loom_benchmark(
                         "periodic_xeb_norm": float(per_l["xeb_normalized"]),
                     }
                 )
+
+            # 3. QrackBridge (patch-and-bond teleportation)
+            if has_bridge:
+                worst_patch_qb = (
+                    n
+                    if L == 1
+                    else math.ceil(n / L) + (int(bridge_max_bonds) if L == 2 else 2 * int(bridge_max_bonds))
+                )
+                if worst_patch_qb <= max_paging_qb:
+                    rss0 = _get_rss_mb()
+                    t0 = time.perf_counter()
+                    eng_br = AQFTBridgeEngine(
+                        n=n,
+                        b=b,
+                        max_bonds=int(bridge_max_bonds),
+                        is_gpu=is_gpu,
+                        virtual_pi=True,
+                    )
+                    eng_br.prepare_basis_state(x_test)
+                    counts_br = eng_br.run_block_aqft(mode=bridge_mode)
+                    wall_br = (time.perf_counter() - t0) * 1000.0
+                    ver_br = eng_br.analytical_uncompute_and_verify(x_test, shots=shots)
+                    rss1 = _get_rss_mb()
+                    tel_br = eng_br.bridge_telemetry()
+                    del eng_br
+                    eng_br_p = AQFTBridgeEngine(
+                        n=n,
+                        b=b,
+                        max_bonds=int(bridge_max_bonds),
+                        is_gpu=is_gpu,
+                        virtual_pi=True,
+                    )
+                    eng_br_p.prepare_periodic_dyadic(period_k)
+                    eng_br_p.run_block_aqft(mode=bridge_mode)
+                    per_br = eng_br_p.periodic_peak_verify(period_k, shots=shots)
+                    del eng_br_p
+                    rows.append(
+                        {
+                            "backend": "qrack_bridge",
+                            "mode": bridge_mode,
+                            "n": int(n),
+                            "b": int(b),
+                            "L": int(L),
+                            "n_layers": int(n_layers),
+                            "total_gates": int(sum(counts_br.values())),
+                            "widest_tile": tel_br["widest_tile"],
+                            "total_ghosts": 0,
+                            "ghost_coverage": 0.0,
+                            "mean_ghost_drift": 0.0,
+                            "peak_bonds": tel_br["peak_bonds"],
+                            "truncations": tel_br["truncations"],
+                            "fidelity_estimate": tel_br["fidelity_estimate"],
+                            "wall_ms": round(wall_br, 3),
+                            "ms_per_layer": round(wall_br / float(n_layers), 3),
+                            "rss_before_mb": rss0,
+                            "rss_after_mb": rss1,
+                            "rss_delta_mb": round(rss1 - rss0, 3),
+                            "global_p0_shots": float(ver_br["global_p0_shots"]),
+                            "mean_p_err": float(ver_br["mean_p_err"]),
+                            "max_p_err": float(ver_br["max_p_err"]),
+                            "mean_seam_err": float(ver_br["mean_seam_err"]),
+                            "mean_bulk_err": float(ver_br["mean_bulk_err"]),
+                            "periodic_peak_overlap": float(per_br["peak_overlap"]),
+                            "periodic_xeb_norm": float(per_br["xeb_normalized"]),
+                        }
+                    )
+
             if w_ghost >= 18:
                 gc.collect()
 
@@ -3133,25 +3633,35 @@ def run_ace_vs_ghost_loom_benchmark(
     pair_summary: List[Dict[str, Any]] = []
     ace_map = {(r["n"], r["b"]): r for r in rows if r["backend"] == "ace"}
     ghost_map = {(r["n"], r["b"]): r for r in rows if r["backend"] == "ghost_loom"}
+    bridge_map = {(r["n"], r["b"]): r for r in rows if r["backend"] == "qrack_bridge"}
     for key in sorted(set(ace_map) & set(ghost_map)):
         ra, rg = ace_map[key], ghost_map[key]
         speedup = ra["wall_ms"] / max(rg["wall_ms"], 1e-9)
         err_ratio = ra["mean_p_err"] / max(rg["mean_p_err"], 1e-16)
-        pair_summary.append(
-            {
-                "n": key[0],
-                "b": key[1],
-                "ace_wall_ms": ra["wall_ms"],
-                "ghost_wall_ms": rg["wall_ms"],
-                "ghost_speedup_vs_ace": round(float(speedup), 3),
-                "ace_mean_p_err": ra["mean_p_err"],
-                "ghost_mean_p_err": rg["mean_p_err"],
-                "ace_to_ghost_err_ratio": round(float(err_ratio), 2),
-                "ace_peak_overlap": ra["periodic_peak_overlap"],
-                "ghost_peak_overlap": rg["periodic_peak_overlap"],
-                "ghost_coverage": rg["ghost_coverage"],
-            }
-        )
+        entry: Dict[str, Any] = {
+            "n": key[0],
+            "b": key[1],
+            "ace_wall_ms": ra["wall_ms"],
+            "ghost_wall_ms": rg["wall_ms"],
+            "ghost_speedup_vs_ace": round(float(speedup), 3),
+            "ace_mean_p_err": ra["mean_p_err"],
+            "ghost_mean_p_err": rg["mean_p_err"],
+            "ace_to_ghost_err_ratio": round(float(err_ratio), 2),
+            "ace_peak_overlap": ra["periodic_peak_overlap"],
+            "ghost_peak_overlap": rg["periodic_peak_overlap"],
+            "ghost_coverage": rg["ghost_coverage"],
+        }
+        rb = bridge_map.get(key)
+        if rb is not None:
+            entry["bridge_wall_ms"] = rb["wall_ms"]
+            entry["bridge_speedup_vs_ace"] = round(float(ra["wall_ms"] / max(rb["wall_ms"], 1e-9)), 3)
+            entry["bridge_speedup_vs_ghost"] = round(float(rg["wall_ms"] / max(rb["wall_ms"], 1e-9)), 3)
+            entry["bridge_mean_p_err"] = rb["mean_p_err"]
+            entry["bridge_peak_overlap"] = rb["periodic_peak_overlap"]
+            entry["bridge_peak_bonds"] = rb["peak_bonds"]
+            entry["bridge_truncations"] = rb["truncations"]
+            entry["bridge_fidelity_estimate"] = rb["fidelity_estimate"]
+        pair_summary.append(entry)
 
     return {
         "rows": rows,
@@ -3160,7 +3670,9 @@ def run_ace_vs_ghost_loom_benchmark(
         "pair_summary": pair_summary,
         "ace_mode": ace_mode,
         "loom_mode": loom_mode,
+        "bridge_mode": bridge_mode,
         "ghost_max_mult": int(ghost_max_mult),
+        "bridge_max_bonds": int(bridge_max_bonds),
     }
 
 
@@ -3443,13 +3955,13 @@ def generate_telemetry_plots(
     plt.close(fig3)
     saved.append(str(p3))
 
-    # Figure 4 (optional): Head-to-head ACE vs Ghost Loom comparison (3 panels)
+    # Figure 4 (optional): Head-to-head ACE vs Ghost Loom vs QrackBridge comparison (3 panels)
     comp_rows = (comparison_result or {}).get("rows", [])
     ent_rows = (entangled_result or {}).get("rows", [])
     if comp_rows or ent_rows:
         fig4, (ax4a, ax4b, ax4c) = plt.subplots(1, 3, figsize=(15.5, 4.6), dpi=130)
 
-        # Panel A: Wall-clock runtime vs n (ACE vs Ghost Loom)
+        # Panel A: Wall-clock runtime vs n (ACE vs Ghost Loom vs QrackBridge)
         by_bk_b: Dict[Tuple[str, int], List[Dict[str, Any]]] = {}
         for r in comp_rows:
             by_bk_b.setdefault((r["backend"], r["b"]), []).append(r)
@@ -3458,12 +3970,16 @@ def generate_telemetry_plots(
             ns = [d["n"] for d in rows]
             ts = [d["wall_ms"] for d in rows]
             es = [max(d["mean_p_err"], 1e-12) for d in rows]
-            ls = "-" if bk == "ghost_loom" else "--"
-            mk = "o" if bk == "ghost_loom" else "s"
+            if bk == "ghost_loom":
+                ls, mk = "-", "o"
+            elif bk == "qrack_bridge":
+                ls, mk = "-.", "^"
+            else:
+                ls, mk = "--", "s"
             c = palette[idx % len(palette)]
             ax4a.plot(ns, ts, linestyle=ls, marker=mk, linewidth=2.0, color=c, label=f"{bk} (b={b_val})")
             ax4b.semilogy(ns, es, linestyle=ls, marker=mk, linewidth=2.0, color=c, label=f"{bk} (b={b_val})")
-        ax4a.set_title("Runtime vs n: ACE vs Ghost Loom")
+        ax4a.set_title("Runtime vs n: ACE vs Ghost Loom vs Bridge")
         ax4a.set_xlabel("Register width n (qubits)")
         ax4a.set_ylabel("Wall-clock runtime (ms)")
         ax4a.grid(True)
@@ -3482,7 +3998,9 @@ def generate_telemetry_plots(
             labels = [r["engine"] for r in ent_rows]
             maes = [r["mae_px"] for r in ent_rows]
             bar_colors = [
-                "#3fb950" if "ghost" in lbl else ("#58a6ff" if lbl == "ace" else "#f78166")
+                "#3fb950"
+                if "ghost" in lbl
+                else ("#d2a8ff" if "bridge" in lbl else ("#58a6ff" if lbl == "ace" else "#f78166"))
                 for lbl in labels
             ]
             bars = ax4c.bar(range(len(labels)), maes, color=bar_colors, edgecolor="#30363d")
@@ -3637,6 +4155,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     parser.add_argument("--shots", type=int, default=None, help="Shots per verification run (default: 1024 or auto).")
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--ghost-max-mult", type=int, default=2, help="Max Ghost Loom tile width multiplier * b.")
+    parser.add_argument("--bridge-max-bonds", type=int, default=4, help="Max QrackBridge bond qubits per cut.")
+    parser.add_argument("--no-bridge", action="store_true", help="Skip QrackBridge in compare/all modes.")
     parser.add_argument("--bootstrap-env", action="store_true", help="Set default QRACK_* env vars if missing.")
     parser.add_argument("--auto-scale", action="store_true", help="Auto-size QRACK_* ceilings and sweeps from RAM/VRAM.")
     args = parser.parse_args(argv)
@@ -3712,6 +4232,16 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             f"[smoke] GhostLoom n=12, b=4 tiles={gl.chip_widths} cov={ver_gl['ghost_coverage']:.2f} "
             f"p0={ver_gl['global_p0_shots']:.4f} mean_p_err={ver_gl['mean_p_err']:.3e}"
         )
+        if not args.no_bridge and api.get("has_QrackBridge"):
+            br = AQFTBridgeEngine(n=12, b=4, max_bonds=args.bridge_max_bonds, is_gpu=is_gpu)
+            br.prepare_basis_state(1)
+            br.run_block_aqft()
+            ver_br = br.analytical_uncompute_and_verify(1, shots=min(shots, 512))
+            print(
+                f"[smoke] QrackBridge n=12, b=4 patches={br.patch_widths} peak_b={ver_br['peak_bonds']} "
+                f"trunc={ver_br['truncations']} fid={ver_br['fidelity_estimate']:.4f} "
+                f"p0={ver_br['global_p0_shots']:.4f} mean_p_err={ver_br['mean_p_err']:.3e}"
+            )
     else:
         bo = {}
 
@@ -3749,6 +4279,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     comp_res: Optional[Dict[str, Any]] = None
     ent_res: Optional[Dict[str, Any]] = None
     if args.mode in ("compare", "all"):
+        include_bridge = not args.no_bridge
         comp_res = run_ace_vs_ghost_loom_benchmark(
             n_list=n_list,
             b_list=b_list,
@@ -3756,6 +4287,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             is_gpu=is_gpu,
             ghost_max_mult=args.ghost_max_mult,
             max_mem_mb=max_mem_mb,
+            include_bridge=include_bridge,
+            bridge_max_bonds=args.bridge_max_bonds,
         )
         scale_res = {
             "rows": [r for r in comp_res["rows"] if r["backend"] == "ace"],
@@ -3766,17 +4299,29 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             },
             "skipped_pairs": list(comp_res.get("skipped_pairs", [])),
         }
-        ent_res = run_ace_vs_ghost_loom_entangled_audit(n=12, b=4, is_gpu=is_gpu)
+        ent_res = run_ace_vs_ghost_loom_entangled_audit(
+            n=12,
+            b=4,
+            is_gpu=is_gpu,
+            include_bridge=include_bridge,
+        )
         print(
             f"[compare] rows={len(comp_res['rows'])} skipped={len(comp_res.get('skipped_pairs', []))} "
             f"slopes={comp_res['log_log_slopes_vs_n']} "
             f"entangled_hierarchy_passed={ent_res['hierarchy_passed']}"
         )
         for ps in comp_res["pair_summary"]:
+            br_str = ""
+            if "bridge_wall_ms" in ps:
+                br_str = (
+                    f" bridge={ps['bridge_wall_ms']:7.2f}ms ({ps['bridge_speedup_vs_ace']:.2f}x) "
+                    f"br_err={ps['bridge_mean_p_err']:.2e} br_peak={ps['bridge_peak_overlap']:.2f}"
+                )
             print(
                 f"  n={ps['n']:2d} b={ps['b']:2d}: ace={ps['ace_wall_ms']:7.2f}ms ghost={ps['ghost_wall_ms']:7.2f}ms "
                 f"({ps['ghost_speedup_vs_ace']:.2f}x) ace_err={ps['ace_mean_p_err']:.2e} "
                 f"ghost_err={ps['ghost_mean_p_err']:.2e} peak=({ps['ace_peak_overlap']:.2f}/{ps['ghost_peak_overlap']:.2f})"
+                + br_str
             )
 
     stab_res: Dict[str, Any] = {}

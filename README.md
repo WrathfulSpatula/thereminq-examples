@@ -30,7 +30,7 @@ Full specifications, backends and a verified bibliography are in [`algorithms/RE
 
 | Module | Content |
 | :--- | :--- |
-| [`aqft`](./algorithms/aqft/) | Block-wise Approximate Quantum Fourier Transform (AQFT) on PyQrack v2.33.0+ ACE (`QrackAceBackend`) and multi-tile `Ghost Loom` (`AQFTGhostLoomEngine`), exact `QrackSimulator` & `QStabilizerHybrid` export, Choi-state $|\tilde{F}_{5,2}\rangle$ syndrome prototype, and reproducible 10-cell Colab/Jupyter benchmark |
+| [`aqft`](./algorithms/aqft/) | Block-wise Approximate Quantum Fourier Transform (AQFT) on PyQrack v2.33.0+ ACE (`QrackAceBackend`), multi-tile `Ghost Loom` (`AQFTGhostLoomEngine`), and `QrackBridge` (`AQFTBridgeEngine`), exact `QrackSimulator` & `QStabilizerHybrid` export, Choi-state $|\tilde{F}_{5,2}\rangle$ syndrome prototype, and RAM/VRAM auto-scaled 10-cell Colab/Jupyter benchmark |
 | [`er-epr`](./algorithms/er-epr/) | Traversable wormhole teleportation (ER=EPR) with a thermofield-double state and Ising scrambling in PyQrack |
 | [`hhl`](./algorithms/hhl/) | Harrow–Hassidim–Lloyd linear system solver via `qiskit_algorithms` |
 | [`noisy-shors`](./algorithms/noisy-shors/) | Shor factoring at small and large register widths with an explicit permutation oracle |

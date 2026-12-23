@@ -244,6 +244,7 @@ class TestPyQrackIntegration(unittest.TestCase):
 
     def test_api_introspection_contract(self) -> None:
         self.assertTrue(self.api["has_QrackAceBackend"])
+        self.assertTrue(self.api["has_QrackBridge"])
         self.assertIn(self.api["param_convention"], ("camelCase", "snake_case"))
         self.assertIsNotNone(self.api["QrackSimulator_methods"]["out_to_file"])
         self.assertIsNotNone(self.api["QrackAceBackend_methods"]["measure_shots"])
@@ -452,9 +453,10 @@ class TestPyQrackIntegration(unittest.TestCase):
                 is_gpu=False,
             )
             backends = {r["backend"] for r in comp_res["rows"]}
-            self.assertEqual(backends, {"ace", "ghost_loom"})
-            self.assertEqual(len(comp_res["rows"]), 4)
+            self.assertEqual(backends, {"ace", "ghost_loom", "qrack_bridge"})
+            self.assertEqual(len(comp_res["rows"]), 6)
             ent_res = aqft_engine.run_ace_vs_ghost_loom_entangled_audit(n=12, b=4, is_gpu=False)
+            self.assertIn("bridge_b4", {r["engine"] for r in ent_res["rows"]})
             scale_res = {
                 "rows": [r for r in comp_res["rows"] if r["backend"] == "ace"],
                 "log_log_slopes_vs_n": {},
@@ -492,7 +494,7 @@ class TestPyQrackIntegration(unittest.TestCase):
             self.assertTrue(Path(arts["comparison_csv"]).exists())
             with open(arts["comparison_csv"], "r", encoding="utf-8") as fh:
                 comp_rows = list(csv.DictReader(fh))
-            self.assertEqual(len(comp_rows), 4)
+            self.assertEqual(len(comp_rows), 6)
 
     def test_benchmark_skips_pairs_over_memory_budget(self) -> None:
         res = aqft_engine.run_ace_vs_ghost_loom_benchmark(
@@ -510,6 +512,45 @@ class TestPyQrackIntegration(unittest.TestCase):
         self.assertIn((12, 8), ran_pairs)
         self.assertIn((16, 8), skipped_pairs)
         self.assertNotIn((16, 8), ran_pairs)
+
+    def test_bridge_engine_guards_and_clone(self) -> None:
+        eng = aqft_engine.AQFTBridgeEngine(n=12, b=4, max_bonds=4, is_gpu=False)
+        self.assertEqual(len(eng.blocks), 3)
+        self.assertTrue(len(eng.seam_qubits) > 0)
+        with self.assertRaises(ValueError):
+            eng.out_ket()
+        with self.assertRaises(ValueError):
+            eng.in_ket(np.zeros(1 << 12, dtype=np.complex128))
+        max_paging_qb = int(os.environ.get("QRACK_MAX_PAGING_QB", "24"))
+        with self.assertRaises(ValueError):
+            aqft_engine.AQFTBridgeEngine(
+                n=32, b=4, max_bonds=max_paging_qb, is_gpu=False, enforce_paging_guard=True
+            )
+        eng.prepare_basis_state(1)
+        eng.run_block_aqft(mode="direct_couplings")
+        cl = eng.clone()
+        self.assertEqual(cl.patch_widths, eng.patch_widths)
+        self.assertEqual(cl.seam_qubits, eng.seam_qubits)
+        for q in eng.out_phys:
+            self.assertAlmostEqual(cl.prob(q), eng.prob(q), places=9)
+
+    def test_bridge_wide_accuracy_and_periodic(self) -> None:
+        for n in (20, 32):
+            x = (1 << (n - 1)) | (1 << (n // 2)) | 1
+            eng = aqft_engine.AQFTBridgeEngine(n=n, b=4, max_bonds=4, is_gpu=False)
+            eng.prepare_basis_state(x)
+            eng.run_block_aqft(mode="direct_couplings")
+            ver = eng.analytical_uncompute_and_verify(x, shots=256)
+            self.assertGreaterEqual(ver["global_p0_shots"], 0.99, ver)
+            self.assertLess(ver["mean_p_err"], 1e-3, ver)
+            self.assertEqual(ver["truncations"], 0, ver)
+            self.assertGreaterEqual(ver["fidelity_estimate"], 0.999, ver)
+
+            eng_p = aqft_engine.AQFTBridgeEngine(n=n, b=4, max_bonds=4, is_gpu=False)
+            eng_p.prepare_periodic_dyadic(3)
+            eng_p.run_block_aqft(mode="direct_couplings")
+            per = eng_p.periodic_peak_verify(3, shots=256)
+            self.assertAlmostEqual(per["peak_overlap"], 1.0, places=9, msg=str(per))
 
 
 class TestNotebookIntegrity(unittest.TestCase):
