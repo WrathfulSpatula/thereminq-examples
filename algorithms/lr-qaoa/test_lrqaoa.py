@@ -578,6 +578,11 @@ def test_notebook_preflight_patches_and_120q_sq_overlay(tmp_path: Path):
     assert "ace_lrc=4" not in c8
     assert "ace_shots =" in c8
 
+    c11 = "".join(nb.cells[12].source)
+    assert "run_ising_benchmark_suite_with_stats" in c11
+    assert "workers=PLANNED_WORKERS" in c11
+    assert "mem_budget_mb=EFFECTIVE_BUDGET_MB" in c11
+
     c14 = "".join(nb.cells[15].source)
     assert "TELEMETRY_PARQUET" in c14
     assert "deduplicate_telemetry_rows" in c14
@@ -591,3 +596,40 @@ def test_notebook_preflight_patches_and_120q_sq_overlay(tmp_path: Path):
     ]
     out_fig1 = viz.plot_1d_nl_depth_scaling(telemetry_rows=lc_rows, lightcone_rows=lc_rows, out_path=tmp_path / "fig1.png")
     assert out_fig1.exists() and out_fig1.stat().st_size > 10_000
+
+
+@pytest.mark.skipif(not _has_upstream_dataset(), reason="Upstream dataset not cloned")
+def test_parallel_ising_benchmark_suite_spawn_and_order(tmp_path: Path):
+    out_jsonl = tmp_path / "ising_parallel.jsonl"
+    stats = qi.run_ising_benchmark_suite_with_stats(
+        fc_sizes=[15, 35],
+        chain_sizes=[],
+        nl_keys=[],
+        solvers=("maxcut_tfim", "spin_glass_solver"),
+        qualities=(2,),
+        is_maxcut_gpu=False,
+        out_jsonl=out_jsonl,
+        warmup=True,
+        workers=2,
+        progress=True,
+        progress_label="test-Ising",
+    )
+    rows = stats["rows"]
+    assert stats["workers_used"] == 2
+    assert len(rows) == 4
+    assert [(r["nq"], r["solver"]) for r in rows] == [
+        (15, "maxcut_tfim"),
+        (15, "spin_glass_solver"),
+        (35, "maxcut_tfim"),
+        (35, "spin_glass_solver"),
+    ]
+    for r in rows:
+        assert r["status"] == "ok"
+        assert r["best_r"] > 0.85
+    assert len(io.load_jsonl(out_jsonl)) == 4
+    chk = subprocess.run(
+        [sys.executable, "-c", f"import sys; sys.path.insert(0, {str(HERE)!r}); import lrqaoa_ising; assert 'pyqrack' not in sys.modules"],
+        capture_output=True, text=True, check=False,
+    )
+    assert chk.returncode == 0, chk.stderr
+
