@@ -425,6 +425,54 @@ def _task_priority_cost(cfg: dict[str, Any]) -> tuple[float, int, int]:
     return (float(backend_w * nq * p), nq, p)
 
 
+def resolve_worker_device(
+    cfg: dict[str, Any],
+    exact_gpu_threshold_qb: int = 18,
+    ace_gpu_threshold_qb: int = 17,
+) -> int | None:
+    """Route small exact/SDRP statevectors and narrow ACE patches to CPU (-1) to avoid OpenCL contention."""
+    req_dev = cfg.get("device")
+    if req_dev is not None and int(req_dev) < 0:
+        return -1
+
+    backend = str(cfg.get("backend", "exact")).lower()
+    if backend in {"exact", "sdrp"}:
+        if cfg.get("nq") is not None and int(cfg["nq"]) <= int(exact_gpu_threshold_qb):
+            return -1
+        return req_dev
+
+    if backend == "ace":
+        import lrqaoa_qrack as qr  # noqa: PLC0415
+
+        topo = str(cfg.get("topology", "NL")).upper()
+        nq_default = 156 if topo in {"NL", "HE", "SQ"} else 100
+        geom = qr.plan_ace_geometry(
+            nq=int(cfg.get("nq") or nq_default),
+            topology=topo,
+            lrc=int(cfg.get("ace_lrc") or 4),
+            lrr=int(cfg.get("ace_lrr") or 4),
+            ace_layout=str(cfg.get("ace_layout") or "auto"),
+            max_patch_qb=int(cfg.get("ace_max_patch_qb") or 20),
+        )
+        if int(geom["est_max_patch_qb"]) < int(ace_gpu_threshold_qb):
+            return -1
+
+    return req_dev
+
+
+def _format_task_label(cfg: dict[str, Any]) -> str:
+    """Format a compact, unambiguous task label including delta (and sdrp when > 0)."""
+    tag = cfg.get("nl_key") or f"{cfg.get('nq')}Q"
+    parts = [f"{cfg.get('topology')},{tag},p={cfg.get('p')}"]
+    delta = cfg.get("delta")
+    if delta is not None:
+        parts.append(f"d={float(delta):.2f}")
+    sdrp = cfg.get("sdrp")
+    if sdrp is not None and float(sdrp) > 0.0:
+        parts.append(f"sdrp={float(sdrp):.2f}")
+    return f"{cfg.get('backend')}({','.join(parts)})"
+
+
 def run_sweep_with_stats(
     configs: Sequence[dict[str, Any]],
     out_jsonl: Path | str | None = None,
@@ -436,6 +484,9 @@ def run_sweep_with_stats(
     progress: bool = True,
     progress_label: str = "sweep",
     heartbeat_s: float = 15.0,
+    auto_cpu_small_tasks: bool = True,
+    exact_gpu_threshold_qb: int = 18,
+    ace_gpu_threshold_qb: int = 17,
 ) -> dict[str, Any]:
     """Run benchmark configs via a memory-gated LPT parallel subprocess pool.
 
@@ -464,9 +515,23 @@ def run_sweep_with_stats(
 
     # Build LPT-ordered queue preserving original index.
     queue: list[dict[str, Any]] = []
+    n_cpu_routed = 0
     for idx, cfg in enumerate(configs):
         cfg_copy = dict(cfg)
-        est_mb = qr.estimate_task_memory_mb(cfg_copy, use_gpu=eff_gpu)
+        req_dev = cfg_copy.get("device")
+        eff_dev = req_dev
+        if auto_cpu_small_tasks:
+            eff_dev = resolve_worker_device(
+                cfg_copy,
+                exact_gpu_threshold_qb=exact_gpu_threshold_qb,
+                ace_gpu_threshold_qb=ace_gpu_threshold_qb,
+            )
+            if eff_dev is not None:
+                cfg_copy["device"] = eff_dev
+            if (req_dev is None or int(req_dev) >= 0) and eff_dev is not None and int(eff_dev) < 0 and eff_gpu:
+                n_cpu_routed += 1
+        task_uses_gpu = eff_gpu and (eff_dev is None or int(eff_dev) >= 0)
+        est_mb = qr.estimate_task_memory_mb(cfg_copy, use_gpu=task_uses_gpu)
         prio = _task_priority_cost(cfg_copy)
         queue.append({"order_idx": idx, "cfg": cfg_copy, "est_mb": est_mb, "prio": prio})
     queue.sort(key=lambda item: item["prio"], reverse=True)
@@ -493,9 +558,10 @@ def run_sweep_with_stats(
         )
 
     if progress:
+        cpu_note = f", cpu_routed={n_cpu_routed}" if n_cpu_routed > 0 else ""
         print(
             f"[{progress_label}] Dispatching {total} task(s) across workers={n_workers} "
-            f"(mem_budget={eff_budget:.0f} MiB, gpu={eff_gpu})",
+            f"(mem_budget={eff_budget:.0f} MiB, gpu={eff_gpu}{cpu_note})",
             flush=True,
         )
 
@@ -523,10 +589,7 @@ def run_sweep_with_stats(
             if not done:
                 if progress:
                     elapsed = time.perf_counter() - t_start
-                    active = [
-                        f"{c.get('backend')}({c.get('topology')},{c.get('nl_key') or str(c.get('nq')) + 'Q'},p={c.get('p')})"
-                        for _o, _m, c in list(in_flight.values())[:3]
-                    ]
+                    active = [_format_task_label(c) for _o, _m, c in list(in_flight.values())[:3]]
                     print(
                         f"[{progress_label}] heartbeat: {done_count}/{total} done, "
                         f"in_flight={len(in_flight)}, queued={len(queue)}, "
@@ -545,11 +608,10 @@ def run_sweep_with_stats(
                     io.append_jsonl(out_jsonl, rec)
                 now = time.perf_counter()
                 if progress and (total <= 12 or done_count == total or (now - last_print) >= 1.5 or rec.get("status") != "ok"):
-                    tag = cfg_used.get("nl_key") or f"{cfg_used.get('nq')}Q"
                     print(
                         f"[{progress_label}] {done_count}/{total} ({100.0 * done_count / total:5.1f}%) "
                         f"elapsed={now - t_start:.1f}s in_flight={len(in_flight)} "
-                        f"{cfg_used.get('backend')}({cfg_used.get('topology')},{tag},p={cfg_used.get('p')}) "
+                        f"{_format_task_label(cfg_used)} "
                         f"status={rec.get('status')} t={rec.get('wall_time_s')}s",
                         flush=True,
                     )
@@ -592,6 +654,9 @@ def run_sweep(
     progress: bool = True,
     progress_label: str = "sweep",
     heartbeat_s: float = 15.0,
+    auto_cpu_small_tasks: bool = True,
+    exact_gpu_threshold_qb: int = 18,
+    ace_gpu_threshold_qb: int = 17,
 ) -> list[dict[str, Any]]:
     """Run benchmark configs in parallel (auto-scaled) and return rows in input order."""
     return run_sweep_with_stats(
@@ -605,6 +670,9 @@ def run_sweep(
         progress=progress,
         progress_label=progress_label,
         heartbeat_s=heartbeat_s,
+        auto_cpu_small_tasks=auto_cpu_small_tasks,
+        exact_gpu_threshold_qb=exact_gpu_threshold_qb,
+        ace_gpu_threshold_qb=ace_gpu_threshold_qb,
     )["rows"]
 
 

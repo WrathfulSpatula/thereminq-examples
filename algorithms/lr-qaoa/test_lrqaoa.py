@@ -568,6 +568,10 @@ def test_notebook_preflight_patches_and_120q_sq_overlay(tmp_path: Path):
     assert "wk.run_sweep(" in c4
     assert "dispatch_worker_point" not in c4
 
+    c6 = "".join(nb.cells[7].source)
+    assert '_bulk_env["QRACK_OCL_DEFAULT_DEVICE"] = "-1"' in c6
+    assert 'ln.strip().startswith("{")' in c6
+
     c7 = "".join(nb.cells[8].source)
     assert "p != 3" in c7
     assert "nighthawk-r1" in c7
@@ -579,10 +583,13 @@ def test_notebook_preflight_patches_and_120q_sq_overlay(tmp_path: Path):
     assert "ace_lrc=4" not in c8
     assert "ace_shots =" in c8
 
+    c10 = "".join(nb.cells[11].source)
+    assert "s_val == 0.0 and p_val in _gate1_fc_done" in c10
+
     c11 = "".join(nb.cells[12].source)
     assert "importlib.reload(qi)" in c11
     assert "run_ising_benchmark_suite_with_stats" in c11
-    assert "workers=PLANNED_WORKERS" in c11
+    assert "workers=(1 if QUICK_DEMO else PLANNED_WORKERS)" in c11
     assert "mem_budget_mb=EFFECTIVE_BUDGET_MB" in c11
 
     c14 = "".join(nb.cells[15].source)
@@ -657,5 +664,38 @@ def test_ising_dtype_time_limit_and_heartbeat_signatures():
 
     sig_wk = inspect.signature(wk.run_sweep_with_stats).parameters
     assert "heartbeat_s" in sig_wk
+
+
+def test_worker_auto_cpu_routing_and_dual_delta_labels():
+    assert wk.resolve_worker_device({"backend": "exact", "nq": 15, "device": 0}) == -1
+    assert wk.resolve_worker_device({"backend": "sdrp", "nq": 15, "device": 0}) == -1
+    assert wk.resolve_worker_device({"backend": "exact", "nq": 22, "device": 0}) == 0
+    assert (
+        wk.resolve_worker_device(
+            {"backend": "ace", "topology": "1D", "nq": 100, "ace_lrc": 10, "ace_lrr": 1, "ace_layout": "1d_partitioned", "device": 0}
+        )
+        == -1
+    )
+    assert (
+        wk.resolve_worker_device(
+            {"backend": "ace", "topology": "NL", "nl_key": "Heron-r2", "ace_lrc": 12, "ace_lrr": 1, "ace_layout": "1d_partitioned", "device": 0}
+        )
+        == -1
+    )
+    assert (
+        wk.resolve_worker_device(
+            {"backend": "ace", "topology": "NL", "nl_key": "Heron-r2", "ace_lrc": 16, "ace_lrr": 1, "ace_layout": "1d_partitioned", "device": 0}
+        )
+        == 0
+    )
+    assert wk.resolve_worker_device({"backend": "lightcone", "topology": "NL", "device": 0}) == 0
+
+    lbl = wk._format_task_label({"backend": "ace", "topology": "NL", "nl_key": "Heron-r2", "p": 5, "delta": 0.75})
+    assert "d=0.75" in lbl
+    assert "Heron-r2" in lbl
+    lbl_sdrp = wk._format_task_label({"backend": "sdrp", "topology": "FC", "nq": 15, "p": 5, "delta": 0.63, "sdrp": 0.1})
+    assert "d=0.63" in lbl_sdrp
+    assert "sdrp=0.10" in lbl_sdrp
+
 
 
