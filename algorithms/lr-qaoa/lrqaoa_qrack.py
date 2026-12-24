@@ -146,6 +146,258 @@ def current_peak_rss_mb() -> float:
     return round(float(ru) / 1024.0, 2)
 
 
+# --------------------------------------------------------------------------- autoscaling & ACE patch guard (no pyqrack import)
+def _max_qb_for_mb(mb: float, amp_bytes: int = 8) -> int:
+    amps = max(1.0, (max(1.0, float(mb)) * 1024.0 * 1024.0) / float(amp_bytes))
+    return max(16, min(36, int(math.floor(math.log2(amps)))))
+
+
+def estimate_ace_patch_stats(
+    nq: int,
+    lrc: int,
+    lrr: int,
+    is_1d_chain: bool,
+    amp_bytes: int = 8,
+) -> tuple[int, int, float]:
+    """Pure-arithmetic estimate of ``(n_patches, max_patch_qb, est_dense_mb)`` for ``QrackAceBackend``."""
+    n = max(1, int(nq))
+    c = max(1, int(lrc))
+    r = max(1, int(lrr))
+    if is_1d_chain:
+        stride = max(1, c + 1)
+        n_patches = int(math.ceil(n / stride))
+        max_q = min(n, c + 2)
+        est_mb = float(n_patches) * ((1 << max_q) * amp_bytes) / (1024.0 * 1024.0)
+        return n_patches, max_q, est_mb
+
+    # Mirrors QrackAceBackend._factor_width(nq)
+    col_len = max(1, int(math.floor(math.sqrt(n))))
+    row_len = max(1, int(math.ceil(n / col_len)))
+    n_patches = int(math.ceil(row_len / max(1, c + 1)) * math.ceil(col_len / max(1, r + 1)))
+    max_q = min(n, (c + 2) * (r + 2))
+    # Approximate upper-bound dense allocation (assume ~half interior max patches, at least 1)
+    max_count = max(1, n_patches // 2) if n_patches > 2 else 1
+    est_mb = float(max_count) * ((1 << min(max_q, 40)) * amp_bytes) / (1024.0 * 1024.0)
+    return n_patches, max_q, est_mb
+
+
+def plan_ace_geometry(
+    nq: int,
+    topology: str = "NL",
+    lrc: int = 4,
+    lrr: int = 4,
+    ace_layout: str = "auto",
+    max_patch_qb: int = 20,
+) -> dict[str, Any]:
+    """Resolve safe ``QrackAceBackend`` layout and clamp patch widths to ``<= max_patch_qb``.
+
+    Prevents the 2D ``(lrc + 2) * (lrr + 2) = 36``-qubit (~541 GiB) patch explosion
+    when ``(4, 4)`` is used on wide NL/1D lattices, and aligns ``NL``/``1D`` layouts
+    1-to-1 with ``partition_graph_for_ace`` contiguous spatial patches.
+    """
+    topo = normalize_topology(topology)
+    layout_req = str(ace_layout or "auto").strip().lower()
+    cap = max(6, int(max_patch_qb))
+    if layout_req == "1d_partitioned":
+        is_1d = True
+    elif layout_req == "2d":
+        is_1d = False
+    elif layout_req == "auto":
+        is_1d = topo in {"1D", "NL"}
+    else:
+        raise ValueError(f"Unsupported ace_layout '{ace_layout}'. Expected 'auto', '1d_partitioned', or '2d'.")
+
+    eff_lrc = max(2, int(lrc))
+    eff_lrr = 1 if is_1d else max(2, int(lrr))
+    clamped = False
+
+    if is_1d:
+        max_lrc = max(2, cap - 2)
+        if eff_lrc > max_lrc:
+            eff_lrc = max_lrc
+            clamped = True
+        eff_lrr = 1
+    else:
+        while (eff_lrc + 2) * (eff_lrr + 2) > cap and (eff_lrc > 2 or eff_lrr > 2):
+            if eff_lrc >= eff_lrr and eff_lrc > 2:
+                eff_lrc -= 1
+            elif eff_lrr > 2:
+                eff_lrr -= 1
+            clamped = True
+        if (eff_lrc + 2) * (eff_lrr + 2) > cap:
+            is_1d = True
+            eff_lrc = max(2, cap - 2)
+            eff_lrr = 1
+            clamped = True
+
+    n_patches, est_max_q, est_dense_mb = estimate_ace_patch_stats(nq, eff_lrc, eff_lrr, is_1d)
+    patch_size = (eff_lrc + 1) if is_1d else max(2, (eff_lrc + 1) * (eff_lrr + 1))
+    return {
+        "ace_layout": "1d_partitioned" if is_1d else "2d",
+        "is_1d_chain": is_1d,
+        "lrc": int(eff_lrc),
+        "lrr": int(eff_lrr),
+        "patch_size": int(patch_size),
+        "est_patches": int(n_patches),
+        "est_max_patch_qb": int(est_max_q),
+        "est_dense_mb": round(float(est_dense_mb), 4),
+        "clamped": bool(clamped),
+    }
+
+
+def plan_resource_profile(
+    hw: dict[str, Any] | None = None,
+    force_cpu: bool = False,
+    quick_demo: bool = False,
+    workers_override: int = 0,
+    max_paging_qb_override: int | None = None,
+    max_alloc_qb_override: int | None = None,
+    max_alloc_mb_override: int | None = None,
+) -> dict[str, Any]:
+    """Auto-size RAM/VRAM budgets, ``QRACK_*`` ceilings, ACE geometry, and parallel workers.
+
+    Does NOT import ``pyqrack`` so it is safe to call from Cell 0 or the coordinator.
+    """
+    info = probe_hardware_resources() if hw is None else hw
+    cpu_cores = max(1, int(info.get("cpu_logical_cores") or 1))
+    ram_total_mb = float(info.get("ram_total_mb") or 8192.0)
+    ram_avail_mb = float(info.get("ram_available_mb") or ram_total_mb)
+    has_gpu = bool(info.get("has_gpu")) and not bool(force_cpu)
+
+    vram_total_mb = float(info.get("vram_total_mb") or 0.0) if has_gpu else 0.0
+    vram_free_mb = 0.0
+    if has_gpu:
+        gpus = info.get("gpus") or []
+        if gpus:
+            vram_free_mb = max(
+                float(g.get("vram_free_mb") or (float(g.get("vram_total_mb") or 0.0) - float(g.get("vram_used_mb") or 0.0)))
+                for g in gpus
+                if isinstance(g, dict)
+            )
+        if vram_free_mb <= 0.0:
+            vram_free_mb = vram_total_mb
+
+    ram_budget_mb = ram_avail_mb * 0.75
+    vram_budget_mb = (vram_free_mb * 0.80) if has_gpu else 0.0
+    effective_budget_mb = min(ram_budget_mb, vram_budget_mb) if has_gpu else ram_budget_mb
+    per_worker_overhead_mb = 450.0 if has_gpu else 128.0
+
+    # Tier classification
+    if has_gpu:
+        if vram_total_mb >= 60 * 1024:
+            tier = "gpu_ultra_80g"
+        elif vram_total_mb >= 32 * 1024:
+            tier = "gpu_ultra"
+        elif vram_total_mb >= 18 * 1024:
+            tier = "gpu_high"
+        elif vram_total_mb >= 10 * 1024:
+            tier = "gpu_mid"
+        else:
+            tier = "gpu_entry"
+    else:
+        if ram_total_mb >= 24 * 1024 and cpu_cores >= 8:
+            tier = "cpu_high"
+        elif ram_total_mb >= 8 * 1024:
+            tier = "cpu_mid"
+        else:
+            tier = "cpu_low"
+
+    default_gpu_qb = min(30, _max_qb_for_mb(vram_budget_mb)) if has_gpu else min(28, _max_qb_for_mb(ram_budget_mb))
+    default_cpu_qb = min(30, _max_qb_for_mb(ram_budget_mb))
+    qrack_max_paging_qb = int(max_paging_qb_override) if max_paging_qb_override else default_gpu_qb
+    qrack_max_alloc_qb = int(max_alloc_qb_override) if max_alloc_qb_override else qrack_max_paging_qb
+    qrack_max_cpu_qb = default_cpu_qb
+    qrack_max_alloc_mb = int(max_alloc_mb_override) if max_alloc_mb_override else int(min(effective_budget_mb, 65536.0))
+
+    if tier in {"gpu_ultra_80g", "gpu_ultra", "gpu_high"}:
+        max_patch_qb = 20
+        ace_lrc_1d = 10
+        ace_lrc_nl = 12
+    elif tier in {"gpu_mid", "gpu_entry"}:
+        max_patch_qb = 18
+        ace_lrc_1d = 10
+        ace_lrc_nl = 10
+    else:
+        max_patch_qb = 16
+        ace_lrc_1d = 8
+        ace_lrc_nl = 8
+
+    cpu_limit = min(12, max(1, cpu_cores - 1) if cpu_cores >= 4 else max(1, cpu_cores))
+    if has_gpu:
+        recommended_workers = max(
+            1,
+            min(
+                cpu_limit,
+                max(1, int(vram_budget_mb // 768.0)),
+                max(1, int(ram_budget_mb // 768.0)),
+            ),
+        )
+    else:
+        recommended_workers = max(
+            1,
+            min(cpu_limit, max(1, int(ram_budget_mb // 512.0))),
+        )
+    if quick_demo:
+        recommended_workers = min(recommended_workers, 6)
+    if int(workers_override) > 0:
+        recommended_workers = int(workers_override)
+
+    return {
+        "tier": tier,
+        "use_gpu": has_gpu,
+        "cpu_logical_cores": cpu_cores,
+        "ram_total_mb": round(ram_total_mb, 2),
+        "ram_available_mb": round(ram_avail_mb, 2),
+        "vram_total_mb": round(vram_total_mb, 2),
+        "vram_free_mb": round(vram_free_mb, 2),
+        "ram_budget_mb": round(ram_budget_mb, 2),
+        "vram_budget_mb": round(vram_budget_mb, 2),
+        "effective_budget_mb": round(effective_budget_mb, 2),
+        "per_worker_overhead_mb": per_worker_overhead_mb,
+        "qrack_max_paging_qb": qrack_max_paging_qb,
+        "qrack_max_alloc_qb": qrack_max_alloc_qb,
+        "qrack_max_cpu_qb": qrack_max_cpu_qb,
+        "qrack_max_alloc_mb": qrack_max_alloc_mb,
+        "max_patch_qb": max_patch_qb,
+        "ace_lrc_1d": ace_lrc_1d,
+        "ace_lrc_nl": ace_lrc_nl,
+        "recommended_workers": int(recommended_workers),
+    }
+
+
+def estimate_task_memory_mb(cfg: dict[str, Any], use_gpu: bool = True) -> float:
+    """Estimate peak worker memory footprint (MiB) including runtime overhead."""
+    overhead = 450.0 if use_gpu else 128.0
+    backend = str(cfg.get("backend", "exact")).lower()
+    topo = str(cfg.get("topology", "1D")).upper()
+    nq = int(cfg.get("nq") or (156 if topo in {"NL", "HE", "SQ"} else 100))
+    p = max(1, int(cfg.get("p") or 3))
+
+    if backend in {"exact", "sdrp"}:
+        sv_mb = ((1 << min(nq, 34)) * 8) / (1024.0 * 1024.0)
+        return round(overhead + sv_mb * 1.5, 2)
+
+    if backend == "lightcone":
+        if topo == "1D":
+            cone_q = min(nq, 2 * p + 2)
+        else:
+            # Conservative bound for Heavy-Hex / bounded-degree NL
+            cone_q = min(nq, 2 + 4 * p + max(0, p - 1) * 4)
+        sv_mb = ((1 << min(cone_q, 30)) * 8) / (1024.0 * 1024.0)
+        return round(overhead + sv_mb * 1.5, 2)
+
+    # ACE backend
+    geom = plan_ace_geometry(
+        nq=nq,
+        topology=topo,
+        lrc=int(cfg.get("ace_lrc") or 4),
+        lrr=int(cfg.get("ace_lrr") or 4),
+        ace_layout=str(cfg.get("ace_layout") or "auto"),
+        max_patch_qb=int(cfg.get("ace_max_patch_qb") or 20),
+    )
+    return round(overhead + float(geom["est_dense_mb"]) * 1.5, 2)
+
+
 def _filter_kwargs(fn: Any, candidates: dict[str, Any]) -> dict[str, Any]:
     params = inspect.signature(fn).parameters
     if any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()):
@@ -841,6 +1093,8 @@ def run_ace_qrack(
     shots: int = 1000,
     long_range_columns: int = 4,
     long_range_rows: int = 4,
+    ace_layout: str = "auto",
+    max_patch_qb: int = 20,
     sdrp: float | None = None,
     is_opencl: bool | None = None,
     normalize_weights: bool = True,
@@ -851,8 +1105,18 @@ def run_ace_qrack(
     """Run patched ``QrackAceBackend`` LR-QAOA with safe defaults and overflow-safe sampling."""
     topo = normalize_topology(topology)
     nq = G.number_of_nodes()
-    patch_cap = max(2, long_range_columns * (1 if topo == "1D" else long_range_rows))
-    part = partition_graph_for_ace(G, topology=topo, patch_size=patch_cap)
+    geom = plan_ace_geometry(
+        nq=nq,
+        topology=topo,
+        lrc=long_range_columns,
+        lrr=long_range_rows,
+        ace_layout=ace_layout,
+        max_patch_qb=max_patch_qb,
+    )
+    eff_lrc = geom["lrc"]
+    eff_lrr = geom["lrr"]
+    is_1d = geom["is_1d_chain"]
+    part = partition_graph_for_ace(G, topology=topo, patch_size=geom["patch_size"])
     perm = part["perm"]
     inv_perm = part["inv_perm"]
 
@@ -865,15 +1129,18 @@ def run_ace_qrack(
     t0 = time.perf_counter()
     ace = make_qrack_ace(
         qubit_count=nq,
-        long_range_columns=long_range_columns,
-        long_range_rows=long_range_rows,
-        is_1d_chain=(topo == "1D"),
+        long_range_columns=eff_lrc,
+        long_range_rows=eff_lrr,
+        is_1d_chain=is_1d,
         is_torus=False,
         is_error_detection=False,
         use_crossbars=False,
         is_opencl=is_opencl,
         sdrp=sdrp,
     )
+    actual_patch_sizes = [int(s.num_qubits()) for s in getattr(ace, "sim", [])]
+    ace_num_patches = len(actual_patch_sizes) if actual_patch_sizes else geom["est_patches"]
+    ace_max_patch_qb = max(actual_patch_sizes) if actual_patch_sizes else geom["est_max_patch_qb"]
     n_rzz = apply_lrqaoa_circuit(
         ace,
         relabeled_edges,
@@ -918,8 +1185,13 @@ def run_ace_qrack(
         "delta": float(delta_gamma),
         "delta_beta": float(delta_gamma if delta_beta is None else delta_beta),
         "sdrp": float(sdrp or 0.0),
-        "ace_lrc": int(long_range_columns),
-        "ace_lrr": int(long_range_rows),
+        "ace_lrc": int(eff_lrc),
+        "ace_lrr": int(eff_lrr),
+        "ace_is_1d_chain": bool(is_1d),
+        "ace_layout": geom["ace_layout"],
+        "ace_num_patches": int(ace_num_patches),
+        "ace_max_patch_qb": int(ace_max_patch_qb),
+        "ace_clamped": bool(geom["clamped"]),
         "partition_method": part["method"],
         "partition_cut_edges": part["cut_edges"],
         "partition_cut_fraction": part["cut_fraction"],

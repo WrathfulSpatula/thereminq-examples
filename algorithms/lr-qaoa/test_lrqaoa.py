@@ -348,3 +348,94 @@ def test_worker_sentinel_parsing_with_stdout_noise(monkeypatch):
     assert "libclblast.so.1" in err_rec["error"]
     assert "some stdout clue" in err_rec["error"]
 
+
+def test_plan_resource_profile_and_ace_geometry_guard():
+    # Mock 12-core A100 40G profile -> 11 workers, gpu_ultra, max_patch_qb=20
+    a100 = {
+        "cpu_logical_cores": 12,
+        "ram_total_mb": 85477.0,
+        "ram_available_mb": 81000.0,
+        "has_gpu": True,
+        "vram_total_mb": 40960.0,
+        "gpus": [{"name": "NVIDIA A100-SXM4-40GB", "vram_total_mb": 40960.0, "vram_free_mb": 40400.0}],
+    }
+    p_a100 = qr.plan_resource_profile(hw=a100, quick_demo=False)
+    assert p_a100["tier"] == "gpu_ultra"
+    assert p_a100["recommended_workers"] == 11
+    assert p_a100["max_patch_qb"] == 20
+    assert p_a100["ace_lrc_nl"] == 12
+
+    # Mock 12-core L4 24G profile -> 11 workers, gpu_high
+    l4 = {
+        "cpu_logical_cores": 12,
+        "ram_total_mb": 54229.0,
+        "ram_available_mb": 52000.0,
+        "has_gpu": True,
+        "vram_total_mb": 23034.0,
+        "gpus": [{"name": "NVIDIA L4", "vram_total_mb": 23034.0, "vram_free_mb": 22500.0}],
+    }
+    p_l4 = qr.plan_resource_profile(hw=l4, quick_demo=False)
+    assert p_l4["tier"] == "gpu_high"
+    assert p_l4["recommended_workers"] == 11
+
+    # Mock CPU-only 4-core host -> cpu_mid, max_patch_qb=16
+    cpu_hw = {
+        "cpu_logical_cores": 4,
+        "ram_total_mb": 16384.0,
+        "ram_available_mb": 12000.0,
+        "has_gpu": False,
+        "vram_total_mb": None,
+        "gpus": [],
+    }
+    p_cpu = qr.plan_resource_profile(hw=cpu_hw, quick_demo=False)
+    assert p_cpu["tier"] == "cpu_mid"
+    assert p_cpu["use_gpu"] is False
+    assert p_cpu["recommended_workers"] == 3
+    assert p_cpu["max_patch_qb"] == 16
+
+    # Verify 156Q (4,4) 2D request is clamped well below 36Q explosion
+    g_2d = qr.plan_ace_geometry(nq=156, topology="NL", lrc=4, lrr=4, ace_layout="2d", max_patch_qb=20)
+    assert g_2d["clamped"] is True
+    assert g_2d["est_max_patch_qb"] <= 20
+
+    # Verify NL "auto" aligns to 1d_partitioned
+    g_auto = qr.plan_ace_geometry(nq=156, topology="NL", lrc=10, lrr=4, ace_layout="auto", max_patch_qb=20)
+    assert g_auto["is_1d_chain"] is True
+    assert g_auto["ace_layout"] == "1d_partitioned"
+    assert g_auto["est_max_patch_qb"] == 12
+
+
+@pytest.mark.skipif(not _has_upstream_dataset(), reason="Upstream dataset not cloned")
+def test_parallel_run_sweep_156q_nl_ace(tmp_path: Path):
+    jsonl = tmp_path / "sweep_156.jsonl"
+    cfgs = [
+        dict(
+            topology="NL", nl_key="Heron-r2", p=p_val, delta=1.0, backend="ace",
+            shots=32, ace_lrc=10, ace_lrr=1, ace_layout="1d_partitioned",
+            ace_max_patch_qb=16, device=-1,
+        )
+        for p_val in (3, 5)
+    ]
+    stats = wk.run_sweep_with_stats(
+        cfgs,
+        out_jsonl=jsonl,
+        timeout_s=60.0,
+        workers=2,
+        use_gpu=False,
+        progress=True,
+        progress_label="test-156Q",
+    )
+    rows = stats["rows"]
+    assert len(rows) == 2
+    assert stats["workers_used"] == 2
+    assert stats["batch_wall_s"] < 30.0
+    assert [r["p"] for r in rows] == [3, 5]  # deterministic original order
+    for rec in rows:
+        assert rec["status"] == "ok", rec
+        assert rec["ace_is_1d_chain"] is True
+        assert rec["ace_max_patch_qb"] <= 14
+        assert rec["r_shots"] > 0.60
+    persisted = io.load_jsonl(jsonl)
+    assert len(persisted) == 2
+
+

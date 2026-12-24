@@ -12,6 +12,7 @@ and recorded as structured JSONL rows so prior results are never lost.
 from __future__ import annotations
 
 import argparse
+import concurrent.futures
 import datetime as dt
 import json
 import os
@@ -57,6 +58,11 @@ def _set_pre_import_env(args: argparse.Namespace) -> dict[str, str]:
         os.environ["QRACK_QUNIT_SEPARABILITY_THRESHOLD"] = val
         applied["QRACK_QBDT_SEPARABILITY_THRESHOLD"] = val
         applied["QRACK_QUNIT_SEPARABILITY_THRESHOLD"] = val
+    if getattr(args, "omp_threads", None) is not None and int(args.omp_threads) > 0:
+        t_val = str(int(args.omp_threads))
+        for k in ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS", "NUMEXPR_NUM_THREADS"):
+            os.environ[k] = t_val
+            applied[k] = t_val
     os.environ.setdefault("QRACK_DISABLE_QUNIT_FIDELITY_GUARD", "1")
     return applied
 
@@ -98,6 +104,9 @@ def _build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--max-alloc-mb", type=int, default=None)
     ap.add_argument("--ace-lrc", type=int, default=4, help="QrackAceBackend long_range_columns")
     ap.add_argument("--ace-lrr", type=int, default=4, help="QrackAceBackend long_range_rows")
+    ap.add_argument("--ace-layout", choices=["auto", "1d_partitioned", "2d"], default="auto", help="ACE layout strategy")
+    ap.add_argument("--ace-max-patch-qb", type=int, default=20, help="Hard upper cap on ACE patch qubit count")
+    ap.add_argument("--omp-threads", type=int, default=None, help="Pin OMP/BLAS threads per worker before import")
     ap.add_argument("--workers", type=int, default=1, help="Parallel workers (lightcone backend)")
     ap.add_argument("--dataset-dir", type=str, default=None)
     ap.add_argument("--out-jsonl", type=str, default=None, help="Append telemetry row JSONL path")
@@ -174,6 +183,8 @@ def run_worker_cli(argv: Sequence[str] | None = None) -> int:
                 shots=args.shots,
                 long_range_columns=args.ace_lrc,
                 long_range_rows=args.ace_lrr,
+                ace_layout=args.ace_layout,
+                max_patch_qb=args.ace_max_patch_qb,
                 sdrp=args.sdrp if args.sdrp > 0.0 else None,
                 is_opencl=is_opencl,
                 normalize_weights=norm_w,
@@ -249,6 +260,9 @@ def dispatch_worker_point(
     max_alloc_mb: int | None = None,
     ace_lrc: int = 4,
     ace_lrr: int = 4,
+    ace_layout: str = "auto",
+    ace_max_patch_qb: int = 20,
+    omp_threads: int | None = None,
     workers: int = 1,
     dataset_dir: Path | str | None = None,
     out_jsonl: Path | str | None = None,
@@ -273,10 +287,14 @@ def dispatch_worker_point(
         "--shots", str(int(shots)),
         "--ace-lrc", str(int(ace_lrc)),
         "--ace-lrr", str(int(ace_lrr)),
+        "--ace-layout", str(ace_layout),
+        "--ace-max-patch-qb", str(int(ace_max_patch_qb)),
         "--workers", str(int(workers)),
         "--sign-parity", str(float(sign_parity)),
         "--seed", str(int(seed)),
     ]
+    if omp_threads is not None and int(omp_threads) > 0:
+        cmd += ["--omp-threads", str(int(omp_threads))]
     if nq is not None:
         cmd += ["--nq", str(int(nq))]
     if nl_key is not None:
@@ -386,27 +404,178 @@ def dispatch_worker_point(
     return rec
 
 
-def run_sweep(
+def _task_priority_cost(cfg: dict[str, Any]) -> tuple[float, int, int]:
+    """LPT priority key: schedule deepest/widest/highest-memory tasks first."""
+    topo = str(cfg.get("topology", "1D")).upper()
+    nq = int(cfg.get("nq") or (156 if topo in {"NL", "HE", "SQ"} else 100))
+    p = max(1, int(cfg.get("p") or 1))
+    backend_w = {"lightcone": 4, "ace": 3, "exact": 2, "sdrp": 2}.get(str(cfg.get("backend", "")).lower(), 1)
+    return (float(backend_w * nq * p), nq, p)
+
+
+def run_sweep_with_stats(
     configs: Sequence[dict[str, Any]],
-    out_jsonl: Path | str,
+    out_jsonl: Path | str | None = None,
     out_parquet: Path | str | None = None,
     timeout_s: float | None = 600.0,
-) -> list[dict[str, Any]]:
-    """Run a sequence of benchmark point dicts sequentially in isolated workers."""
-    results: list[dict[str, Any]] = []
-    for cfg in configs:
-        rec = dispatch_worker_point(
-            out_jsonl=out_jsonl,
+    workers: int = 0,
+    mem_budget_mb: float | None = None,
+    use_gpu: bool | None = None,
+    progress: bool = True,
+    progress_label: str = "sweep",
+) -> dict[str, Any]:
+    """Run benchmark configs via a memory-gated LPT parallel subprocess pool.
+
+    Each child runs in an isolated ``worker_lrqaoa.py`` process with ``out_jsonl=None``;
+    the coordinator thread appends completed JSONL records atomically so concurrent
+    results never interleave, and returns rows in the original input order.
+    """
+    import lrqaoa_io as io  # noqa: PLC0415
+    import lrqaoa_qrack as qr  # noqa: PLC0415
+
+    total = len(configs)
+    if total == 0:
+        return {
+            "rows": [],
+            "workers_used": 0,
+            "batch_wall_s": 0.0,
+            "sum_task_wall_s": 0.0,
+            "parallel_speedup": 1.0,
+        }
+
+    prof = qr.plan_resource_profile(force_cpu=(use_gpu is False))
+    eff_gpu = prof["use_gpu"] if use_gpu is None else bool(use_gpu)
+    eff_budget = float(mem_budget_mb) if mem_budget_mb is not None else float(prof["effective_budget_mb"])
+    n_workers = int(workers) if int(workers) > 0 else int(prof["recommended_workers"])
+    n_workers = max(1, min(n_workers, total))
+
+    # Build LPT-ordered queue preserving original index.
+    queue: list[dict[str, Any]] = []
+    for idx, cfg in enumerate(configs):
+        cfg_copy = dict(cfg)
+        est_mb = qr.estimate_task_memory_mb(cfg_copy, use_gpu=eff_gpu)
+        prio = _task_priority_cost(cfg_copy)
+        queue.append({"order_idx": idx, "cfg": cfg_copy, "est_mb": est_mb, "prio": prio})
+    queue.sort(key=lambda item: item["prio"], reverse=True)
+
+    results_by_idx: dict[int, dict[str, Any]] = {}
+    in_flight: dict[concurrent.futures.Future[dict[str, Any]], tuple[int, float, dict[str, Any]]] = {}
+    in_flight_mem = 0.0
+    sum_task_wall_s = 0.0
+    done_count = 0
+    t_start = time.perf_counter()
+    last_print = 0.0
+
+    def _submit_one(executor: concurrent.futures.ThreadPoolExecutor, item: dict[str, Any]) -> concurrent.futures.Future[dict[str, Any]]:
+        c = dict(item["cfg"])
+        c.pop("out_jsonl", None)
+        c.pop("out_parquet", None)
+        if n_workers > 1 and "omp_threads" not in c:
+            c["omp_threads"] = 1
+        return executor.submit(
+            dispatch_worker_point,
+            out_jsonl=None,
             timeout_s=timeout_s,
-            **cfg,
+            **c,
         )
-        results.append(rec)
-    if out_parquet is not None:
+
+    if progress:
+        print(
+            f"[{progress_label}] Dispatching {total} task(s) across workers={n_workers} "
+            f"(mem_budget={eff_budget:.0f} MiB, gpu={eff_gpu})",
+            flush=True,
+        )
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=n_workers) as pool:
+        while queue or in_flight:
+            dispatched = True
+            while queue and len(in_flight) < n_workers and dispatched:
+                dispatched = False
+                for q_idx, cand in enumerate(queue):
+                    est_mb = float(cand["est_mb"])
+                    if (in_flight_mem + est_mb <= eff_budget) or len(in_flight) == 0:
+                        item = queue.pop(q_idx)
+                        fut = _submit_one(pool, item)
+                        in_flight[fut] = (int(item["order_idx"]), est_mb, item["cfg"])
+                        in_flight_mem += est_mb
+                        dispatched = True
+                        break
+            if not in_flight:
+                break
+            done, _ = concurrent.futures.wait(
+                list(in_flight.keys()),
+                return_when=concurrent.futures.FIRST_COMPLETED,
+            )
+            for fut in done:
+                order_idx, est_mb, cfg_used = in_flight.pop(fut)
+                in_flight_mem = max(0.0, in_flight_mem - est_mb)
+                rec = fut.result()
+                results_by_idx[order_idx] = rec
+                sum_task_wall_s += float(rec.get("wall_time_s") or 0.0)
+                done_count += 1
+                if out_jsonl is not None:
+                    io.append_jsonl(out_jsonl, rec)
+                now = time.perf_counter()
+                if progress and (total <= 12 or done_count == total or (now - last_print) >= 1.5 or rec.get("status") != "ok"):
+                    tag = cfg_used.get("nl_key") or f"{cfg_used.get('nq')}Q"
+                    print(
+                        f"[{progress_label}] {done_count}/{total} ({100.0 * done_count / total:5.1f}%) "
+                        f"elapsed={now - t_start:.1f}s in_flight={len(in_flight)} "
+                        f"{cfg_used.get('backend')}({cfg_used.get('topology')},{tag},p={cfg_used.get('p')}) "
+                        f"status={rec.get('status')} t={rec.get('wall_time_s')}s",
+                        flush=True,
+                    )
+                    last_print = now
+
+    batch_wall_s = time.perf_counter() - t_start
+    speedup = sum_task_wall_s / max(batch_wall_s, 1e-9)
+    if progress:
+        print(
+            f"[{progress_label}] Done: {total} task(s), workers={n_workers}, "
+            f"batch_wall={batch_wall_s:.2f}s, sum_task_wall={sum_task_wall_s:.2f}s, "
+            f"parallel_speedup={speedup:.2f}x",
+            flush=True,
+        )
+
+    if out_parquet is not None and out_jsonl is not None:
         try:
             jsonl_to_parquet(out_jsonl, out_parquet)
         except Exception as exc:
             print(f"[worker_lrqaoa] Warning: parquet export failed: {exc}", file=sys.stderr)
-    return results
+
+    ordered_rows = [results_by_idx[i] for i in range(total)]
+    return {
+        "rows": ordered_rows,
+        "workers_used": n_workers,
+        "batch_wall_s": round(batch_wall_s, 4),
+        "sum_task_wall_s": round(sum_task_wall_s, 4),
+        "parallel_speedup": round(speedup, 3),
+    }
+
+
+def run_sweep(
+    configs: Sequence[dict[str, Any]],
+    out_jsonl: Path | str | None = None,
+    out_parquet: Path | str | None = None,
+    timeout_s: float | None = 600.0,
+    workers: int = 0,
+    mem_budget_mb: float | None = None,
+    use_gpu: bool | None = None,
+    progress: bool = True,
+    progress_label: str = "sweep",
+) -> list[dict[str, Any]]:
+    """Run benchmark configs in parallel (auto-scaled) and return rows in input order."""
+    return run_sweep_with_stats(
+        configs,
+        out_jsonl=out_jsonl,
+        out_parquet=out_parquet,
+        timeout_s=timeout_s,
+        workers=workers,
+        mem_budget_mb=mem_budget_mb,
+        use_gpu=use_gpu,
+        progress=progress,
+        progress_label=progress_label,
+    )["rows"]
 
 
 if __name__ == "__main__":
