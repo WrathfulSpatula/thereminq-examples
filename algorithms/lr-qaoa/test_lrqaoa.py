@@ -562,6 +562,7 @@ def test_notebook_preflight_patches_and_120q_sq_overlay(tmp_path: Path):
     assert "RUSTICL_ENABLE" in c0
     assert "QRACK_OCL_DEFAULT_DEVICE" in c0
     assert "if AUTO_SCALE:" in c0
+    assert "sys.modules.pop(_mod, None)" in c0
 
     c4 = "".join(nb.cells[5].source)
     assert "wk.run_sweep(" in c4
@@ -579,11 +580,13 @@ def test_notebook_preflight_patches_and_120q_sq_overlay(tmp_path: Path):
     assert "ace_shots =" in c8
 
     c11 = "".join(nb.cells[12].source)
+    assert "importlib.reload(qi)" in c11
     assert "run_ising_benchmark_suite_with_stats" in c11
     assert "workers=PLANNED_WORKERS" in c11
     assert "mem_budget_mb=EFFECTIVE_BUDGET_MB" in c11
 
     c14 = "".join(nb.cells[15].source)
+    assert "importlib.reload(viz)" in c14
     assert "TELEMETRY_PARQUET" in c14
     assert "deduplicate_telemetry_rows" in c14
 
