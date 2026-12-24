@@ -17,7 +17,8 @@ import matplotlib
 
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
-import numpy as np
+
+from lrqaoa_io import deduplicate_telemetry_rows
 
 DARK_BG = "#0f1117"
 PANEL_BG = "#161b26"
@@ -28,13 +29,16 @@ MUTED_COLOR = "#9aa4b2"
 COLORS = {
     "exact": "#38bdf8",
     "lightcone": "#22d3ee",
+    "lightcone_0.75": "#06b6d4",
     "ace": "#a78bfa",
+    "ace_0.75": "#f59e0b",
     "sdrp_0.0": "#38bdf8",
     "sdrp_0.05": "#34d399",
     "sdrp_0.1": "#fbbf24",
     "sdrp_0.2": "#fb923c",
     "sdrp_0.3": "#f87171",
     "ising": "#4ade80",
+    "ising_cpu": "#86efac",
     "ibm_pittsburgh": "#60a5fa",
     "ibm_boston": "#818cf8",
     "ibm_miami": "#c084fc",
@@ -89,8 +93,18 @@ def _rows_for(
         if nl_key is not None and r.get("nl_key") != nl_key:
             continue
         out.append(r)
-    out.sort(key=lambda x: (int(x.get("p", 0)), float(x.get("sdrp", 0.0))))
+    out.sort(key=lambda x: (int(x.get("p", 0)), float(x.get("delta") or 0.0), float(x.get("sdrp", 0.0))))
     return out
+
+
+def _group_by_delta(rows: Sequence[Mapping[str, Any]]) -> dict[float, list[Mapping[str, Any]]]:
+    groups: dict[float, list[Mapping[str, Any]]] = {}
+    for r in rows:
+        d = round(float(r.get("delta") if r.get("delta") is not None else 1.0), 2)
+        groups.setdefault(d, []).append(r)
+    for grp in groups.values():
+        grp.sort(key=lambda x: int(x.get("p", 0)))
+    return groups
 
 
 def plot_1d_nl_depth_scaling(
@@ -99,15 +113,16 @@ def plot_1d_nl_depth_scaling(
     baselines: Mapping[str, Mapping[str, Any]] | None = None,
     out_path: Path | str = "fig1_1d_nl_depth_scaling.png",
 ) -> Path:
-    """Figure 1: 1D-Chain 100Q & NL 156Q HE (+ 120Q SQ) r vs. p."""
-    lc_rows = list(lightcone_rows or [])
+    """Figure 1: 1D-Chain 100Q & NL 156Q HE (+ 120Q SQ) r vs. p (deduplicated, dual-delta NL)."""
+    tel = deduplicate_telemetry_rows(telemetry_rows)
+    lc_rows = deduplicate_telemetry_rows(lightcone_rows) if lightcone_rows else tel
     base = baselines or {}
 
-    fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(13.5, 5.2), sharey=False)
+    fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(13.8, 5.4), sharey=False)
     _apply_dark_style(fig, [ax1, ax2])
 
     # Panel A: 1D-Chain 100Q
-    lc_1d = _rows_for(lc_rows or telemetry_rows, "1D", nq=100, backend="lightcone")
+    lc_1d = _rows_for(lc_rows, "1D", nq=100, backend="lightcone")
     if lc_1d:
         ax1.plot(
             [r["p"] for r in lc_1d],
@@ -118,7 +133,7 @@ def plot_1d_nl_depth_scaling(
             markersize=5,
             label="Exact Light-Cone (PyQrack)",
         )
-    ace_1d = _rows_for(telemetry_rows, "1D", nq=100, backend="ace")
+    ace_1d = _rows_for(tel, "1D", nq=100, backend="ace")
     if ace_1d:
         ax1.plot(
             [r["p"] for r in ace_1d],
@@ -142,46 +157,58 @@ def plot_1d_nl_depth_scaling(
     ax1.set_title("1D-Chain 100Q: r vs. LR-QAOA Depth p")
     ax1.set_xlabel("Depth p")
     ax1.set_ylabel("Approximation Ratio r")
-    ax1.set_ylim(0.45, 1.02)
+    ax1.set_ylim(0.30, 1.02)
     ax1.legend(loc="lower right", fontsize=8, facecolor=PANEL_BG, edgecolor=GRID_COLOR, labelcolor=TEXT_COLOR)
 
-    # Panel B: NL 156Q HE (+ 120Q SQ)
-    lc_nl = _rows_for(lc_rows or telemetry_rows, "NL", nq=156, backend="lightcone")
-    if lc_nl:
+    # Panel B: NL 156Q HE (+ 120Q SQ), split by delta so 1.0 and 0.75 do not zig-zag
+    lc_nl_by_d = _group_by_delta(_rows_for(lc_rows, "NL", nq=156, backend="lightcone"))
+    for d_val in sorted(lc_nl_by_d.keys()):
+        grp = lc_nl_by_d[d_val]
+        col = COLORS["lightcone_0.75"] if abs(d_val - 0.75) < 0.05 else COLORS["lightcone"]
+        ls = "-." if abs(d_val - 0.75) < 0.05 else "-"
         ax2.plot(
-            [r["p"] for r in lc_nl],
-            [r["r_exact"] for r in lc_nl],
-            "-o",
-            color=COLORS["lightcone"],
+            [r["p"] for r in grp],
+            [r["r_exact"] for r in grp],
+            linestyle=ls,
+            marker="o",
+            color=col,
             linewidth=2.0,
             markersize=5,
-            label="Exact Light-Cone 156Q HE",
+            label=f"Exact LC 156Q HE (delta={d_val:.2f})",
         )
-    ace_nl = _rows_for(telemetry_rows, "NL", nq=156, backend="ace")
-    if ace_nl:
+
+    ace_nl_by_d = _group_by_delta(_rows_for(tel, "NL", nq=156, backend="ace"))
+    for d_val in sorted(ace_nl_by_d.keys()):
+        grp = ace_nl_by_d[d_val]
+        col = COLORS["ace_0.75"] if abs(d_val - 0.75) < 0.05 else COLORS["ace"]
+        ls = "-." if abs(d_val - 0.75) < 0.05 else "-"
         ax2.plot(
-            [r["p"] for r in ace_nl],
-            [r["r_shots"] for r in ace_nl],
-            "-s",
-            color=COLORS["ace"],
+            [r["p"] for r in grp],
+            [r["r_shots"] for r in grp],
+            linestyle=ls,
+            marker="s",
+            color=col,
             linewidth=1.8,
             markersize=4,
-            label="QrackAceBackend 156Q HE",
+            label=f"ACE 156Q HE (delta={d_val:.2f})",
         )
-    ace_sq = _rows_for(telemetry_rows, "NL", nq=120, backend="ace")
-    if ace_sq:
+
+    ace_sq_by_d = _group_by_delta(_rows_for(tel, "NL", nq=120, backend="ace"))
+    for d_val in sorted(ace_sq_by_d.keys()):
+        grp = ace_sq_by_d[d_val]
         ax2.plot(
-            [r["p"] for r in ace_sq],
-            [r["r_shots"] for r in ace_sq],
+            [r["p"] for r in grp],
+            [r["r_shots"] for r in grp],
             "-^",
             color=COLORS["sdrp_0.05"],
             linewidth=1.6,
             markersize=4,
-            label="QrackAceBackend 120Q SQ",
+            label=f"ACE 120Q SQ (delta={d_val:.2f})",
         )
+
     for key, label, col in (
-        ("ibm_boston_156_HE", "ibm_boston 156Q HE (peak r=0.835 @ p=25)", COLORS["ibm_boston"]),
-        ("ibm_miami_120_SQ", "ibm_miami 120Q SQ (peak r=0.661)", COLORS["ibm_miami"]),
+        ("ibm_boston_156_HE", "ibm_boston 156Q HE (delta=0.75, peak=0.835)", COLORS["ibm_boston"]),
+        ("ibm_miami_120_SQ", "ibm_miami 120Q SQ (delta=0.75, peak=0.661)", COLORS["ibm_miami"]),
     ):
         if key in base and base[key]:
             c = base[key]
@@ -192,8 +219,8 @@ def plot_1d_nl_depth_scaling(
     ax2.set_title("Native Layout (156Q HE / 120Q SQ): r vs. p")
     ax2.set_xlabel("Depth p")
     ax2.set_ylabel("Approximation Ratio r")
-    ax2.set_ylim(0.45, 1.02)
-    ax2.legend(loc="lower right", fontsize=8, facecolor=PANEL_BG, edgecolor=GRID_COLOR, labelcolor=TEXT_COLOR)
+    ax2.set_ylim(0.30, 1.02)
+    ax2.legend(loc="lower right", fontsize=7.5, facecolor=PANEL_BG, edgecolor=GRID_COLOR, labelcolor=TEXT_COLOR)
 
     fig.suptitle("Figure 1: Bounded-Degree LR-QAOA Depth Scaling (PyQrack vs. IBM Heron)", color=TEXT_COLOR, fontsize=12)
     fig.tight_layout(rect=[0, 0, 1, 0.94])
@@ -206,18 +233,19 @@ def plot_fc15_sdrp_calibration(
     out_path: Path | str = "fig2_fc15_sdrp_calibration.png",
 ) -> Path:
     """Figure 2: FC 15Q Calibration -- exact PyQrack, SDRP family, H1-1E, and IonQ Forte."""
+    tel = deduplicate_telemetry_rows(telemetry_rows)
     base = baselines or {}
     fig, ax = plt.subplots(figsize=(9.0, 5.2))
     _apply_dark_style(fig, [ax])
 
-    exact_fc = _rows_for(telemetry_rows, "FC", nq=15, backend="exact")
+    exact_fc = _rows_for(tel, "FC", nq=15, backend="exact")
     if exact_fc:
         ys = [r["r_exact"] if r.get("r_exact") is not None else r["r_shots"] for r in exact_fc]
-        ax.plot([r["p"] for r in exact_fc], ys, "-o", color=COLORS["exact"], linewidth=2.2, label="PyQrack Exact (SDRP=0.0)")
+        ax.plot([r["p"] for r in exact_fc], ys, "-o", color=COLORS["exact"], linewidth=2.2, label="PyQrack Exact E[r] (SDRP=0.0)")
 
     # Group SDRP sweeps by threshold
     sdrp_groups: dict[float, list[Mapping[str, Any]]] = {}
-    for r in telemetry_rows:
+    for r in tel:
         if r.get("status") not in (None, "ok"):
             continue
         if r.get("topology") == "FC" and int(r.get("nq", -1)) == 15 and r.get("backend") == "sdrp":
@@ -227,7 +255,7 @@ def plot_fc15_sdrp_calibration(
         grp = sorted(sdrp_groups[s_val], key=lambda x: int(x["p"]))
         col = COLORS.get(f"sdrp_{s_val}", "#fbbf24")
         ys = [r["r_exact"] if r.get("r_exact") is not None else r["r_shots"] for r in grp]
-        ax.plot([r["p"] for r in grp], ys, "-s", color=col, linewidth=1.6, markersize=4, label=f"PyQrack SDRP={s_val}")
+        ax.plot([r["p"] for r in grp], ys, "-s", color=col, linewidth=1.6, markersize=4, label=f"PyQrack E[r] SDRP={s_val}")
 
     for key, label, col in (
         ("qasm_15_FC", "qasm_simulator (upstream)", COLORS["qasm"]),
@@ -254,6 +282,7 @@ def plot_fc_width_scaling(
     out_path: Path | str = "fig3_fc_width_scaling.png",
 ) -> Path:
     """Figure 3: FC Width Scaling (5Q-93Q), log-scale r_eff vs. N_q."""
+    tel = deduplicate_telemetry_rows(telemetry_rows)
     base = baselines or {}
     i_rows = list(ising_rows or [])
     fig, ax = plt.subplots(figsize=(9.5, 5.4))
@@ -268,7 +297,7 @@ def plot_fc_width_scaling(
                 continue
             if r.get("backend") not in backend_match:
                 continue
-            val = r.get("r_eff")
+            val = r.get("r_eff_exact") if r.get("r_eff_exact") is not None else r.get("r_eff")
             if val is None or val <= 0:
                 continue
             n = int(r["nq"])
@@ -279,11 +308,10 @@ def plot_fc_width_scaling(
             ys = [best[n] for n in xs]
             ax.plot(xs, ys, f"-{marker}", color=color, linewidth=1.8, markersize=6, label=label)
 
-    _scatter_best(telemetry_rows, {"exact"}, "PyQrack Exact", COLORS["exact"], "o")
-    _scatter_best(telemetry_rows, {"ace", "sdrp"}, "PyQrack ACE / SDRP", COLORS["ace"], "s")
+    _scatter_best(tel, {"exact"}, "PyQrack Exact (r_eff_exact)", COLORS["exact"], "o")
+    _scatter_best(tel, {"ace", "sdrp"}, "PyQrack ACE / SDRP", COLORS["ace"], "s")
     _scatter_best(i_rows, {"pyqrackising_maxcut_tfim", "pyqrackising_spin_glass_solver"}, "PyQrackIsing (classical ref)", COLORS["ising"], "D")
 
-    # Hardware reference curves stored as {nq: r_eff} or list of (nq, r_eff)
     hw_series = base.get("fc_width_series", {})
     for name, style_key, marker in (
         ("quantinuum_helios_1", "helios", "^"),
@@ -322,18 +350,29 @@ def plot_wall_clock_reality_check(
     out_path: Path | str = "fig4_wall_clock_reality.png",
 ) -> Path:
     """Figure 4: Wall-Clock Reality Check -- log-log runtime (s) vs. r_eff."""
+    tel = deduplicate_telemetry_rows(telemetry_rows)
     i_rows = list(ising_rows or [])
     fig, ax = plt.subplots(figsize=(9.5, 5.4))
     _apply_dark_style(fig, [ax])
 
-    def _plot_pts(rows: Sequence[Mapping[str, Any]], backends: set[str], label: str, color: str, marker: str, ms_key: str | None = None) -> None:
+    def _plot_pts(
+        rows: Sequence[Mapping[str, Any]],
+        backends: set[str],
+        label: str,
+        color: str,
+        marker: str,
+        ms_key: str | None = None,
+        gpu_filter: bool | None = None,
+    ) -> None:
         xs, ys = [], []
         for r in rows:
             if r.get("status") not in (None, "ok"):
                 continue
             if r.get("backend") not in backends:
                 continue
-            reff = r.get("r_eff")
+            if gpu_filter is not None and bool(r.get("used_gpu", False)) is not gpu_filter:
+                continue
+            reff = r.get("r_eff_exact") if r.get("r_eff_exact") is not None else r.get("r_eff")
             t_s = (float(r[ms_key]) / 1000.0) if (ms_key and ms_key in r) else r.get("wall_time_s")
             if reff is None or t_s is None or reff <= 0 or t_s <= 0:
                 continue
@@ -342,9 +381,11 @@ def plot_wall_clock_reality_check(
         if xs:
             ax.scatter(xs, ys, s=48, color=color, marker=marker, alpha=0.85, label=label, edgecolors=DARK_BG, linewidth=0.6)
 
-    _plot_pts(telemetry_rows, {"exact", "lightcone"}, "PyQrack Exact / Light-Cone", COLORS["exact"], "o")
-    _plot_pts(telemetry_rows, {"ace", "sdrp"}, "PyQrack ACE / SDRP", COLORS["ace"], "s")
-    _plot_pts(i_rows, {"pyqrackising_maxcut_tfim", "pyqrackising_spin_glass_solver"}, "PyQrackIsing (classical ref)", COLORS["ising"], "D", ms_key="wall_time_ms")
+    _plot_pts(tel, {"exact", "lightcone"}, "PyQrack Exact / Light-Cone", COLORS["exact"], "o")
+    _plot_pts(tel, {"ace", "sdrp"}, "PyQrack ACE / SDRP", COLORS["ace"], "s")
+    ising_set = {"pyqrackising_maxcut_tfim", "pyqrackising_spin_glass_solver"}
+    _plot_pts(i_rows, ising_set, "PyQrackIsing (GPU)", COLORS["ising"], "D", ms_key="wall_time_ms", gpu_filter=True)
+    _plot_pts(i_rows, ising_set, "PyQrackIsing (CPU)", COLORS["ising_cpu"], "^", ms_key="wall_time_ms", gpu_filter=False)
 
     # Hardware wall-clock reference markers from plan Phase 5
     ax.axvline(0.5, color=COLORS["ibm_boston"], linestyle="--", linewidth=1.2, alpha=0.8, label="IBM Heron (~0.5 s / 1k shots)")

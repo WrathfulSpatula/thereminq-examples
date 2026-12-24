@@ -300,6 +300,7 @@ def test_launcher_notebook_and_viz(tmp_path: Path):
 
     nb = nbformat.read(HERE / "lr_qaoa_benchmark.ipynb", as_version=4)
     nbformat.validate(nb)
+    assert "colab-badge.svg" not in "".join(nb.cells[0].source)
 
     # Render all 4 figures with representative telemetry rows
     tel = [
@@ -437,5 +438,62 @@ def test_parallel_run_sweep_156q_nl_ace(tmp_path: Path):
         assert rec["r_shots"] > 0.60
     persisted = io.load_jsonl(jsonl)
     assert len(persisted) == 2
+
+
+def test_r_eff_exact_vs_shots_and_dedup():
+    G5, _, mc5 = io.make_1d_chain_graph(5, seed=3)
+    res = qr.run_exact_qrack(G5, mc5, p=3, delta_gamma=1.0, shots=200, is_opencl=False)
+    assert "r_eff_exact" in res and "r_eff_shots" in res
+    assert res["r_eff"] == res["r_eff_exact"]
+    assert res["r_eff_shots"] is not None
+
+    rows = [
+        {"topology": "1D", "nq": 5, "nl_key": None, "p": 3, "delta": 1.0, "backend": "exact", "sdrp": 0.0, "status": "ok", "r_exact": 0.80},
+        {"topology": "1D", "nq": 5, "nl_key": None, "p": 3, "delta": 1.0, "backend": "exact", "sdrp": 0.0, "status": "error", "r_exact": None},
+        {"topology": "1D", "nq": 5, "nl_key": None, "p": 3, "delta": 1.0, "backend": "exact", "sdrp": 0.0, "status": "ok", "r_exact": 0.827},
+        {"topology": "1D", "nq": 5, "nl_key": None, "p": 3, "delta": 1.0, "backend": "exact", "sdrp": 0.0, "status": "timeout", "r_exact": None},
+    ]
+    dedup = io.deduplicate_telemetry_rows(rows)
+    assert len(dedup) == 1
+    assert dedup[0]["status"] == "ok"
+    assert math.isclose(dedup[0]["r_exact"], 0.827, abs_tol=1e-9)
+
+
+@pytest.mark.skipif(not _has_upstream_dataset(), reason="Upstream dataset not cloned")
+def test_heavy_hex_region_grow_partition_below_25pct():
+    G_he, _, _ = io.load_problem_graph("NL", nl_key="Heron-r2")
+    part = qr.partition_graph_for_ace(G_he, topology="NL", patch_size=13)
+    assert part["cut_fraction"] < 0.25, part
+
+
+@pytest.mark.skipif(not _has_upstream_dataset(), reason="Upstream dataset not cloned")
+def test_light_cone_cpu_gpu_router_and_table2_bulk():
+    G12, _, mc12 = io.make_1d_chain_graph(12, seed=7)
+    res = qr.run_light_cone_qrack(
+        G12, mc12, p=3, delta_gamma=1.0, is_opencl=True, normalize_weights=True, gpu_threshold_qb=20
+    )
+    assert res["status"] == "ok"
+    assert res["gpu_threshold_qb"] == 20
+    assert res["cpu_cones"] == res["unique_cones"]
+    assert res["gpu_cones"] == 0
+    assert res["r_eff_exact"] == res["r_eff"]
+    assert res["r_eff_shots"] is None
+
+    # Verify A100 40G profile caps exact HE light-cone at p=4 (avoids 256 GiB p=5 OOM)
+    a100 = {
+        "cpu_logical_cores": 12,
+        "ram_total_mb": 85477.0,
+        "ram_available_mb": 81000.0,
+        "has_gpu": True,
+        "vram_total_mb": 40960.0,
+        "gpus": [{"name": "NVIDIA A100-SXM4-40GB", "vram_total_mb": 40960.0, "vram_free_mb": 40400.0}],
+    }
+    prof = qr.plan_resource_profile(hw=a100, quick_demo=False)
+    assert prof["lc_he_max_p"] == 4
+    assert prof["max_exact_lc_qubits"] <= 28
+
+    bulk = qr.verify_table2_bulk_lightcone(n_draws=12, seed=42, is_opencl=False)
+    assert abs(bulk["mean_r"] - 0.7668) < 0.035, bulk
+
 
 

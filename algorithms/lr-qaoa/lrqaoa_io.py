@@ -833,3 +833,35 @@ def append_jsonl(path: Path | str, record: Mapping[str, Any]) -> None:
     with open(p, "a", encoding="utf-8") as fh:
         fh.write(json.dumps(dict(record), sort_keys=False) + "\n")
         fh.flush()
+
+
+def deduplicate_telemetry_rows(rows: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
+    """Deduplicate telemetry rows by benchmark key, preferring the latest ``status == 'ok'`` row."""
+    by_key: dict[tuple[Any, ...], dict[str, Any]] = {}
+    order: list[tuple[Any, ...]] = []
+    for row in rows:
+        key = (
+            row.get("topology"),
+            row.get("nq"),
+            row.get("nl_key"),
+            row.get("p"),
+            round(float(row.get("delta") or 0.0), 4),
+            row.get("backend"),
+            round(float(row.get("sdrp") or 0.0), 4),
+            row.get("ace_layout"),
+            row.get("ace_lrc"),
+        )
+        row_d = dict(row)
+        if key not in by_key:
+            by_key[key] = row_d
+            order.append(key)
+        else:
+            prev_ok = by_key[key].get("status") == "ok"
+            curr_ok = row_d.get("status") == "ok"
+            if curr_ok or not prev_ok:
+                by_key[key] = row_d
+                # Move to end so output preserves last-seen order of winning rows.
+                order.remove(key)
+                order.append(key)
+    return [by_key[k] for k in order]
+

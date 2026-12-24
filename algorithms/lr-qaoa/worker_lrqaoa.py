@@ -67,7 +67,11 @@ def _set_pre_import_env(args: argparse.Namespace) -> dict[str, str]:
     return applied
 
 
-def jsonl_to_parquet(jsonl_path: Path | str, parquet_path: Path | str) -> Path:
+def jsonl_to_parquet(
+    jsonl_path: Path | str,
+    parquet_path: Path | str,
+    deduplicate: bool = True,
+) -> Path:
     """Convert a telemetry JSONL log into a Parquet file (requires pandas + pyarrow)."""
     import pandas as pd  # noqa: PLC0415
 
@@ -77,6 +81,10 @@ def jsonl_to_parquet(jsonl_path: Path | str, parquet_path: Path | str) -> Path:
             line = line.strip()
             if line:
                 rows.append(json.loads(line))
+    if deduplicate:
+        import lrqaoa_io as io  # noqa: PLC0415
+
+        rows = io.deduplicate_telemetry_rows(rows)
     out = Path(parquet_path)
     out.parent.mkdir(parents=True, exist_ok=True)
     pd.DataFrame(rows).to_parquet(out, index=False)
@@ -107,6 +115,7 @@ def _build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--ace-layout", choices=["auto", "1d_partitioned", "2d"], default="auto", help="ACE layout strategy")
     ap.add_argument("--ace-max-patch-qb", type=int, default=20, help="Hard upper cap on ACE patch qubit count")
     ap.add_argument("--omp-threads", type=int, default=None, help="Pin OMP/BLAS threads per worker before import")
+    ap.add_argument("--lc-gpu-threshold-qb", type=int, default=20, help="Light-cone qubit threshold for routing to GPU vs CPU")
     ap.add_argument("--workers", type=int, default=1, help="Parallel workers (lightcone backend)")
     ap.add_argument("--dataset-dir", type=str, default=None)
     ap.add_argument("--out-jsonl", type=str, default=None, help="Append telemetry row JSONL path")
@@ -171,6 +180,7 @@ def run_worker_cli(argv: Sequence[str] | None = None) -> int:
                 is_opencl=is_opencl,
                 normalize_weights=norm_w,
                 sign_parity=args.sign_parity,
+                gpu_threshold_qb=args.lc_gpu_threshold_qb,
             )
         elif args.backend == "ace":
             rec = qr.run_ace_qrack(
@@ -263,6 +273,7 @@ def dispatch_worker_point(
     ace_layout: str = "auto",
     ace_max_patch_qb: int = 20,
     omp_threads: int | None = None,
+    lc_gpu_threshold_qb: int = 20,
     workers: int = 1,
     dataset_dir: Path | str | None = None,
     out_jsonl: Path | str | None = None,
@@ -289,6 +300,7 @@ def dispatch_worker_point(
         "--ace-lrr", str(int(ace_lrr)),
         "--ace-layout", str(ace_layout),
         "--ace-max-patch-qb", str(int(ace_max_patch_qb)),
+        "--lc-gpu-threshold-qb", str(int(lc_gpu_threshold_qb)),
         "--workers", str(int(workers)),
         "--sign-parity", str(float(sign_parity)),
         "--seed", str(int(seed)),

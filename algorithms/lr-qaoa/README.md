@@ -115,6 +115,16 @@ Executed end-to-end across all 17 cells of [`lr_qaoa_benchmark.ipynb`](./lr_qaoa
   - *(Note: `FC 15` / `FC 35` timings in `908bbe3` included initial Numba JIT compilation; `run_ising_benchmark_suite` now includes `warmup=True`, and `used_gpu` now checks `pyopencl` availability.)*
 - **Upstream Export & Dashboard:** `Data/pyqrack_exact/5_1D.npy` validated by upstream `scripts/build_site_data.py` (`rc=0`, `1 runs on 33 devices, 0 pending`) and all 4 dashboard PNGs rendered.
 
+### Pre-Flight Audit Notes (Before `QUICK_DEMO = False`)
+
+- **Upstream vs. paper discrepancies flagged by loader:**
+  1. `quantinuum_helios_1/93_FC.npy` evaluates to `r = 0.8747, r_eff = 0.0486` (paper text/Table 1 reports `0.884 / 0.089`; Fig. 4b plots near `0.05`).
+  2. Upstream `ibm_boston/156_HEw1.npy` and `ibm_miami/120_NL.npy` actually ran at **`delta = 0.75`** rather than `1.0`. Cells 6, 7, and 9 now run **both** `delta = 1.0` (Table 2) and `delta = 0.75` (apples-to-apples vs. IBM Heron).
+- **`r_eff` split & telemetry hygiene:** `r_eff_exact` and `r_eff_shots` are logged and displayed separately (`FC 15Q` SDRP calibration uses `shots = 1000`); Cell 0 clears `telemetry.jsonl` / `ising_baseline.jsonl` unless `RESUME_RUN = True`, and `io.deduplicate_telemetry_rows()` deduplicates Parquet exports and all 4 plots.
+- **`region_grow` Heavy-Hex partitioning:** `partition_graph_for_ace()` now adds `region_grow`, `tile_2d`, and multi-patch boundary 2-opt, reducing `Heron-r2` (`156Q, ps=13`) seam cut fraction to **`0.182`** (well below `0.25`).
+- **Hybrid CPU/GPU light-cone router & `p=5` cap:** `run_light_cone_qrack(..., gpu_threshold_qb=20)` routes small cones (`k < 20`, e.g., `p=3` `max_k=15`) to CPU workers and large cones (`k >= 20`, e.g., `p=4` `max_k=23`) to GPU; `plan_resource_profile()` caps exact `Heron-r2` light-cone at `lc_he_max_p = 4` on A100/L4/T4 (`max_k=23`, 64 MiB) to avoid `p=5` (`max_k=35`, 256 GiB).
+- **`PyQrackIsing` OpenCL GPU probe:** `_has_opencl_gpu()` enumerates real OpenCL GPU devices via `pyopencl.get_platforms()` so `used_gpu` is never falsely `True`, and Plot 4 splits `PyQrackIsing (GPU)` vs. `PyQrackIsing (CPU)`.
+
 ---
 
 ## Reference Verification Targets

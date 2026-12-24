@@ -342,6 +342,9 @@ def plan_resource_profile(
     if int(workers_override) > 0:
         recommended_workers = int(workers_override)
 
+    max_exact_lc_qubits = min(qrack_max_paging_qb, 28)
+    lc_he_max_p = 4 if max_exact_lc_qubits < 35 else 5
+
     return {
         "tier": tier,
         "use_gpu": has_gpu,
@@ -359,6 +362,8 @@ def plan_resource_profile(
         "qrack_max_cpu_qb": qrack_max_cpu_qb,
         "qrack_max_alloc_mb": qrack_max_alloc_mb,
         "max_patch_qb": max_patch_qb,
+        "max_exact_lc_qubits": int(max_exact_lc_qubits),
+        "lc_he_max_p": int(lc_he_max_p),
         "ace_lrc_1d": ace_lrc_1d,
         "ace_lrc_nl": ace_lrc_nl,
         "recommended_workers": int(recommended_workers),
@@ -776,8 +781,9 @@ def run_exact_qrack(
         "r_rand_mean": ana["mean"],
         "r_rand_sigma": ana["sigma_r"],
         "r_rand_3sigma": ana["threshold_3sigma"],
-        "r_eff": r_eff_shots if r_eff_shots is not None else r_eff_exact,
+        "r_eff": r_eff_exact,
         "r_eff_exact": r_eff_exact,
+        "r_eff_shots": r_eff_shots,
         "neg_control_r_eff": neg["r_eff"],
         "wall_circuit_s": round(wall_circuit, 6),
         "wall_time_s": round(wall_total, 6),
@@ -881,17 +887,27 @@ def run_light_cone_qrack(
     sign_parity: float = 1.0,
     prune_outer_boundary: bool = True,
     max_cone_qubits: int = 30,
+    gpu_threshold_qb: int = 20,
 ) -> dict[str, Any]:
-    """Compute exact noiseless ``E[r]`` via per-edge light-cone decomposition."""
+    """Compute exact noiseless ``E[r]`` via per-edge light-cone decomposition.
+
+    Cones strictly smaller than ``gpu_threshold_qb`` execute on CPU (avoiding
+    OpenCL kernel-launch overhead on small statevectors), while larger cones
+    execute on GPU when OpenCL is enabled.
+    """
     t0 = time.perf_counter()
     edges_w = graph_edge_list(G)
     global_max_w = max((abs(w) for _, _, w in edges_w), default=1.0) or 1.0
     betas, gammas = linear_ramp_schedule(p, delta_gamma, delta_beta)
+    allow_gpu = _resolve_is_opencl(is_opencl)
+    gpu_thresh = int(gpu_threshold_qb)
 
     # Deduplicate isomorphic weighted edge light cones for substantial speedups.
     edge_keys: list[tuple[float, Any]] = []
     unique_tasks: dict[Any, tuple[Any, ...]] = {}
     cone_sizes: list[int] = []
+    cpu_cones = 0
+    gpu_cones = 0
     max_k = 0
     for u, v, w in edges_w:
         cone_edges, k = extract_edge_light_cone(
@@ -907,6 +923,11 @@ def run_light_cone_qrack(
         canon = (k, tuple((a, b, round(ew, 12)) for a, b, ew in cone_edges))
         edge_keys.append((w, canon))
         if canon not in unique_tasks:
+            task_is_opencl = bool(allow_gpu and k >= gpu_thresh)
+            if task_is_opencl:
+                gpu_cones += 1
+            else:
+                cpu_cones += 1
             unique_tasks[canon] = (
                 canon,
                 cone_edges,
@@ -915,7 +936,7 @@ def run_light_cone_qrack(
                 gammas.tolist(),
                 bool(normalize_weights),
                 global_max_w,
-                is_opencl,
+                task_is_opencl,
                 float(sign_parity),
             )
 
@@ -940,12 +961,16 @@ def run_light_cone_qrack(
     exp_r = exp_cut / float(max_cut) if max_cut > 0.0 else 0.0
     wall_s = time.perf_counter() - t0
     ana = analytical_random_stats(G, max_cut, 1000)
+    r_eff = compute_r_eff(exp_r, ana["threshold_3sigma"])
 
     return {
         "backend": "lightcone",
         "nq": G.number_of_nodes(),
         "total_edges": len(edges_w),
         "unique_cones": len(unique_tasks),
+        "cpu_cones": int(cpu_cones),
+        "gpu_cones": int(gpu_cones),
+        "gpu_threshold_qb": gpu_thresh,
         "p": int(p),
         "delta": float(delta_gamma),
         "delta_beta": float(delta_gamma if delta_beta is None else delta_beta),
@@ -955,12 +980,63 @@ def run_light_cone_qrack(
         "mean_cone_qubits": round(float(np.mean(cone_sizes)) if cone_sizes else 0.0, 2),
         "expected_cut": float(exp_cut),
         "r_exact": float(exp_r),
-        "r_eff": compute_r_eff(exp_r, ana["threshold_3sigma"]),
+        "r_eff": r_eff,
+        "r_eff_exact": r_eff,
+        "r_eff_shots": None,
         "r_rand_3sigma": ana["threshold_3sigma"],
         "workers": int(workers),
         "wall_time_s": round(wall_s, 6),
         "peak_rss_mb": current_peak_rss_mb(),
         "status": "nan" if math.isnan(exp_r) else "ok",
+    }
+
+
+def verify_table2_bulk_lightcone(
+    n_draws: int = 24,
+    seed: int = 42,
+    is_opencl: bool = False,
+    p: int = 3,
+    delta: float = 1.0,
+) -> dict[str, Any]:
+    """Estimate bulk Heavy-Hex Table 2 expectation over random weights in ``{0.1, 0.2, 0.3, 0.5, 1.0}``."""
+    from lrqaoa_io import make_heavy_hex_graph  # noqa: PLC0415
+
+    G_he, _, _ = make_heavy_hex_graph(5, unit_weight=True)
+    bulk_edge = max(G_he.edges(), key=lambda e: extract_edge_light_cone(G_he, e[0], e[1], p)[1])
+    base_edges, k = extract_edge_light_cone(G_he, bulk_edge[0], bulk_edge[1], p)
+    betas, gammas = linear_ramp_schedule(p, delta)
+    rng = np.random.default_rng(seed)
+    weight_pool = np.array([0.1, 0.2, 0.3, 0.5, 1.0], dtype=np.float64)
+
+    edge_rs: list[float] = []
+    num_acc = 0.0
+    den_acc = 0.0
+    for idx in range(max(1, int(n_draws))):
+        drawn = rng.choice(weight_pool, size=len(base_edges))
+        w_edges = [(a, b, float(w)) for (a, b, _), w in zip(base_edges, drawn)]
+        target_w = next(w for a, b, w in w_edges if (a == 0 and b == 1) or (a == 1 and b == 0))
+        _, zz = _eval_light_cone_task(
+            (idx, w_edges, k, betas.tolist(), gammas.tolist(), False, 1.0, bool(is_opencl), 1.0)
+        )
+        edge_r = 0.5 * (1.0 - zz)
+        edge_rs.append(float(edge_r))
+        num_acc += target_w * edge_r
+        den_acc += target_w
+
+    mean_r = float(num_acc / den_acc) if den_acc > 0 else float(np.mean(edge_rs))
+    se_r = float(np.std(edge_rs, ddof=1) / math.sqrt(len(edge_rs))) if len(edge_rs) > 1 else 0.0
+    table2_ref = 0.7668
+    return {
+        "topology": "Heavy-Hex bulk",
+        "p": int(p),
+        "delta": float(delta),
+        "cone_qubits": int(k),
+        "n_draws": int(n_draws),
+        "mean_r": round(mean_r, 6),
+        "unweighted_mean_r": round(float(np.mean(edge_rs)), 6),
+        "se_r": round(se_r, 6),
+        "table2_ref": table2_ref,
+        "diff_vs_table2": round(mean_r - table2_ref, 6),
     }
 
 
@@ -1032,6 +1108,56 @@ def partition_graph_for_ace(
     except Exception:
         pass
 
+    # Candidate 3: Greedy region-growing (minimizes boundary perimeter on Heavy-Hex / 2D)
+    unassigned = set(nodes)
+    adj_set: dict[int, set[int]] = {n: {int(nb) for nb in G.neighbors(n)} for n in nodes}
+    rg_order: list[int] = []
+    while unassigned:
+        seed_n = min(unassigned, key=lambda n: (len(adj_set[n] & unassigned), n))
+        patch = [seed_n]
+        patch_set = {seed_n}
+        unassigned.remove(seed_n)
+        while len(patch) < ps and unassigned:
+            frontier: set[int] = set()
+            for u in patch:
+                frontier.update(adj_set[u] & unassigned)
+            if not frontier:
+                nxt = min(unassigned, key=lambda n: (len(adj_set[n] & unassigned), n))
+            else:
+                nxt = max(
+                    frontier,
+                    key=lambda n: (
+                        len(adj_set[n] & patch_set),
+                        -len(adj_set[n] & unassigned),
+                        -n,
+                    ),
+                )
+            patch.append(nxt)
+            patch_set.add(nxt)
+            unassigned.remove(nxt)
+        rg_order.extend(patch)
+    candidates.append(("region_grow", rg_order))
+
+    # Candidate 4: 2D rectangular tiling for regular grid lattices (e.g., 120Q = 12x10 nighthawk-r1)
+    if nodes == list(range(nq)):
+        for n_rows in range(2, int(math.isqrt(nq)) + 1):
+            if nq % n_rows != 0:
+                continue
+            n_cols = nq // n_rows
+            for r_dim, c_dim in ((n_rows, n_cols), (n_cols, n_rows)):
+                for tr in range(2, min(r_dim, ps) + 1):
+                    tc = max(1, ps // tr)
+                    if tc < 2 or tc > c_dim:
+                        continue
+                    tile_order: list[int] = []
+                    for rb in range(0, r_dim, tr):
+                        for cb in range(0, c_dim, tc):
+                            for r in range(rb, min(r_dim, rb + tr)):
+                                for c in range(cb, min(c_dim, cb + tc)):
+                                    tile_order.append(r * c_dim + c)
+                    if len(tile_order) == nq:
+                        candidates.append((f"tile_2d_{tr}x{tc}", tile_order))
+
     best_name, best_order = min(
         candidates,
         key=lambda item: _count_cut_edges(edges, {n: i for i, n in enumerate(item[1])}, ps),
@@ -1041,33 +1167,37 @@ def partition_graph_for_ace(
     order = list(best_order)
     adj: dict[int, list[int]] = {n: [int(nb) for nb in G.neighbors(n)] for n in nodes}
 
-    # Fast greedy boundary swap refinement across adjacent patch seams
+    # Multi-patch boundary 2-opt refinement across any cut edge (u, v) with patch(u) != patch(v)
     for _ in range(max(0, int(two_opt_passes))):
         improved = False
-        n_patches = (nq + ps - 1) // ps
-        for p_idx in range(n_patches - 1):
-            a_start = p_idx * ps
-            a_end = min(nq, a_start + ps)
-            b_start = a_end
-            b_end = min(nq, b_start + ps)
-            for ia in range(a_start, a_end):
-                u = order[ia]
-                u_same = sum(1 for nb in adj[u] if pos[nb] // ps == p_idx)
-                u_other = sum(1 for nb in adj[u] if pos[nb] // ps == p_idx + 1)
-                if u_other <= u_same:
-                    continue
-                for ib in range(b_start, b_end):
-                    v = order[ib]
-                    v_same = sum(1 for nb in adj[v] if pos[nb] // ps == p_idx + 1)
-                    v_other = sum(1 for nb in adj[v] if pos[nb] // ps == p_idx)
-                    delta = (u_other - u_same) + (v_other - v_same)
-                    if G.has_edge(u, v):
-                        delta -= 2
-                    if delta > 0:
-                        order[ia], order[ib] = v, u
-                        pos[u], pos[v] = ib, ia
-                        improved = True
-                        break
+        for u, v in edges:
+            pu = pos[u] // ps
+            pv = pos[v] // ps
+            if pu == pv:
+                continue
+            pb_start = pv * ps
+            pb_end = min(nq, pb_start + ps)
+            u_in_pu = sum(1 for nb in adj[u] if pos[nb] // ps == pu)
+            u_in_pv = sum(1 for nb in adj[u] if pos[nb] // ps == pv)
+            if u_in_pv <= u_in_pu:
+                continue
+            best_gain = 0
+            best_w = -1
+            for iw in range(pb_start, pb_end):
+                w = order[iw]
+                w_in_pv = sum(1 for nb in adj[w] if pos[nb] // ps == pv)
+                w_in_pu = sum(1 for nb in adj[w] if pos[nb] // ps == pu)
+                gain = (u_in_pv - u_in_pu) + (w_in_pu - w_in_pv)
+                if w in adj_set[u]:
+                    gain -= 2
+                if gain > best_gain:
+                    best_gain = gain
+                    best_w = w
+            if best_gain > 0 and best_w != -1:
+                iu, iw = pos[u], pos[best_w]
+                order[iu], order[iw] = best_w, u
+                pos[u], pos[best_w] = iw, iu
+                improved = True
         if not improved:
             break
 
@@ -1207,6 +1337,8 @@ def run_ace_qrack(
         "r_rand_sigma": ana["sigma_r"],
         "r_rand_3sigma": ana["threshold_3sigma"],
         "r_eff": r_eff,
+        "r_eff_exact": None,
+        "r_eff_shots": r_eff,
         "neg_control_r_eff": neg["r_eff"],
         "wall_circuit_s": round(wall_circuit, 6),
         "wall_time_s": round(wall_total, 6),

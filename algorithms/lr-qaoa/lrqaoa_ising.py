@@ -71,6 +71,31 @@ def _reconcile_bitstring_cut(
     return bs, float(reported_cut)
 
 
+_OPENCL_GPU_CACHE: bool | None = None
+
+
+def _has_opencl_gpu() -> bool:
+    """Return True only if pyopencl is installed AND exposes a bindable GPU device."""
+    global _OPENCL_GPU_CACHE
+    if _OPENCL_GPU_CACHE is not None:
+        return _OPENCL_GPU_CACHE
+    if importlib.util.find_spec("pyopencl") is None:
+        _OPENCL_GPU_CACHE = False
+        return False
+    try:
+        import pyopencl as cl  # noqa: PLC0415
+
+        found = any(
+            bool(plat.get_devices(device_type=cl.device_type.GPU))
+            for plat in cl.get_platforms()
+        )
+        _OPENCL_GPU_CACHE = found
+        return found
+    except Exception:
+        _OPENCL_GPU_CACHE = False
+        return False
+
+
 def run_ising_solver(
     G: nx.Graph,
     max_cut: float,
@@ -96,8 +121,7 @@ def run_ising_solver(
     times_ms: list[float] = []
     best_bs = ""
     best_cut = -1.0
-    has_pyopencl = importlib.util.find_spec("pyopencl") is not None
-    used_gpu = bool(is_maxcut_gpu) and has_pyopencl
+    used_gpu = bool(is_maxcut_gpu) and _has_opencl_gpu()
 
     for rep in range(max(1, int(n_repeats))):
         kw_base: dict[str, Any] = {
