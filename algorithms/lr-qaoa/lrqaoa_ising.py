@@ -8,6 +8,7 @@ Architectural Separation Principle:
 
 from __future__ import annotations
 
+import importlib.util
 import inspect
 import time
 from pathlib import Path
@@ -95,7 +96,8 @@ def run_ising_solver(
     times_ms: list[float] = []
     best_bs = ""
     best_cut = -1.0
-    used_gpu = bool(is_maxcut_gpu)
+    has_pyopencl = importlib.util.find_spec("pyopencl") is not None
+    used_gpu = bool(is_maxcut_gpu) and has_pyopencl
 
     for rep in range(max(1, int(n_repeats))):
         kw_base: dict[str, Any] = {
@@ -172,6 +174,7 @@ def run_ising_benchmark_suite(
     is_maxcut_gpu: bool = True,
     out_jsonl: Path | str | None = None,
     seed: int = 42,
+    warmup: bool = True,
 ) -> list[dict[str, Any]]:
     """Run PyQrackIsing across FC, 1D-Chain, and NL problem banks."""
     avail = list_available_problems(dataset_dir)
@@ -181,6 +184,16 @@ def run_ising_benchmark_suite(
         chain_sizes = [n for n in (100, 127) if n in avail["1D"]]
     if nl_keys is None:
         nl_keys = [k for k in ("iqm_emerald", "Eagle-r3", "Heron-r1", "Heron-r2", "nighthawk-r1") if k in avail["NL"]]
+
+    if warmup and solvers:
+        G_warm = nx.complete_graph(4)
+        for u, v in G_warm.edges():
+            G_warm[u][v]["weight"] = 1.0
+        for solver in solvers:
+            try:
+                run_ising_solver(G_warm, 4.0, solver=solver, quality=2, is_maxcut_gpu=is_maxcut_gpu, seed=seed)
+            except Exception:
+                pass
 
     specs: list[tuple[str, int | None, str | None]] = []
     for n in fc_sizes:

@@ -92,6 +92,31 @@ Verified on Linux x86_64 CPU against the cloned upstream `alejomonbar/LR-QAOA-QP
 
 ---
 
+## Verified Colab A100 Benchmark (`908bbe3`)
+
+Executed end-to-end across all 17 cells of [`lr_qaoa_benchmark.ipynb`](./lr_qaoa_benchmark.ipynb) on Google Colab (**NVIDIA A100-SXM4-40GB**, `QUICK_DEMO = True`, Python 3.13, `pyqrack` OpenCL GPU, zero timeouts):
+
+- **Gate 1 (Exact `QrackSimulator` vs. `qasm_simulator`, 1000 shots):**
+  - `5Q 1D`: `p=3` `0.827115` (`qasm=0.817500`), `p=5` `0.917410` (`0.918833`), `p=10` `0.970737` (`0.969333`), `p=20` `0.993318` (`0.995333`), `p=50` `0.999717` (`1.000000`).
+  - `15Q FC`: `p=3` `0.838188` (`qasm=0.836818`), `p=5` `0.923445` (`0.925032`), `p=10` `0.957160` (`0.955488`).
+  - Negative control on `5Q 1D p=3`: `r_eff = -0.0551` (passes `<= 0`).
+- **Gate 2 & Noiseless Exact Light-Cone Ceiling:**
+  - `1D 100Q`: `p=1` `0.346386`, `p=2` `0.677519`, `p=3` `0.782870` (`2.18 s`), `p=4` `0.830825`, `p=5` `0.857302`.
+  - `HE 156Q (Heron-r2)`: `p=1` `0.378319`, `p=2` `0.627292`, `p=3` `0.753928` (`max_k=15`, `uniq=176`, `46.03 s`).
+- **Patched `QrackAceBackend` Sweeps (Zero Timeouts, 55 telemetry rows saved):**
+  - `1D 100Q`: `p=3` `r=0.6656` (`r_eff=0.3043`, `3.98 s`), `p=5` `r=0.7747` (`r_eff=0.5312`, `4.11 s`), `p=10` `r=0.8083` (`r_eff=0.6011`, `4.32 s`).
+  - `NL 156Q (Heron-r2)`: `p=3` `r=0.6610` (`r_eff=0.3050`, `cut_frac=0.483`), `p=5` `r=0.7011` (`r_eff=0.3871`, `cut_frac=0.483`).
+  - `FC 15Q` SDRP calibration: `sdrp=0.00` (`p=3: 0.8382`, `p=5: 0.9234`), `sdrp=0.10` (`p=3: 0.8403`, `p=5: 0.9173`), `sdrp=0.30` (`p=3: 0.8381`, `p=5: 0.8308`).
+  - `FC 35Q ACE p=3`: `r=0.7920`, `r_eff=0.0182` (vs. `ibm_boston` reference `r_eff=0.004`).
+- **`PyQrackIsing` Classical Utility Baseline & Cross-Audit (`quality=2`, CPU path — `pyopencl` not installed in that Colab image):**
+  - `FC 56Q` vs. `H2-1`: `spin_glass_solver` **`669.3 / 669.3` (`r=1.0000`, `r_eff=1.0000`)** in **`3.02 ms`** (`~99,305x` est. speedup vs. `H2-1` `r=0.8718`, `r_eff=0.0793`).
+  - `FC 93Q` vs. `Helios-1`: `spin_glass_solver` **`1762.7 / 1775.4` (`r=0.9928`, `r_eff=0.9513`)** in **`8.89 ms`** (`~67,484x` est. speedup vs. `Helios-1` `r=0.8747`, `r_eff=0.0486`).
+  - `1D 100Q`: `r=0.9800` (`10.47 ms`); `NL 156Q`: `r=0.9518` (`34.03 ms`).
+  - *(Note: `FC 15` / `FC 35` timings in `908bbe3` included initial Numba JIT compilation; `run_ising_benchmark_suite` now includes `warmup=True`, and `used_gpu` now checks `pyopencl` availability.)*
+- **Upstream Export & Dashboard:** `Data/pyqrack_exact/5_1D.npy` validated by upstream `scripts/build_site_data.py` (`rc=0`, `1 runs on 33 devices, 0 pending`) and all 4 dashboard PNGs rendered.
+
+---
+
 ## Reference Verification Targets
 
 | Target Milestone | Topology & Width | Depth / Shots | Reference Benchmark Value |
