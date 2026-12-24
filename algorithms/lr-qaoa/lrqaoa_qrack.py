@@ -18,6 +18,7 @@ import math
 import multiprocessing
 import os
 import resource
+import shutil
 import subprocess
 import time
 from typing import Any, Sequence
@@ -128,6 +129,58 @@ def probe_hardware_resources() -> dict[str, Any]:
                     vram_used_mb = max(vram_used_mb or 0.0, round(used, 2))
                 except Exception:
                     pass
+
+    # Non-NVIDIA OpenCL fallback (Mesa Rusticl, Intel OpenCL, or pre-exported device >= 0)
+    if not gpus:
+        ocl_source = None
+        if shutil.which("clinfo"):
+            try:
+                cl_out = subprocess.run(
+                    ["clinfo", "-l"],
+                    capture_output=True,
+                    text=True,
+                    timeout=5,
+                    check=False,
+                )
+                if cl_out.returncode == 0 and cl_out.stdout:
+                    cur_platform = ""
+                    for raw_line in cl_out.stdout.splitlines():
+                        line = raw_line.strip()
+                        if not line:
+                            continue
+                        if line.startswith("Platform #"):
+                            cur_platform = line.lower()
+                        elif "Device #" in line:
+                            combined = f"{cur_platform} {line.lower()}"
+                            gpu_hint = any(
+                                tok in combined
+                                for tok in ("rusticl", "amd", "radeon", "intel", "nvidia", "gpu", "arc", "iris")
+                            )
+                            cpu_only = ("cpu" in combined or "pocl" in combined) and not gpu_hint
+                            if gpu_hint or not cpu_only:
+                                ocl_source = f"clinfo:{line}"
+                                break
+            except Exception:
+                pass
+        if ocl_source is None and os.environ.get("RUSTICL_ENABLE", "").strip():
+            ocl_source = f"RUSTICL_ENABLE={os.environ['RUSTICL_ENABLE'].strip()}"
+        if ocl_source is None:
+            raw_dev = os.environ.get("QRACK_OCL_DEFAULT_DEVICE", "").strip()
+            if raw_dev:
+                try:
+                    if int(raw_dev) >= 0:
+                        ocl_source = f"QRACK_OCL_DEFAULT_DEVICE={raw_dev}"
+                except ValueError:
+                    pass
+        if ocl_source is not None:
+            gpus.append(
+                {
+                    "vendor": "opencl",
+                    "name": ocl_source,
+                    "vram_total_mb": None,
+                    "vram_used_mb": 0.0,
+                }
+            )
 
     return {
         "cpu_logical_cores": cpu_cores,
@@ -277,9 +330,10 @@ def plan_resource_profile(
         if vram_free_mb <= 0.0:
             vram_free_mb = vram_total_mb
 
+    has_known_vram = has_gpu and vram_free_mb > 0.0
     ram_budget_mb = ram_avail_mb * 0.75
-    vram_budget_mb = (vram_free_mb * 0.80) if has_gpu else 0.0
-    effective_budget_mb = min(ram_budget_mb, vram_budget_mb) if has_gpu else ram_budget_mb
+    vram_budget_mb = (vram_free_mb * 0.80) if has_known_vram else 0.0
+    effective_budget_mb = min(ram_budget_mb, vram_budget_mb) if has_known_vram else ram_budget_mb
     per_worker_overhead_mb = 450.0 if has_gpu else 128.0
 
     # Tier classification
@@ -302,7 +356,7 @@ def plan_resource_profile(
         else:
             tier = "cpu_low"
 
-    default_gpu_qb = min(30, _max_qb_for_mb(vram_budget_mb)) if has_gpu else min(28, _max_qb_for_mb(ram_budget_mb))
+    default_gpu_qb = min(30, _max_qb_for_mb(vram_budget_mb)) if has_known_vram else min(28, _max_qb_for_mb(ram_budget_mb))
     default_cpu_qb = min(30, _max_qb_for_mb(ram_budget_mb))
     qrack_max_paging_qb = int(max_paging_qb_override) if max_paging_qb_override else default_gpu_qb
     qrack_max_alloc_qb = int(max_alloc_qb_override) if max_alloc_qb_override else qrack_max_paging_qb
@@ -324,14 +378,20 @@ def plan_resource_profile(
 
     cpu_limit = min(12, max(1, cpu_cores - 1) if cpu_cores >= 4 else max(1, cpu_cores))
     if has_gpu:
-        recommended_workers = max(
-            1,
-            min(
-                cpu_limit,
-                max(1, int(vram_budget_mb // 768.0)),
-                max(1, int(ram_budget_mb // 768.0)),
-            ),
-        )
+        if has_known_vram:
+            recommended_workers = max(
+                1,
+                min(
+                    cpu_limit,
+                    max(1, int(vram_budget_mb // 768.0)),
+                    max(1, int(ram_budget_mb // 768.0)),
+                ),
+            )
+        else:
+            recommended_workers = max(
+                1,
+                min(cpu_limit, max(1, int(ram_budget_mb // 768.0))),
+            )
     else:
         recommended_workers = max(
             1,

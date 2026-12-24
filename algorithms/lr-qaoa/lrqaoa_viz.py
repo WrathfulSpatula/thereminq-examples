@@ -177,6 +177,22 @@ def plot_1d_nl_depth_scaling(
             label=f"Exact LC 156Q HE (delta={d_val:.2f})",
         )
 
+    lc_sq_by_d = _group_by_delta(_rows_for(lc_rows, "NL", nq=120, backend="lightcone"))
+    for d_val in sorted(lc_sq_by_d.keys()):
+        grp = lc_sq_by_d[d_val]
+        col = COLORS["ibm_miami"] if abs(d_val - 0.75) < 0.05 else COLORS["sdrp_0.05"]
+        ls = "-." if abs(d_val - 0.75) < 0.05 else "-"
+        ax2.plot(
+            [r["p"] for r in grp],
+            [r["r_exact"] for r in grp],
+            linestyle=ls,
+            marker="D",
+            color=col,
+            linewidth=1.8,
+            markersize=5,
+            label=f"Exact LC 120Q SQ (delta={d_val:.2f})",
+        )
+
     ace_nl_by_d = _group_by_delta(_rows_for(tel, "NL", nq=156, backend="ace"))
     for d_val in sorted(ace_nl_by_d.keys()):
         grp = ace_nl_by_d[d_val]

@@ -496,4 +496,98 @@ def test_light_cone_cpu_gpu_router_and_table2_bulk():
     assert abs(bulk["mean_r"] - 0.7668) < 0.035, bulk
 
 
+def test_opencl_gpu_fallback_and_unknown_vram_profile(monkeypatch, tmp_path: Path):
+    # Unknown-VRAM OpenCL GPU profile must stay positive & usable
+    ocl_hw = {
+        "cpu_logical_cores": 8,
+        "ram_total_mb": 32768.0,
+        "ram_available_mb": 24000.0,
+        "has_gpu": True,
+        "vram_total_mb": None,
+        "gpus": [{"vendor": "opencl", "name": "rusticl", "vram_total_mb": None, "vram_used_mb": 0.0}],
+    }
+    prof = qr.plan_resource_profile(hw=ocl_hw, quick_demo=False)
+    assert prof["use_gpu"] is True
+    assert prof["effective_budget_mb"] > 0
+    assert prof["recommended_workers"] >= 1
+    assert prof["qrack_max_paging_qb"] >= 16
 
+    # probe_hardware_resources fallback when nvidia-smi/AMD sysfs are absent
+    real_check_output = qr.subprocess.check_output
+    real_isdir = qr.os.path.isdir
+    real_which = qr.shutil.which
+
+    def fake_check_output(*args, **kwargs):
+        raise FileNotFoundError("no nvidia-smi")
+
+    def fake_isdir(p):
+        if str(p) == "/sys/class/drm":
+            return False
+        return real_isdir(p)
+
+    def fake_which(name):
+        if name == "clinfo":
+            return None
+        return real_which(name)
+
+    monkeypatch.setattr(qr.subprocess, "check_output", fake_check_output)
+    monkeypatch.setattr(qr.os.path, "isdir", fake_isdir)
+    monkeypatch.setattr(qr.shutil, "which", fake_which)
+
+    monkeypatch.setenv("RUSTICL_ENABLE", "radeonsi")
+    monkeypatch.delenv("QRACK_OCL_DEFAULT_DEVICE", raising=False)
+    hw_rusticl = qr.probe_hardware_resources()
+    assert hw_rusticl["has_gpu"] is True
+    assert hw_rusticl["gpus"][0]["vendor"] == "opencl"
+    assert "RUSTICL_ENABLE" in hw_rusticl["gpus"][0]["name"]
+
+    monkeypatch.delenv("RUSTICL_ENABLE", raising=False)
+    monkeypatch.setenv("QRACK_OCL_DEFAULT_DEVICE", "0")
+    hw_dev0 = qr.probe_hardware_resources()
+    assert hw_dev0["has_gpu"] is True
+    assert "QRACK_OCL_DEFAULT_DEVICE=0" in hw_dev0["gpus"][0]["name"]
+
+
+def test_notebook_preflight_patches_and_120q_sq_overlay(tmp_path: Path):
+    nb = nbformat.read(HERE / "lr_qaoa_benchmark.ipynb", as_version=4)
+    nbformat.validate(nb)
+
+    md0 = "".join(nb.cells[0].source)
+    assert "colab-badge.svg" not in md0
+
+    c0 = "".join(nb.cells[1].source)
+    assert "TELEMETRY_PARQUET" in c0
+    assert "for _log_p in (TELEMETRY_JSONL, TELEMETRY_PARQUET, ISING_JSONL):" in c0
+    assert "clinfo" in c0
+    assert "RUSTICL_ENABLE" in c0
+    assert "QRACK_OCL_DEFAULT_DEVICE" in c0
+    assert "if AUTO_SCALE:" in c0
+
+    c4 = "".join(nb.cells[5].source)
+    assert "wk.run_sweep(" in c4
+    assert "dispatch_worker_point" not in c4
+
+    c7 = "".join(nb.cells[8].source)
+    assert "p != 3" in c7
+    assert "nighthawk-r1" in c7
+
+    c8 = "".join(nb.cells[9].source)
+    assert "wk.run_sweep_with_stats(" in c8
+    assert "ACE_LRC_1D" in c8
+    assert "ACE_MAX_PATCH_QB" in c8
+    assert "ace_lrc=4" not in c8
+    assert "ace_shots =" in c8
+
+    c14 = "".join(nb.cells[15].source)
+    assert "TELEMETRY_PARQUET" in c14
+    assert "deduplicate_telemetry_rows" in c14
+
+    # Ensure Figure 1 renders cleanly with 120Q SQ exact light-cone rows
+    lc_rows = [
+        {"topology": "1D", "nq": 100, "p": 3, "delta": 1.0, "backend": "lightcone", "r_exact": 0.783, "status": "ok"},
+        {"topology": "NL", "nq": 156, "p": 3, "delta": 0.75, "backend": "lightcone", "r_exact": 0.71, "status": "ok"},
+        {"topology": "NL", "nq": 120, "nl_key": "nighthawk-r1", "p": 1, "delta": 1.0, "backend": "lightcone", "r_exact": 0.42, "status": "ok"},
+        {"topology": "NL", "nq": 120, "nl_key": "nighthawk-r1", "p": 2, "delta": 0.75, "backend": "lightcone", "r_exact": 0.58, "status": "ok"},
+    ]
+    out_fig1 = viz.plot_1d_nl_depth_scaling(telemetry_rows=lc_rows, lightcone_rows=lc_rows, out_path=tmp_path / "fig1.png")
+    assert out_fig1.exists() and out_fig1.stat().st_size > 10_000
