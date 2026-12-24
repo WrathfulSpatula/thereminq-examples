@@ -363,6 +363,7 @@ def test_plan_resource_profile_and_ace_geometry_guard():
     p_a100 = qr.plan_resource_profile(hw=a100, quick_demo=False)
     assert p_a100["tier"] == "gpu_ultra"
     assert p_a100["recommended_workers"] == 11
+    assert p_a100["recommended_gpu_workers"] == 5
     assert p_a100["max_patch_qb"] == 20
     assert p_a100["ace_lrc_nl"] == 12
 
@@ -378,6 +379,7 @@ def test_plan_resource_profile_and_ace_geometry_guard():
     p_l4 = qr.plan_resource_profile(hw=l4, quick_demo=False)
     assert p_l4["tier"] == "gpu_high"
     assert p_l4["recommended_workers"] == 11
+    assert p_l4["recommended_gpu_workers"] == 4
 
     # Mock CPU-only 4-core host -> cpu_mid, max_patch_qb=16
     cpu_hw = {
@@ -392,6 +394,7 @@ def test_plan_resource_profile_and_ace_geometry_guard():
     assert p_cpu["tier"] == "cpu_mid"
     assert p_cpu["use_gpu"] is False
     assert p_cpu["recommended_workers"] == 3
+    assert p_cpu["recommended_gpu_workers"] == 0
     assert p_cpu["max_patch_qb"] == 16
 
     # Verify 156Q (4,4) 2D request is clamped well below 36Q explosion
@@ -722,7 +725,7 @@ def test_worker_auto_cpu_routing_and_dual_delta_labels():
 
     import inspect
 
-    assert "max_gpu_in_flight" in inspect.signature(wk.run_sweep_with_stats).parameters
+    assert inspect.signature(wk.run_sweep_with_stats).parameters["max_gpu_in_flight"].default == 0
 
     lbl = wk._format_task_label({"backend": "ace", "topology": "NL", "nl_key": "Heron-r2", "p": 5, "delta": 0.75})
     assert "d=0.75" in lbl

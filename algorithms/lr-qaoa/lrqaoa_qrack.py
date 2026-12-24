@@ -402,6 +402,18 @@ def plan_resource_profile(
     if int(workers_override) > 0:
         recommended_workers = int(workers_override)
 
+    if has_gpu:
+        tier_gpu_cap = {
+            "gpu_ultra_80g": 6,
+            "gpu_ultra": 5,
+            "gpu_high": 4,
+            "gpu_mid": 3,
+            "gpu_entry": 2,
+        }.get(tier, 2)
+        recommended_gpu_workers = max(1, min(int(recommended_workers), tier_gpu_cap))
+    else:
+        recommended_gpu_workers = 0
+
     max_exact_lc_qubits = min(qrack_max_paging_qb, 28)
     lc_he_max_p = 4 if max_exact_lc_qubits < 35 else 5
 
@@ -427,6 +439,7 @@ def plan_resource_profile(
         "ace_lrc_1d": ace_lrc_1d,
         "ace_lrc_nl": ace_lrc_nl,
         "recommended_workers": int(recommended_workers),
+        "recommended_gpu_workers": int(recommended_gpu_workers),
     }
 
 

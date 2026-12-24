@@ -502,15 +502,16 @@ def run_sweep_with_stats(
     auto_cpu_small_tasks: bool = True,
     exact_gpu_threshold_qb: int = 18,
     ace_gpu_threshold_qb: int = 17,
-    max_gpu_in_flight: int = 1,
+    max_gpu_in_flight: int = 0,
 ) -> dict[str, Any]:
     """Run benchmark configs via a memory-gated LPT parallel subprocess pool.
 
     Each child runs in an isolated ``worker_lrqaoa.py`` process with ``out_jsonl=None``;
     the coordinator thread appends completed JSONL records atomically so concurrent
     results never interleave, and returns rows in the original input order.
-    At most ``max_gpu_in_flight`` GPU tasks run simultaneously so a single GPU is
-    never thrashed by competing OpenCL contexts while CPU tasks saturate free cores.
+    At most ``max_gpu_in_flight`` GPU tasks run simultaneously (``0`` auto-scales
+    from ``plan_resource_profile()['recommended_gpu_workers']``) while CPU tasks
+    saturate remaining cores.
     """
     import lrqaoa_io as io  # noqa: PLC0415
     import lrqaoa_qrack as qr  # noqa: PLC0415
@@ -530,6 +531,12 @@ def run_sweep_with_stats(
     eff_budget = float(mem_budget_mb) if mem_budget_mb is not None else float(prof["effective_budget_mb"])
     n_workers = int(workers) if int(workers) > 0 else int(prof["recommended_workers"])
     n_workers = max(1, min(n_workers, total))
+    if int(max_gpu_in_flight) > 0:
+        gpu_cap = int(max_gpu_in_flight)
+    elif eff_gpu:
+        gpu_cap = max(1, min(n_workers, int(prof.get("recommended_gpu_workers") or 2)))
+    else:
+        gpu_cap = 0
 
     # Build LPT-ordered queue preserving original index.
     queue: list[dict[str, Any]] = []
@@ -581,14 +588,13 @@ def run_sweep_with_stats(
 
     if progress:
         cpu_note = f", cpu_routed={n_cpu_routed}" if n_cpu_routed > 0 else ""
-        gpu_cap_note = f", max_gpu_in_flight={int(max_gpu_in_flight)}" if (eff_gpu and n_gpu_tasks > 0) else ""
+        gpu_cap_note = f", max_gpu_in_flight={gpu_cap}" if (eff_gpu and n_gpu_tasks > 0) else ""
         print(
             f"[{progress_label}] Dispatching {total} task(s) across workers={n_workers} "
             f"(mem_budget={eff_budget:.0f} MiB, gpu={eff_gpu}{cpu_note}{gpu_cap_note})",
             flush=True,
         )
 
-    gpu_cap = int(max_gpu_in_flight)
     with concurrent.futures.ThreadPoolExecutor(max_workers=n_workers) as pool:
         while queue or in_flight:
             dispatched = True
@@ -688,7 +694,7 @@ def run_sweep(
     auto_cpu_small_tasks: bool = True,
     exact_gpu_threshold_qb: int = 18,
     ace_gpu_threshold_qb: int = 17,
-    max_gpu_in_flight: int = 1,
+    max_gpu_in_flight: int = 0,
 ) -> list[dict[str, Any]]:
     """Run benchmark configs in parallel (auto-scaled) and return rows in input order."""
     return run_sweep_with_stats(
