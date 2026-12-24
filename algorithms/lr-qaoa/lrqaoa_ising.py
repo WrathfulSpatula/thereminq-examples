@@ -37,14 +37,26 @@ def _import_pyqrackising() -> Any:
     return pyqrackising
 
 
-def _graph_to_adjacency_matrix(G: nx.Graph) -> np.ndarray:
+def _pyqrackising_dtype() -> Any:
+    """Return pyqrackising's compiled OpenCL scalar dtype (float32 by default)."""
+    try:
+        from pyqrackising import maxcut_tfim_util as _mtu  # noqa: PLC0415
+
+        return getattr(getattr(_mtu, "opencl_context", None), "dtype", np.float32)
+    except Exception:
+        return np.float32
+
+
+def _graph_to_adjacency_matrix(G: nx.Graph, dtype: Any | None = None) -> np.ndarray:
+    """Build a symmetric C-contiguous adjacency matrix matching pyqrackising's kernel dtype."""
+    target_dtype = _pyqrackising_dtype() if dtype is None else dtype
     n = G.number_of_nodes()
-    mat = np.zeros((n, n), dtype=np.float64)
+    mat = np.zeros((n, n), dtype=target_dtype)
     for u, v, d in G.edges(data=True):
-        w = float(d.get("weight", 1.0))
+        w = target_dtype(float(d.get("weight", 1.0))) if callable(target_dtype) else float(d.get("weight", 1.0))
         mat[int(u), int(v)] = w
         mat[int(v), int(u)] = w
-    return mat
+    return np.ascontiguousarray(mat, dtype=target_dtype)
 
 
 def _filter_kwargs(fn: Any, candidates: dict[str, Any]) -> dict[str, Any]:
@@ -109,6 +121,7 @@ def run_ising_solver(
     n_repeats: int = 1,
     seed: int = 42,
     matched_shots: int = 1000,
+    time_limit_s: float | None = 30.0,
 ) -> dict[str, Any]:
     """Run ``pyqrackising.maxcut_tfim`` or ``spin_glass_solver`` on graph ``G``."""
     pqi = _import_pyqrackising()
@@ -135,6 +148,8 @@ def run_ising_solver(
         }
         if shots is not None:
             kw_base["shots"] = int(shots)
+        if time_limit_s is not None and float(time_limit_s) > 0:
+            kw_base["time_limit"] = float(time_limit_s)
         kw = _filter_kwargs(fn, kw_base)
 
         t0 = time.perf_counter()
@@ -149,12 +164,27 @@ def run_ising_solver(
             else:
                 raise
         dt_ms = (time.perf_counter() - t0) * 1000.0
-        times_ms.append(dt_ms)
 
         # Both solvers return (bitstring, cut_value, cut_nodes, energy) or similar tuple
         raw_bs = res[0]
         raw_cut = float(res[1])
         bs, verified_cut = _reconcile_bitstring_cut(raw_bs, raw_cut, G)
+
+        # OpenCL consistency guard: fall back to CPU if GPU returns NaN/Inf or wildly mismatched cut
+        if used_gpu and (
+            not np.isfinite(verified_cut)
+            or (abs(verified_cut) > 1e-6 and abs(raw_cut - verified_cut) > max(1e-2, 0.05 * abs(verified_cut)))
+        ):
+            used_gpu = False
+            kw["is_maxcut_gpu"] = False
+            t0 = time.perf_counter()
+            res = fn(G_m, **kw)
+            dt_ms = (time.perf_counter() - t0) * 1000.0
+            raw_bs = res[0]
+            raw_cut = float(res[1])
+            bs, verified_cut = _reconcile_bitstring_cut(raw_bs, raw_cut, G)
+
+        times_ms.append(dt_ms)
         cuts.append(verified_cut)
         if verified_cut > best_cut:
             best_cut = verified_cut
@@ -210,7 +240,7 @@ def _warmup_ising_solvers(
     for solver in solvers:
         try:
             run_ising_solver(
-                G_small, 4.0, solver=solver, quality=2, is_maxcut_gpu=use_gpu, seed=seed
+                G_small, 4.0, solver=solver, quality=2, is_maxcut_gpu=use_gpu, seed=seed, time_limit_s=2.0
             )
         except Exception:
             pass
@@ -226,6 +256,7 @@ def _warmup_ising_solvers(
                     "is_spin_glass": False,
                     "is_maxcut_gpu": use_gpu,
                     "seed": int(seed),
+                    "time_limit": 2.0,
                 },
             )
             fn(G_m, **kw)
@@ -264,10 +295,16 @@ def _ising_worker_run(task: dict[str, Any]) -> tuple[int, dict[str, Any]]:
         is_maxcut_gpu=bool(task["is_maxcut_gpu"]),
         matched_shots=int(task["matched_shots"]),
         seed=int(task["seed"]),
+        time_limit_s=task.get("time_limit_s", 30.0),
     )
     row["topology"] = str(task["topology"])
     row["nl_key"] = task["nl_key"]
     return int(task["order_idx"]), row
+
+
+def _task_label(task: dict[str, Any]) -> str:
+    tag = task.get("nl_key") or f"{task.get('nq')}Q"
+    return f"{task.get('topology')} {tag} {task.get('solver')} q={task.get('quality')}"
 
 
 def _ensure_module_dir_on_pythonpath() -> None:
@@ -294,6 +331,8 @@ def run_ising_benchmark_suite_with_stats(
     mem_budget_mb: float | None = None,
     progress: bool = False,
     progress_label: str = "Ising",
+    time_limit_s: float | None = 30.0,
+    heartbeat_s: float = 10.0,
 ) -> dict[str, Any]:
     """Run PyQrackIsing across FC, 1D-Chain, and NL problem banks with optional LPT parallel workers."""
     avail = list_available_problems(dataset_dir)
@@ -333,6 +372,7 @@ def run_ising_benchmark_suite_with_stats(
                         "is_maxcut_gpu": bool(is_maxcut_gpu),
                         "matched_shots": int(matched),
                         "seed": int(seed),
+                        "time_limit_s": time_limit_s,
                     }
                 )
 
@@ -355,9 +395,13 @@ def run_ising_benchmark_suite_with_stats(
         n_workers = max(1, min(n_workers, max(1, int(float(mem_budget_mb) // 512.0))))
 
     results_by_idx: dict[int, dict[str, Any]] = {}
+    print_every = 1 if total <= 24 else max(1, total // 10)
+    hb_timeout = max(1.0, float(heartbeat_s))
 
     if n_workers == 1:
         if warmup and solvers:
+            if progress:
+                print(f"[{progress_label}] Pre-warming Numba JIT cache...", flush=True)
             _warmup_ising_solvers(solvers, is_maxcut_gpu=is_maxcut_gpu, seed=seed)
         if progress:
             print(f"[{progress_label}] Running {total} task(s) sequentially (workers=1, gpu={bool(is_maxcut_gpu)})", flush=True)
@@ -367,10 +411,10 @@ def run_ising_benchmark_suite_with_stats(
             results_by_idx[idx] = row
             if out_jsonl is not None:
                 append_jsonl(out_jsonl, row)
-            if progress and (done_count == total or done_count % max(1, total // 6) == 0):
+            if progress and (done_count == total or done_count % print_every == 0):
                 tag = row.get("nl_key") or f"{row.get('nq')}Q"
                 print(
-                    f"[{progress_label}] {done_count}/{total} done ({row.get('topology')} {tag} {row.get('solver')} q={row.get('quality')}: {row.get('wall_time_ms')}ms)",
+                    f"[{progress_label}] {done_count}/{total} done ({row.get('topology')} {tag} {row.get('solver')} q={row.get('quality')}: {row.get('wall_time_ms')}ms, gpu={row.get('used_gpu')})",
                     flush=True,
                 )
         batch_wall_s = time.perf_counter() - t_start
@@ -378,6 +422,8 @@ def run_ising_benchmark_suite_with_stats(
         # Pre-populate Numba disk cache once on CPU so spawned workers avoid .nbi/.nbc write races
         # and coordinator stays free of OpenCL driver state prior to spawn.
         if warmup and solvers:
+            if progress:
+                print(f"[{progress_label}] Pre-warming Numba JIT cache...", flush=True)
             _warmup_ising_solvers(solvers, is_maxcut_gpu=False, seed=seed)
 
         _ensure_module_dir_on_pythonpath()
@@ -390,10 +436,11 @@ def run_ising_benchmark_suite_with_stats(
         if progress:
             print(
                 f"[{progress_label}] Dispatching {total} task(s) across workers={n_workers} "
-                f"(threads/worker={threads_per_worker}, gpu={bool(is_maxcut_gpu)})",
+                f"(threads/worker={threads_per_worker}, gpu={bool(is_maxcut_gpu)}, time_limit={time_limit_s}s)",
                 flush=True,
             )
         t_start = time.perf_counter()
+        done_count = 0
         ctx = multiprocessing.get_context("spawn")
         with concurrent.futures.ProcessPoolExecutor(
             max_workers=n_workers,
@@ -401,23 +448,50 @@ def run_ising_benchmark_suite_with_stats(
             initializer=_ising_worker_init,
             initargs=(tuple(solvers), bool(is_maxcut_gpu), bool(warmup), int(seed), int(threads_per_worker)),
         ) as pool:
-            futs = [pool.submit(_ising_worker_run, t) for t in lpt_tasks]
-            for done_count, fut in enumerate(concurrent.futures.as_completed(futs), start=1):
-                idx, row = fut.result()
-                results_by_idx[idx] = row
-                if out_jsonl is not None:
-                    append_jsonl(out_jsonl, row)
-                if progress and (done_count == total or done_count % max(1, total // 6) == 0):
-                    tag = row.get("nl_key") or f"{row.get('nq')}Q"
-                    print(
-                        f"[{progress_label}] {done_count}/{total} done ({row.get('topology')} {tag} {row.get('solver')} q={row.get('quality')}: {row.get('wall_time_ms')}ms)",
-                        flush=True,
-                    )
+            pending: dict[concurrent.futures.Future[tuple[int, dict[str, Any]]], dict[str, Any]] = {
+                pool.submit(_ising_worker_run, t): t for t in lpt_tasks
+            }
+            while pending:
+                done, _ = concurrent.futures.wait(
+                    list(pending.keys()),
+                    timeout=hb_timeout,
+                    return_when=concurrent.futures.FIRST_COMPLETED,
+                )
+                if not done:
+                    if progress:
+                        elapsed = time.perf_counter() - t_start
+                        active = [_task_label(t) for t in list(pending.values())[:3]]
+                        print(
+                            f"[{progress_label}] heartbeat: {done_count}/{total} done, "
+                            f"in_flight={len(pending)}, elapsed={elapsed:.1f}s, active={active}",
+                            flush=True,
+                        )
+                    continue
+                for fut in done:
+                    pending.pop(fut)
+                    idx, row = fut.result()
+                    results_by_idx[idx] = row
+                    done_count += 1
+                    if out_jsonl is not None:
+                        append_jsonl(out_jsonl, row)
+                    if progress and (done_count == total or done_count % print_every == 0):
+                        tag = row.get("nl_key") or f"{row.get('nq')}Q"
+                        print(
+                            f"[{progress_label}] {done_count}/{total} done ({row.get('topology')} {tag} {row.get('solver')} q={row.get('quality')}: {row.get('wall_time_ms')}ms, gpu={row.get('used_gpu')})",
+                            flush=True,
+                        )
         batch_wall_s = time.perf_counter() - t_start
 
     rows = [results_by_idx[i] for i in range(total)]
     sum_task_wall_s = sum(float(r.get("wall_time_ms", 0.0)) / 1000.0 for r in rows)
     parallel_speedup = round(sum_task_wall_s / batch_wall_s, 2) if batch_wall_s > 0 else 1.0
+    if progress:
+        print(
+            f"[{progress_label}] Done: {total} task(s), workers={n_workers}, "
+            f"batch_wall={batch_wall_s:.2f}s, sum_task_wall={sum_task_wall_s:.2f}s, "
+            f"parallel_speedup={parallel_speedup:.2f}x",
+            flush=True,
+        )
     return {
         "rows": rows,
         "workers_used": int(n_workers),
@@ -442,6 +516,8 @@ def run_ising_benchmark_suite(
     mem_budget_mb: float | None = None,
     progress: bool = False,
     progress_label: str = "Ising",
+    time_limit_s: float | None = 30.0,
+    heartbeat_s: float = 10.0,
 ) -> list[dict[str, Any]]:
     """Run PyQrackIsing across FC, 1D-Chain, and NL problem banks (returns ordered rows)."""
     return run_ising_benchmark_suite_with_stats(
@@ -459,6 +535,8 @@ def run_ising_benchmark_suite(
         mem_budget_mb=mem_budget_mb,
         progress=progress,
         progress_label=progress_label,
+        time_limit_s=time_limit_s,
+        heartbeat_s=heartbeat_s,
     )["rows"]
 
 

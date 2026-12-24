@@ -636,3 +636,26 @@ def test_parallel_ising_benchmark_suite_spawn_and_order(tmp_path: Path):
     )
     assert chk.returncode == 0, chk.stderr
 
+
+def test_ising_dtype_time_limit_and_heartbeat_signatures():
+    import inspect
+
+    G, _opt, mc = io.make_1d_chain_graph(12, seed=5)
+    mat = qi._graph_to_adjacency_matrix(G)
+    expected_dtype = qi._pyqrackising_dtype()
+    assert mat.dtype == expected_dtype
+    assert mat.dtype == np.float32
+    assert mat.flags["C_CONTIGUOUS"] is True
+
+    res = qi.run_ising_solver(G, mc, solver="maxcut_tfim", quality=2, is_maxcut_gpu=False, time_limit_s=5.0)
+    assert res["status"] == "ok"
+    assert res["best_r"] > 0.85
+
+    sig_ising = inspect.signature(qi.run_ising_benchmark_suite_with_stats).parameters
+    assert "time_limit_s" in sig_ising
+    assert "heartbeat_s" in sig_ising
+
+    sig_wk = inspect.signature(wk.run_sweep_with_stats).parameters
+    assert "heartbeat_s" in sig_wk
+
+

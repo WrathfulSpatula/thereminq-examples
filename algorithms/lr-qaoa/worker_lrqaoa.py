@@ -435,6 +435,7 @@ def run_sweep_with_stats(
     use_gpu: bool | None = None,
     progress: bool = True,
     progress_label: str = "sweep",
+    heartbeat_s: float = 15.0,
 ) -> dict[str, Any]:
     """Run benchmark configs via a memory-gated LPT parallel subprocess pool.
 
@@ -516,8 +517,23 @@ def run_sweep_with_stats(
                 break
             done, _ = concurrent.futures.wait(
                 list(in_flight.keys()),
+                timeout=max(1.0, float(heartbeat_s)),
                 return_when=concurrent.futures.FIRST_COMPLETED,
             )
+            if not done:
+                if progress:
+                    elapsed = time.perf_counter() - t_start
+                    active = [
+                        f"{c.get('backend')}({c.get('topology')},{c.get('nl_key') or str(c.get('nq')) + 'Q'},p={c.get('p')})"
+                        for _o, _m, c in list(in_flight.values())[:3]
+                    ]
+                    print(
+                        f"[{progress_label}] heartbeat: {done_count}/{total} done, "
+                        f"in_flight={len(in_flight)}, queued={len(queue)}, "
+                        f"elapsed={elapsed:.1f}s, active={active}",
+                        flush=True,
+                    )
+                continue
             for fut in done:
                 order_idx, est_mb, cfg_used = in_flight.pop(fut)
                 in_flight_mem = max(0.0, in_flight_mem - est_mb)
@@ -575,6 +591,7 @@ def run_sweep(
     use_gpu: bool | None = None,
     progress: bool = True,
     progress_label: str = "sweep",
+    heartbeat_s: float = 15.0,
 ) -> list[dict[str, Any]]:
     """Run benchmark configs in parallel (auto-scaled) and return rows in input order."""
     return run_sweep_with_stats(
@@ -587,6 +604,7 @@ def run_sweep(
         use_gpu=use_gpu,
         progress=progress,
         progress_label=progress_label,
+        heartbeat_s=heartbeat_s,
     )["rows"]
 
 
