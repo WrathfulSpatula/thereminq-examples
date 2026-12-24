@@ -689,6 +689,40 @@ def test_worker_auto_cpu_routing_and_dual_delta_labels():
         == 0
     )
     assert wk.resolve_worker_device({"backend": "lightcone", "topology": "NL", "device": 0}) == 0
+    assert (
+        wk.resolve_worker_device(
+            {"backend": "lightcone", "topology": "1D", "nq": 100, "p": 8, "lc_gpu_threshold_qb": 20, "device": 0}
+        )
+        == -1
+    )
+    assert (
+        wk.resolve_worker_device(
+            {"backend": "lightcone", "topology": "1D", "nq": 100, "p": 9, "lc_gpu_threshold_qb": 20, "device": 0}
+        )
+        == 0
+    )
+    assert (
+        wk.resolve_worker_device(
+            {"backend": "lightcone", "topology": "NL", "nl_key": "Heron-r2", "p": 3, "lc_gpu_threshold_qb": 20, "device": 0}
+        )
+        == -1
+    )
+    assert (
+        wk.resolve_worker_device(
+            {"backend": "lightcone", "topology": "NL", "nl_key": "Heron-r2", "p": 4, "lc_gpu_threshold_qb": 20, "device": 0}
+        )
+        == 0
+    )
+    assert (
+        wk.resolve_worker_device(
+            {"backend": "lightcone", "topology": "NL", "nl_key": "nighthawk-r1", "p": 2, "lc_gpu_threshold_qb": 20, "device": 0}
+        )
+        == -1
+    )
+
+    import inspect
+
+    assert "max_gpu_in_flight" in inspect.signature(wk.run_sweep_with_stats).parameters
 
     lbl = wk._format_task_label({"backend": "ace", "topology": "NL", "nl_key": "Heron-r2", "p": 5, "delta": 0.75})
     assert "d=0.75" in lbl

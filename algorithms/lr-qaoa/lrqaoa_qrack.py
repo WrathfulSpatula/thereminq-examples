@@ -509,6 +509,7 @@ def make_qrack_simulator(
     is_tensor_network: bool = False,
     is_cpu_gpu_hybrid: bool = True,
     is_binary_decision_tree: bool = False,
+    is_paged: bool = True,
 ) -> Any:
     """Instantiate ``QrackSimulator`` across v1.x camelCase and v2.x snake_case APIs.
 
@@ -549,7 +550,7 @@ def make_qrack_simulator(
             bool(is_schmidt_decompose),
             bool(is_stabilizer_hybrid),
             bool(is_binary_decision_tree),
-            True,  # is_paged
+            bool(is_paged),
             False,  # is_noisy
             bool(is_cpu_gpu_hybrid),
             bool(use_gpu),
@@ -857,13 +858,48 @@ def run_exact_qrack(
 
 
 # --------------------------------------------------------------------------- Track 2: Exact Light-Cone engine
+_LC_SIM_CACHE: tuple[int, bool, Any] | None = None
+
+
+def _clear_reusable_lc_simulator() -> None:
+    """Release the single-entry light-cone simulator cache."""
+    global _LC_SIM_CACHE
+    _LC_SIM_CACHE = None
+
+
+def _get_reusable_lc_simulator(k: int, is_opencl: bool) -> Any:
+    """Return a clean ``|0>^k`` flat QEngine, reusing the cached simulator via ``reset_all()``."""
+    global _LC_SIM_CACHE
+    key_k = int(k)
+    key_ocl = bool(is_opencl)
+    if _LC_SIM_CACHE is not None and _LC_SIM_CACHE[0] == key_k and _LC_SIM_CACHE[1] == key_ocl:
+        sim = _LC_SIM_CACHE[2]
+        sim.reset_all()
+        return sim
+    # Drop the previous entry first so VRAM/RAM never accumulates across different k values.
+    _LC_SIM_CACHE = None
+    large = key_k > 26
+    sim = make_qrack_simulator(
+        qubit_count=key_k,
+        is_opencl=key_ocl,
+        is_schmidt_decompose=False,
+        is_stabilizer_hybrid=False,
+        is_tensor_network=False,
+        is_cpu_gpu_hybrid=large,
+        is_paged=large,
+    )
+    _LC_SIM_CACHE = (key_k, key_ocl, sim)
+    return sim
+
+
 def extract_edge_light_cone(
     G: nx.Graph,
     u: int,
     v: int,
     p: int,
     prune_outer_boundary: bool = True,
-) -> tuple[list[tuple[int, int, float]], int]:
+    return_distances: bool = False,
+) -> tuple[Any, ...]:
     """Extract induced light-cone subgraph of edge ``(u, v)`` at LR-QAOA depth ``p``.
 
     Includes all vertices within shortest-path distance ``<= p`` from ``{u, v}``.
@@ -871,6 +907,8 @@ def extract_edge_light_cone(
 
     When ``prune_outer_boundary=True``, omits edges whose endpoints are both at
     exact distance ``p`` (they commute with all inner gates and cancel in ``<Z_u Z_v>``).
+    When ``return_distances=True``, returns ``(cone_edges, k, rdist)`` where ``rdist``
+    maps each relabeled qubit ``0..k-1`` to its shortest-path distance from ``{0, 1}``.
     """
     u_i, v_i = int(u), int(v)
     dist: dict[int, int] = {u_i: 0, v_i: 0}
@@ -904,33 +942,59 @@ def extract_edge_light_cone(
                 ra, rb = rb, ra
             cone_edges.append((ra, rb, float(data.get("weight", 1.0))))
     cone_edges.sort()
-    return cone_edges, len(relabel)
+    k = len(relabel)
+    if return_distances:
+        rdist = [0] * k
+        for node, d_val in dist.items():
+            rdist[relabel[node]] = int(d_val)
+        return cone_edges, k, tuple(rdist)
+    return cone_edges, k
 
 
 def _eval_light_cone_task(args: tuple[Any, ...]) -> tuple[Any, float]:
-    key, cone_edges, k, betas, gammas, normalize_w, max_w, is_opencl, sign_parity = args
-    sim = make_qrack_simulator(
-        qubit_count=k,
-        is_opencl=is_opencl,
-        is_schmidt_decompose=True,
-        is_stabilizer_hybrid=False,
-        is_tensor_network=False,
-    )
+    if len(args) >= 10:
+        key, cone_edges, k, betas, gammas, normalize_w, max_w, is_opencl, sign_parity, rdist = args[:10]
+    else:
+        key, cone_edges, k, betas, gammas, normalize_w, max_w, is_opencl, sign_parity = args[:9]
+        rdist = None
+
+    sim = _get_reusable_lc_simulator(int(k), bool(is_opencl))
     pq = import_pyqrack()
     pauli_x = pq.Pauli.PauliX
     pauli_z = pq.Pauli.PauliZ
+    use_phase_parity = hasattr(sim, "phase_parity")
+
     for q in range(k):
         sim.h(q)
     scale_denom = max_w if normalize_w else 1.0
     sp = float(sign_parity)
-    for beta_k, gamma_k in zip(betas, gammas):
+    n_layers = len(betas)
+    for layer_idx, (beta_k, gamma_k) in enumerate(zip(betas, gammas)):
         g_scale = sp * 2.0 * float(gamma_k) / scale_denom
-        for a, b, w in cone_edges:
-            if abs(w) > 1e-12:
-                _apply_rzz(sim, a, b, g_scale * float(w), pauli_z)
         b_angle = sp * (-2.0) * float(beta_k)
-        for q in range(k):
-            sim.r(pauli_x, b_angle, q)
+        if rdist is not None:
+            rem = n_layers - layer_idx
+            cut_d = rem - 1
+            for a, b, w in cone_edges:
+                if abs(w) > 1e-12 and (rdist[a] <= cut_d or rdist[b] <= cut_d):
+                    angle = g_scale * float(w)
+                    if use_phase_parity:
+                        sim.phase_parity(angle, [a, b])
+                    else:
+                        _apply_rzz(sim, a, b, angle, pauli_z)
+            for q in range(k):
+                if rdist[q] <= cut_d:
+                    sim.r(pauli_x, b_angle, q)
+        else:
+            for a, b, w in cone_edges:
+                if abs(w) > 1e-12:
+                    angle = g_scale * float(w)
+                    if use_phase_parity:
+                        sim.phase_parity(angle, [a, b])
+                    else:
+                        _apply_rzz(sim, a, b, angle, pauli_z)
+            for q in range(k):
+                sim.r(pauli_x, b_angle, q)
     zz = exact_zz_expectation(sim, 0, 1)
     return key, float(zz)
 
@@ -951,9 +1015,11 @@ def run_light_cone_qrack(
 ) -> dict[str, Any]:
     """Compute exact noiseless ``E[r]`` via per-edge light-cone decomposition.
 
-    Cones strictly smaller than ``gpu_threshold_qb`` execute on CPU (avoiding
-    OpenCL kernel-launch overhead on small statevectors), while larger cones
-    execute on GPU when OpenCL is enabled.
+    Uses flat ``QEngine`` statevectors reused via ``reset_all()``, native
+    single-pass ``phase_parity`` gates, and Heisenberg causal layer pruning.
+    Cones strictly smaller than ``gpu_threshold_qb`` run on CPU (parallelized
+    across ``workers``); larger cones execute serially in-process on a single
+    persistent GPU simulator to prevent OpenCL context thrashing.
     """
     t0 = time.perf_counter()
     edges_w = graph_edge_list(G)
@@ -970,8 +1036,8 @@ def run_light_cone_qrack(
     gpu_cones = 0
     max_k = 0
     for u, v, w in edges_w:
-        cone_edges, k = extract_edge_light_cone(
-            G, u, v, p, prune_outer_boundary=prune_outer_boundary
+        cone_edges, k, rdist = extract_edge_light_cone(
+            G, u, v, p, prune_outer_boundary=prune_outer_boundary, return_distances=True
         )
         cone_sizes.append(k)
         if k > max_k:
@@ -980,7 +1046,7 @@ def run_light_cone_qrack(
             raise MemoryError(
                 f"Light-cone for edge ({u}, {v}) at p={p} requires {k} qubits > max_cone_qubits={max_cone_qubits}."
             )
-        canon = (k, tuple((a, b, round(ew, 12)) for a, b, ew in cone_edges))
+        canon = (k, rdist, tuple((a, b, round(ew, 12)) for a, b, ew in cone_edges))
         edge_keys.append((w, canon))
         if canon not in unique_tasks:
             task_is_opencl = bool(allow_gpu and k >= gpu_thresh)
@@ -998,22 +1064,34 @@ def run_light_cone_qrack(
                 global_max_w,
                 task_is_opencl,
                 float(sign_parity),
+                rdist,
             )
 
     zz_cache: dict[Any, float] = {}
-    tasks = list(unique_tasks.values())
-    if workers > 1 and len(tasks) > 1:
-        ctx = multiprocessing.get_context("spawn")
-        with concurrent.futures.ProcessPoolExecutor(
-            max_workers=min(int(workers), len(tasks)),
-            mp_context=ctx,
-        ) as ex:
-            for key, zz in ex.map(_eval_light_cone_task, tasks):
-                zz_cache[key] = zz
-    else:
-        for task in tasks:
+    cpu_tasks = sorted((t for t in unique_tasks.values() if not t[7]), key=lambda t: int(t[2]))
+    gpu_tasks = sorted((t for t in unique_tasks.values() if t[7]), key=lambda t: int(t[2]))
+
+    try:
+        if cpu_tasks:
+            if workers > 1 and len(cpu_tasks) > 1:
+                ctx = multiprocessing.get_context("spawn")
+                with concurrent.futures.ProcessPoolExecutor(
+                    max_workers=min(int(workers), len(cpu_tasks)),
+                    mp_context=ctx,
+                ) as ex:
+                    for key, zz in ex.map(_eval_light_cone_task, cpu_tasks):
+                        zz_cache[key] = zz
+            else:
+                for task in cpu_tasks:
+                    key, zz = _eval_light_cone_task(task)
+                    zz_cache[key] = zz
+
+        # Always execute GPU cones serially in-process so a single OpenCL simulator is reused via reset_all().
+        for task in gpu_tasks:
             key, zz = _eval_light_cone_task(task)
             zz_cache[key] = zz
+    finally:
+        _clear_reusable_lc_simulator()
 
     exp_cut = 0.0
     for w, key in edge_keys:
@@ -1063,7 +1141,9 @@ def verify_table2_bulk_lightcone(
 
     G_he, _, _ = make_heavy_hex_graph(5, unit_weight=True)
     bulk_edge = max(G_he.edges(), key=lambda e: extract_edge_light_cone(G_he, e[0], e[1], p)[1])
-    base_edges, k = extract_edge_light_cone(G_he, bulk_edge[0], bulk_edge[1], p)
+    base_edges, k, rdist = extract_edge_light_cone(
+        G_he, bulk_edge[0], bulk_edge[1], p, return_distances=True
+    )
     betas, gammas = linear_ramp_schedule(p, delta)
     rng = np.random.default_rng(seed)
     weight_pool = np.array([0.1, 0.2, 0.3, 0.5, 1.0], dtype=np.float64)
@@ -1071,17 +1151,20 @@ def verify_table2_bulk_lightcone(
     edge_rs: list[float] = []
     num_acc = 0.0
     den_acc = 0.0
-    for idx in range(max(1, int(n_draws))):
-        drawn = rng.choice(weight_pool, size=len(base_edges))
-        w_edges = [(a, b, float(w)) for (a, b, _), w in zip(base_edges, drawn)]
-        target_w = next(w for a, b, w in w_edges if (a == 0 and b == 1) or (a == 1 and b == 0))
-        _, zz = _eval_light_cone_task(
-            (idx, w_edges, k, betas.tolist(), gammas.tolist(), False, 1.0, bool(is_opencl), 1.0)
-        )
-        edge_r = 0.5 * (1.0 - zz)
-        edge_rs.append(float(edge_r))
-        num_acc += target_w * edge_r
-        den_acc += target_w
+    try:
+        for idx in range(max(1, int(n_draws))):
+            drawn = rng.choice(weight_pool, size=len(base_edges))
+            w_edges = [(a, b, float(w)) for (a, b, _), w in zip(base_edges, drawn)]
+            target_w = next(w for a, b, w in w_edges if (a == 0 and b == 1) or (a == 1 and b == 0))
+            _, zz = _eval_light_cone_task(
+                (idx, w_edges, k, betas.tolist(), gammas.tolist(), False, 1.0, bool(is_opencl), 1.0, rdist)
+            )
+            edge_r = 0.5 * (1.0 - zz)
+            edge_rs.append(float(edge_r))
+            num_acc += target_w * edge_r
+            den_acc += target_w
+    finally:
+        _clear_reusable_lc_simulator()
 
     mean_r = float(num_acc / den_acc) if den_acc > 0 else float(np.mean(edge_rs))
     se_r = float(np.std(edge_rs, ddof=1) / math.sqrt(len(edge_rs))) if len(edge_rs) > 1 else 0.0

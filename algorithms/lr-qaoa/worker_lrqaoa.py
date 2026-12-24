@@ -430,7 +430,7 @@ def resolve_worker_device(
     exact_gpu_threshold_qb: int = 18,
     ace_gpu_threshold_qb: int = 17,
 ) -> int | None:
-    """Route small exact/SDRP statevectors and narrow ACE patches to CPU (-1) to avoid OpenCL contention."""
+    """Route small exact/SDRP statevectors, narrow ACE patches, and guaranteed-CPU light-cones to CPU (-1)."""
     req_dev = cfg.get("device")
     if req_dev is not None and int(req_dev) < 0:
         return -1
@@ -438,6 +438,21 @@ def resolve_worker_device(
     backend = str(cfg.get("backend", "exact")).lower()
     if backend in {"exact", "sdrp"}:
         if cfg.get("nq") is not None and int(cfg["nq"]) <= int(exact_gpu_threshold_qb):
+            return -1
+        return req_dev
+
+    if backend == "lightcone":
+        lc_thresh = int(cfg.get("lc_gpu_threshold_qb") or 20)
+        topo = str(cfg.get("topology", "1D")).upper()
+        p_val = max(1, int(cfg.get("p") or 1))
+        nq_val = int(cfg.get("nq") or 100)
+        nl_key = str(cfg.get("nl_key") or "")
+        if topo == "1D" and min(nq_val, 2 * p_val + 2) < lc_thresh:
+            return -1
+        if topo == "NL" and (
+            (nl_key == "Heron-r2" and p_val <= 3 and lc_thresh >= 16)
+            or (nl_key == "nighthawk-r1" and p_val <= 2 and lc_thresh >= 19)
+        ):
             return -1
         return req_dev
 
@@ -487,12 +502,15 @@ def run_sweep_with_stats(
     auto_cpu_small_tasks: bool = True,
     exact_gpu_threshold_qb: int = 18,
     ace_gpu_threshold_qb: int = 17,
+    max_gpu_in_flight: int = 1,
 ) -> dict[str, Any]:
     """Run benchmark configs via a memory-gated LPT parallel subprocess pool.
 
     Each child runs in an isolated ``worker_lrqaoa.py`` process with ``out_jsonl=None``;
     the coordinator thread appends completed JSONL records atomically so concurrent
     results never interleave, and returns rows in the original input order.
+    At most ``max_gpu_in_flight`` GPU tasks run simultaneously so a single GPU is
+    never thrashed by competing OpenCL contexts while CPU tasks saturate free cores.
     """
     import lrqaoa_io as io  # noqa: PLC0415
     import lrqaoa_qrack as qr  # noqa: PLC0415
@@ -516,6 +534,7 @@ def run_sweep_with_stats(
     # Build LPT-ordered queue preserving original index.
     queue: list[dict[str, Any]] = []
     n_cpu_routed = 0
+    n_gpu_tasks = 0
     for idx, cfg in enumerate(configs):
         cfg_copy = dict(cfg)
         req_dev = cfg_copy.get("device")
@@ -530,15 +549,18 @@ def run_sweep_with_stats(
                 cfg_copy["device"] = eff_dev
             if (req_dev is None or int(req_dev) >= 0) and eff_dev is not None and int(eff_dev) < 0 and eff_gpu:
                 n_cpu_routed += 1
-        task_uses_gpu = eff_gpu and (eff_dev is None or int(eff_dev) >= 0)
+        task_uses_gpu = bool(eff_gpu and (eff_dev is None or int(eff_dev) >= 0))
+        if task_uses_gpu:
+            n_gpu_tasks += 1
         est_mb = qr.estimate_task_memory_mb(cfg_copy, use_gpu=task_uses_gpu)
         prio = _task_priority_cost(cfg_copy)
-        queue.append({"order_idx": idx, "cfg": cfg_copy, "est_mb": est_mb, "prio": prio})
+        queue.append({"order_idx": idx, "cfg": cfg_copy, "est_mb": est_mb, "prio": prio, "uses_gpu": task_uses_gpu})
     queue.sort(key=lambda item: item["prio"], reverse=True)
 
     results_by_idx: dict[int, dict[str, Any]] = {}
-    in_flight: dict[concurrent.futures.Future[dict[str, Any]], tuple[int, float, dict[str, Any]]] = {}
+    in_flight: dict[concurrent.futures.Future[dict[str, Any]], tuple[int, float, dict[str, Any], bool]] = {}
     in_flight_mem = 0.0
+    gpu_in_flight = 0
     sum_task_wall_s = 0.0
     done_count = 0
     t_start = time.perf_counter()
@@ -559,24 +581,31 @@ def run_sweep_with_stats(
 
     if progress:
         cpu_note = f", cpu_routed={n_cpu_routed}" if n_cpu_routed > 0 else ""
+        gpu_cap_note = f", max_gpu_in_flight={int(max_gpu_in_flight)}" if (eff_gpu and n_gpu_tasks > 0) else ""
         print(
             f"[{progress_label}] Dispatching {total} task(s) across workers={n_workers} "
-            f"(mem_budget={eff_budget:.0f} MiB, gpu={eff_gpu}{cpu_note})",
+            f"(mem_budget={eff_budget:.0f} MiB, gpu={eff_gpu}{cpu_note}{gpu_cap_note})",
             flush=True,
         )
 
+    gpu_cap = int(max_gpu_in_flight)
     with concurrent.futures.ThreadPoolExecutor(max_workers=n_workers) as pool:
         while queue or in_flight:
             dispatched = True
             while queue and len(in_flight) < n_workers and dispatched:
                 dispatched = False
                 for q_idx, cand in enumerate(queue):
+                    cand_gpu = bool(cand["uses_gpu"])
+                    if cand_gpu and gpu_cap > 0 and gpu_in_flight >= gpu_cap and len(in_flight) > 0:
+                        continue
                     est_mb = float(cand["est_mb"])
                     if (in_flight_mem + est_mb <= eff_budget) or len(in_flight) == 0:
                         item = queue.pop(q_idx)
                         fut = _submit_one(pool, item)
-                        in_flight[fut] = (int(item["order_idx"]), est_mb, item["cfg"])
+                        in_flight[fut] = (int(item["order_idx"]), est_mb, item["cfg"], cand_gpu)
                         in_flight_mem += est_mb
+                        if cand_gpu:
+                            gpu_in_flight += 1
                         dispatched = True
                         break
             if not in_flight:
@@ -589,7 +618,7 @@ def run_sweep_with_stats(
             if not done:
                 if progress:
                     elapsed = time.perf_counter() - t_start
-                    active = [_format_task_label(c) for _o, _m, c in list(in_flight.values())[:3]]
+                    active = [_format_task_label(c) for _o, _m, c, _g in list(in_flight.values())[:3]]
                     print(
                         f"[{progress_label}] heartbeat: {done_count}/{total} done, "
                         f"in_flight={len(in_flight)}, queued={len(queue)}, "
@@ -598,8 +627,10 @@ def run_sweep_with_stats(
                     )
                 continue
             for fut in done:
-                order_idx, est_mb, cfg_used = in_flight.pop(fut)
+                order_idx, est_mb, cfg_used, was_gpu = in_flight.pop(fut)
                 in_flight_mem = max(0.0, in_flight_mem - est_mb)
+                if was_gpu:
+                    gpu_in_flight = max(0, gpu_in_flight - 1)
                 rec = fut.result()
                 results_by_idx[order_idx] = rec
                 sum_task_wall_s += float(rec.get("wall_time_s") or 0.0)
@@ -657,6 +688,7 @@ def run_sweep(
     auto_cpu_small_tasks: bool = True,
     exact_gpu_threshold_qb: int = 18,
     ace_gpu_threshold_qb: int = 17,
+    max_gpu_in_flight: int = 1,
 ) -> list[dict[str, Any]]:
     """Run benchmark configs in parallel (auto-scaled) and return rows in input order."""
     return run_sweep_with_stats(
@@ -673,6 +705,7 @@ def run_sweep(
         auto_cpu_small_tasks=auto_cpu_small_tasks,
         exact_gpu_threshold_qb=exact_gpu_threshold_qb,
         ace_gpu_threshold_qb=ace_gpu_threshold_qb,
+        max_gpu_in_flight=max_gpu_in_flight,
     )["rows"]
 
 
