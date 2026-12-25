@@ -23,6 +23,7 @@ Reproducible Jupyter/Colab benchmark suite implementing the Linear Ramp Quantum 
 | [`lrqaoa_viz.py`](./lrqaoa_viz.py) | 4-figure dark-mode ASCII-only diagnostic dashboard (`fig1_1d_nl_depth_scaling.png`, `fig2_fc15_sdrp_calibration.png`, `fig3_fc_width_scaling.png`, `fig4_wall_clock_reality.png`). |
 | [`lr_qaoa_benchmark.ipynb`](./lr_qaoa_benchmark.ipynb) | End-to-end 17-cell Google Colab & local Jupyter notebook covering Phases 0-5 (`QUICK_DEMO = True` default for fast CPU verification; set `QUICK_DEMO = False` on Colab L4/A100 GPUs for full sweeps). |
 | [`test_lrqaoa.py`](./test_lrqaoa.py) | 13-test pytest suite verifying WMC math, Gate 1/2 parity, light-cones, 64-bit-safe ACE worker execution, `PyQrackIsing` separation, upstream `build_site_data.py` schema validation, launcher, notebook, and plots. |
+| [`logged_results/lightcone_ext_a100.jsonl`](./logged_results/lightcone_ext_a100.jsonl) | Logged results of Aryan Blaauw's full light-cone sweep in Cell 7 (Colab A100, commit `5a35fab`), including its 5 timeouts. Cell 7 loads these by default, since a fresh run took about 50 minutes on the A100, and can take over 2 hours on a smaller GPU; un-comment `RUN_LIGHTCONE_EXT_FRESH = True` in that cell to run it. `r_exact` has the 6 digits that were printed, and `r_eff` is derived from it. |
 | [`Docs/LR-QAOA_Benchmark_Implementation_Plan.pdf`](./Docs/LR-QAOA_Benchmark_Implementation_Plan.pdf) | Local copy of the implementation blueprint. |
 
 ---
