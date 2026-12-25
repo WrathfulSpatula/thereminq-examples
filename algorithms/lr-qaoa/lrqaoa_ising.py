@@ -129,8 +129,10 @@ def run_ising_solver(
         fn = pqi.maxcut_tfim
     elif solver == "spin_glass_solver":
         fn = pqi.spin_glass_solver
+    elif solver == "bls_refine":
+        fn = pqi.bls_refine
     else:
-        raise ValueError(f"Unknown solver '{solver}'. Expected 'maxcut_tfim' or 'spin_glass_solver'.")
+        raise ValueError(f"Unknown solver '{solver}'. Expected 'maxcut_tfim', 'spin_glass_solver', or 'bls_refine'.")
 
     G_m = _graph_to_adjacency_matrix(G)
     cuts: list[float] = []
