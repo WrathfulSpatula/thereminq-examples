@@ -129,8 +129,6 @@ def run_ising_solver(
         fn = pqi.maxcut_tfim
     elif solver == "spin_glass_solver":
         fn = pqi.spin_glass_solver
-    elif solver == "spin_glass_solver_hybrid":
-        fn = pqi.spin_glass_solver_hybrid
     elif solver == "bls_refine":
         fn = pqi.bls_refine
     else:
